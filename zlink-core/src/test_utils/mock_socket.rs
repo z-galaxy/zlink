@@ -215,7 +215,7 @@ impl connection::socket::FetchPeerCredentials for MockReadHalf {
         #[cfg(target_os = "linux")]
         {
             Ok(connection::Credentials::new(
-                connection::PassedCredentials::new(uid, gid, pid),
+                connection::PassedCredentials::new(uid, gid, Some(pid)),
                 vec![],
                 None,
             ))
@@ -224,7 +224,7 @@ impl connection::socket::FetchPeerCredentials for MockReadHalf {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(connection::Credentials::new(
-                connection::PassedCredentials::new(uid, gid, pid),
+                connection::PassedCredentials::new(uid, gid, Some(pid)),
             ))
         }
     }

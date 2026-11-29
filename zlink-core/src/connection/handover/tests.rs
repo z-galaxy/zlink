@@ -47,7 +47,7 @@ fn record_round_trip() {
         received_credentials: Some(Arc::new(PassedCredentials::new(
             Uid::from_raw(1000),
             Gid::from_raw(100),
-            Pid::from_raw(4242).unwrap(),
+            Pid::from_raw(4242),
         ))),
         unwritten: b"{\"parameters\":{}}\0{}\0".to_vec(),
         unwritten_fds: [MessageFds {
@@ -64,7 +64,7 @@ fn record_round_trip() {
     let creds = restored.received_credentials.as_deref().unwrap();
     assert_eq!(creds.unix_user_id().as_raw(), 1000);
     assert_eq!(creds.unix_primary_group_id().as_raw(), 100);
-    assert_eq!(creds.process_id().as_raw_pid(), 4242);
+    assert_eq!(creds.process_id(), Pid::from_raw(4242));
     let positions: Vec<_> = restored
         .unreceived_fds
         .iter()
@@ -104,7 +104,7 @@ fn record_is_json() {
         received_credentials: Some(Arc::new(PassedCredentials::new(
             Uid::from_raw(1000),
             Gid::from_raw(100),
-            Pid::from_raw(4242).unwrap(),
+            Pid::from_raw(4242),
         ))),
         unwritten: b"{\"parameters\":{}}\0".to_vec(),
         unwritten_fds: [MessageFds {
@@ -158,6 +158,34 @@ fn record_of_nothing_left() {
     let restored = round_trip(&handover).unwrap();
     assert!(restored.unreceived.is_empty() && restored.unwritten.is_empty());
     assert!(restored.received_credentials.is_none());
+}
+
+/// The record of credentials without a process leaves its ID out, and they come back without one.
+#[test]
+fn record_of_credentials_without_a_process() {
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let handover = Handover {
+        socket,
+        unreceived: Vec::new(),
+        unreceived_fds: VecDeque::new(),
+        received_credentials: Some(Arc::new(PassedCredentials::new(
+            Uid::from_raw(1000),
+            Gid::from_raw(100),
+            None,
+        ))),
+        unwritten: Vec::new(),
+        unwritten_fds: VecDeque::new(),
+    };
+    let record: Value = serde_json::from_slice(&record(&handover)).unwrap();
+    assert_eq!(
+        record["receivedCredentials"],
+        json!({ "uid": 1000, "gid": 100 })
+    );
+
+    let restored = round_trip(&handover).unwrap();
+    let creds = restored.received_credentials.unwrap();
+    assert_eq!(creds.process_id(), None);
+    assert_eq!(creds.unix_user_id().as_raw(), 1000);
 }
 
 /// A record that isn't of a hand-over, or whose file descriptors don't match it, is refused, as is
@@ -255,7 +283,7 @@ fn refused_records() {
     // Credentials of a process, a user and a group come back.
     let restored = Handover::restore(&credentials(1, 0, 0), fds()).unwrap();
     let creds = restored.received_credentials.unwrap();
-    assert_eq!(creds.process_id().as_raw_pid(), 1);
+    assert_eq!(creds.process_id(), Pid::from_raw(1));
 }
 
 /// A record is only saved into memory of its length.

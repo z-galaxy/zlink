@@ -23,7 +23,7 @@
 //!   the bytes that they came with, each the position of its byte in what was read and its count of
 //!   file descriptors.
 //! * `receivedCredentials`: the credentials that came with the latest read, or `null` where none
-//!   came: the IDs of the process, of its user and of its group.
+//!   came: the IDs of the process, where it's known, of its user and of its group.
 //! * `unwritten`: what was enqueued and not written, in base64.
 //! * `unwrittenFds`: the lists of file descriptors that go with what was enqueued, in the order of
 //!   their messages, each the position of its message in what was enqueued, the length of the
@@ -167,7 +167,7 @@ impl Handover {
             .received_credentials
             .as_deref()
             .map(|creds| Credentials {
-                pid: creds.process_id().as_raw_pid(),
+                pid: creds.process_id().map(Pid::as_raw_pid),
                 uid: creds.unix_user_id().as_raw(),
                 gid: creds.unix_primary_group_id().as_raw(),
             });
@@ -366,8 +366,9 @@ struct UnwrittenFds {
 /// The credentials that came with the latest read, in a record.
 #[derive(Serialize, Deserialize)]
 struct Credentials {
-    /// The ID of the process.
-    pid: i32,
+    /// The ID of the process, where it's known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<i32>,
     /// The ID of its user.
     uid: u32,
     /// The ID of its group.
@@ -375,13 +376,16 @@ struct Credentials {
 }
 
 impl Credentials {
-    /// The credentials, which name a process, a user and a group.
+    /// The credentials, which name a user and a group, and the process where it's known.
     fn passed(self) -> io::Result<Arc<PassedCredentials>> {
         // No process has an ID of 0 or below, and -1 names no user or group.
-        if self.pid <= 0 || self.uid == u32::MAX || self.gid == u32::MAX {
+        if self.pid.is_some_and(|pid| pid <= 0) || self.uid == u32::MAX || self.gid == u32::MAX {
             return Err(malformed());
         }
-        let pid = Pid::from_raw(self.pid).ok_or_else(malformed)?;
+        let pid = self
+            .pid
+            .map(|pid| Pid::from_raw(pid).ok_or_else(malformed))
+            .transpose()?;
         let creds = PassedCredentials::new(Uid::from_raw(self.uid), Gid::from_raw(self.gid), pid);
 
         Ok(Arc::new(creds))

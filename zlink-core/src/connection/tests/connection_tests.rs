@@ -23,11 +23,11 @@ async fn peer_credentials_mock_socket() {
         "UID should match current process"
     );
 
-    // On Linux/Android, mock socket returns actual PID. On other platforms, it returns actual PID
-    // too (unlike real sockets which return 0).
+    // The mock socket returns the actual PID on every platform, even where a real socket does not
+    // provide a PID.
     assert_eq!(
         creds.process_id(),
-        expected_pid,
+        Some(expected_pid),
         "PID should match current process"
     );
 
