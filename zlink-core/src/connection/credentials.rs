@@ -63,7 +63,8 @@ impl Credentials {
     /// the FD cannot be recycled. If the original process no longer exists the FD will no longer
     /// be resolvable.
     /// The SO_PEERPIDFD socket option was added to Linux in version 6.5. This method will return
-    /// None on older kernel versions.
+    /// None on older kernel versions, and on those older than 6.16 for a peer whose process had
+    /// exited and been reaped by the time of the lookup.
     #[cfg(target_os = "linux")]
     pub fn process_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         use std::os::fd::AsFd;

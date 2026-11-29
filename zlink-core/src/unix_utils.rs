@@ -379,11 +379,17 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
                 Some(unsafe { OwnedFd::from_raw_fd(pidfd) })
             } else {
                 let err = io::Error::last_os_error();
-                // ENOPROTOOPT means the kernel doesn't support this feature.
-                if err.raw_os_error() != Some(libc::ENOPROTOOPT) {
+                // Leave the FD out where the kernel has none to give: Linux before 6.5 lacks the
+                // option (ENOPROTOOPT), the socket may have no peer process (ENODATA), and Linux
+                // before 6.16 has none for a process that has exited and been reaped (EINVAL or
+                // ESRCH).
+                if !matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOPROTOOPT | libc::ENODATA | libc::EINVAL | libc::ESRCH)
+                ) {
                     return Err(err);
                 }
-                // No error, but SO_PEERPIDFD is not supported
+
                 None
             }
         };
