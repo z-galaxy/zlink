@@ -321,8 +321,9 @@ pub fn sendmsg(
 ///
 /// # Platform Support
 ///
-/// - **Linux/Android**: Uses `SO_PEERCRED` to get uid and pid. On Linux, also gets `SO_PEERPIDFD`
-///   for process FD, and `SO_PEERGROUPS` for the supplementary groups, from Linux 4.13 on.
+/// - **Linux/Android**: Uses `SO_PEERCRED` to get uid and pid. The pid is missing when the peer is
+///   invisible in the caller's PID namespace. On Linux, also gets `SO_PEERPIDFD` for process FD,
+///   and `SO_PEERGROUPS` for the supplementary groups, from Linux 4.13 on.
 /// - **macOS/iOS**: Uses `getpeereid()` for uid and `LOCAL_PEERPID` for pid.
 /// - **OpenBSD**: Uses `getpeereid()` for uid and `SO_PEERCRED` for pid.
 /// - **NetBSD**: Uses `getpeereid()` for uid and `LOCAL_PEEREID` for pid.
@@ -337,10 +338,11 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
         use std::os::fd::FromRawFd;
 
         // Get SO_PEERCRED (uid, gid, pid).
-        let ucred = rustix::net::sockopt::socket_peercred(fd)?;
-        let uid = ucred.uid;
-        let pid = ucred.pid;
-        let primary_gid = ucred.gid;
+        let ucred = peer_ucred(fd)?;
+        let uid = rustix::process::Uid::from_raw(ucred.uid);
+        // Linux returns a PID of 0 when the peer is invisible in the caller's PID namespace.
+        let pid = rustix::process::Pid::from_raw(ucred.pid);
+        let primary_gid = rustix::process::Gid::from_raw(ucred.gid);
 
         // Get SO_PEERGROUPS if available (Linux-only).
         #[cfg(target_os = "linux")]
@@ -387,10 +389,10 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
         };
 
         #[cfg(target_os = "android")]
-        let creds = Credentials::new(PassedCredentials::new(uid, primary_gid, Some(pid)));
+        let creds = Credentials::new(PassedCredentials::new(uid, primary_gid, pid));
         #[cfg(target_os = "linux")]
         let creds = Credentials::new(
-            PassedCredentials::new(uid, primary_gid, Some(pid)),
+            PassedCredentials::new(uid, primary_gid, pid),
             supplementary_gids,
             process_fd,
         );
@@ -530,6 +532,39 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
             "peer credentials not supported on this platform",
         ))
     }
+}
+
+/// Read the connection-time credentials of the peer of the socket `fd`, using `SO_PEERCRED`.
+///
+/// rustix stores the PID in a nonzero type, but Linux returns zero when the peer is invisible in
+/// the caller's PID namespace. Constructing rustix's `UCred` with that zero causes undefined
+/// behavior (bytecodealliance/rustix#1698).
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn peer_ucred(fd: BorrowedFd<'_>) -> io::Result<libc::ucred> {
+    use std::os::fd::AsRawFd;
+
+    let mut ucred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `ucred` holds the `len` bytes that the call writes at most, and `fd` stays open for
+    // as long as the call lasts.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut ucred).cast(),
+            &mut len,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(ucred)
 }
 
 /// The supplementary groups that the process of the peer of the socket `fd` had as it connected,
