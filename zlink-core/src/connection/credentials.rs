@@ -47,7 +47,8 @@ impl Credentials {
 
     /// The set of numeric supplementary Unix group IDs, as defined by POSIX.
     ///
-    /// Currently, this method is only available for Linux targets.
+    /// Currently, this method is only available for Linux targets. On Linux before 4.13, whose
+    /// sockets don't tell the groups of their peers, this is empty, whatever groups the peer is in.
     #[cfg(target_os = "linux")]
     pub fn unix_supplementary_group_ids(&self) -> &[Gid] {
         &self.unix_supplementary_group_ids

@@ -311,7 +311,7 @@ pub fn sendmsg(
 /// # Platform Support
 ///
 /// - **Linux/Android**: Uses `SO_PEERCRED` to get uid and pid. On Linux, also gets `SO_PEERPIDFD`
-///   for process FD.
+///   for process FD, and `SO_PEERGROUPS` for the supplementary groups, from Linux 4.13 on.
 /// - **macOS/iOS**: Uses `getpeereid()` for uid and `LOCAL_PEERPID` for pid.
 /// - **OpenBSD**: Uses `getpeereid()` for uid and `SO_PEERCRED` for pid.
 /// - **NetBSD**: Uses `getpeereid()` for uid and `LOCAL_PEEREID` for pid.
@@ -525,7 +525,7 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 }
 
 /// The supplementary groups that the process of the peer of the socket `fd` had as it connected,
-/// from `SO_PEERGROUPS`.
+/// from `SO_PEERGROUPS`: none on Linux before 4.13, which has no such option.
 ///
 /// The kernel writes them to a buffer on the stack with a capacity of [`STACK_GROUPS`] groups, from
 /// where they are copied to a vector of their size: the lookup allocates once, and not at all for a
@@ -536,7 +536,11 @@ fn peer_groups(fd: BorrowedFd<'_>) -> io::Result<Vec<rustix::fs::Gid>> {
     use rustix::fs::Gid;
 
     let mut buffer: [libc::gid_t; STACK_GROUPS] = [0; STACK_GROUPS];
-    let count = read_peer_groups(fd, &mut buffer)?;
+    let count = match read_peer_groups(fd, &mut buffer) {
+        Ok(count) => count,
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     if count > buffer.len() {
         return peer_groups_on_heap(fd, count);
     }
