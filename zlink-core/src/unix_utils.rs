@@ -333,50 +333,7 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 
         // Get SO_PEERGROUPS if available (Linux-only).
         #[cfg(target_os = "linux")]
-        let supplementary_gids = {
-            use rustix::fs::Gid;
-
-            let mut nr_supp_gids = INITIAL_NUMBER_SUPPLEMENTARY_GROUPS;
-            let mut nr_supp_gids_in_bytes = nr_supp_gids * (size_of::<Gid>() as u32);
-            let mut supp_gids: Vec<Gid> = Vec::with_capacity(nr_supp_gids as usize);
-
-            loop {
-                let ret = unsafe {
-                    libc::getsockopt(
-                        fd.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_PEERGROUPS,
-                        supp_gids.as_mut_ptr().cast(),
-                        &mut nr_supp_gids_in_bytes,
-                    )
-                };
-                let err = io::Error::last_os_error();
-
-                // We encountered an error which is not about the size of our passed container.
-                if ret == -1 && err.raw_os_error() != Some(libc::ERANGE) {
-                    return Err(err);
-                }
-
-                // If the number of groups returned is less than the requested size, we are done.
-                nr_supp_gids = nr_supp_gids_in_bytes / size_of::<Gid>() as u32;
-                if nr_supp_gids as usize <= supp_gids.capacity() {
-                    supp_gids.shrink_to(nr_supp_gids as usize);
-                    // SAFETY: `getsockopt` filled at least `nr_supp_gids` items in the buffer.
-                    unsafe { supp_gids.set_len(nr_supp_gids as usize) };
-                    break;
-                }
-
-                // Otherwise, the vector is too small. Resize and try again.
-                // We let the standard Vector speculation over-allocation take place here on
-                // purpose.
-                supp_gids.reserve(nr_supp_gids as usize - supp_gids.capacity());
-                // SAFETY: The number of supplementary GIDs on Linux is bounded 65k which fits in
-                // u32.
-                nr_supp_gids_in_bytes = (supp_gids.capacity() as u32) * (size_of::<Gid>() as u32);
-            }
-
-            supp_gids
-        };
+        let supplementary_gids = peer_groups(fd, INITIAL_NUMBER_SUPPLEMENTARY_GROUPS)?;
 
         // Get SO_PEERPIDFD if available (Linux-only).
         #[cfg(target_os = "linux")]
@@ -567,6 +524,59 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
     }
 }
 
+/// The supplementary groups that the process of the peer of the socket `fd` had as it connected,
+/// from `SO_PEERGROUPS`.
+///
+/// The groups are read into a buffer with a capacity of `nr_supp_gids` groups at first, and of as
+/// many groups as the peer has if it has more.
+#[cfg(target_os = "linux")]
+fn peer_groups(
+    fd: BorrowedFd<'_>,
+    mut nr_supp_gids: libc::socklen_t,
+) -> io::Result<Vec<rustix::fs::Gid>> {
+    use rustix::fs::Gid;
+    use std::os::fd::AsRawFd;
+
+    let mut nr_supp_gids_in_bytes = nr_supp_gids * (size_of::<Gid>() as u32);
+    let mut supp_gids: Vec<Gid> = Vec::with_capacity(nr_supp_gids as usize);
+
+    loop {
+        let ret = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                supp_gids.as_mut_ptr().cast(),
+                &mut nr_supp_gids_in_bytes,
+            )
+        };
+        let err = io::Error::last_os_error();
+
+        // We encountered an error which is not about the size of our passed container.
+        if ret == -1 && err.raw_os_error() != Some(libc::ERANGE) {
+            return Err(err);
+        }
+
+        // If the number of groups returned is less than the requested size, we are done.
+        nr_supp_gids = nr_supp_gids_in_bytes / size_of::<Gid>() as u32;
+        if nr_supp_gids as usize <= supp_gids.capacity() {
+            supp_gids.shrink_to(nr_supp_gids as usize);
+            // SAFETY: `getsockopt` filled at least `nr_supp_gids` items in the buffer.
+            unsafe { supp_gids.set_len(nr_supp_gids as usize) };
+            break;
+        }
+
+        // Otherwise, the vector is too small. Reserve capacity for all the groups and try again.
+        // The vector is empty, so the capacity that it reserves is the capacity for them all.
+        supp_gids.reserve(nr_supp_gids as usize);
+        // SAFETY: The number of supplementary GIDs on Linux is bounded 65k which fits in
+        // u32.
+        nr_supp_gids_in_bytes = (supp_gids.capacity() as u32) * (size_of::<Gid>() as u32);
+    }
+
+    Ok(supp_gids)
+}
+
 /// Probe whether `user.*` extended attributes can be set on a fresh socket.
 ///
 /// Errors known to mean that the kernel lacks support yield `Ok(false)`; any other error is
@@ -693,6 +703,47 @@ mod tests {
         let err =
             set_entrypoint_xattr(Path::new("test.sock"), "user.zlink.test", b"1").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// The lookup of the groups of a peer reads them all, whatever the capacity of its buffer at
+    /// first: with too little, it grows the buffer to fit them all, rather than asking for them
+    /// again with the same buffer, forever.
+    ///
+    /// The peer of a socket pair is this process itself, so its groups are those of this process.
+    /// The lookup starts with each capacity from none to one more than the number of groups of the
+    /// process, so in a process with two groups or more, as that of the user that CI runs the tests
+    /// as, some of the lookups have to grow their buffer.
+    #[test]
+    fn peer_groups_grow_the_buffer_to_fit_all_of_them() {
+        use core::time::Duration;
+        use std::{sync::mpsc, thread};
+
+        let groups = rustix::process::getgroups().unwrap();
+        let capacities = 0..=groups.len() + 1;
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        // The lookups run on a thread of their own, so that one that never ends fails the test.
+        thread::spawn({
+            let capacities = capacities.clone();
+            move || {
+                for capacity in capacities {
+                    let capacity = libc::socklen_t::try_from(capacity).unwrap();
+                    sender
+                        .send(peer_groups(socket.as_fd(), capacity).unwrap())
+                        .unwrap();
+                }
+            }
+        });
+
+        for capacity in capacities {
+            let found = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("the lookup from a capacity of {capacity} never ended"));
+            assert_eq!(
+                found, groups,
+                "the groups found from a capacity of {capacity}"
+            );
+        }
     }
 
     #[test]
