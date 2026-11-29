@@ -333,7 +333,7 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 
         // Get SO_PEERGROUPS if available (Linux-only).
         #[cfg(target_os = "linux")]
-        let supplementary_gids = peer_groups(fd, INITIAL_NUMBER_SUPPLEMENTARY_GROUPS)?;
+        let supplementary_gids = peer_groups(fd)?;
 
         // Get SO_PEERPIDFD if available (Linux-only).
         #[cfg(target_os = "linux")]
@@ -527,54 +527,70 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 /// The supplementary groups that the process of the peer of the socket `fd` had as it connected,
 /// from `SO_PEERGROUPS`.
 ///
-/// The groups are read into a buffer with a capacity of `nr_supp_gids` groups at first, and of as
-/// many groups as the peer has if it has more.
+/// The kernel writes them to a buffer on the stack with a capacity of [`STACK_GROUPS`] groups, from
+/// where they are copied to a vector of their size: the lookup allocates once, and not at all for a
+/// peer with no supplementary groups. Only a peer with more groups than the buffer holds gets a
+/// buffer on the heap.
 #[cfg(target_os = "linux")]
-fn peer_groups(
-    fd: BorrowedFd<'_>,
-    mut nr_supp_gids: libc::socklen_t,
-) -> io::Result<Vec<rustix::fs::Gid>> {
+fn peer_groups(fd: BorrowedFd<'_>) -> io::Result<Vec<rustix::fs::Gid>> {
     use rustix::fs::Gid;
-    use std::os::fd::AsRawFd;
 
-    let mut nr_supp_gids_in_bytes = nr_supp_gids * (size_of::<Gid>() as u32);
-    let mut supp_gids: Vec<Gid> = Vec::with_capacity(nr_supp_gids as usize);
-
-    loop {
-        let ret = unsafe {
-            libc::getsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERGROUPS,
-                supp_gids.as_mut_ptr().cast(),
-                &mut nr_supp_gids_in_bytes,
-            )
-        };
-        let err = io::Error::last_os_error();
-
-        // We encountered an error which is not about the size of our passed container.
-        if ret == -1 && err.raw_os_error() != Some(libc::ERANGE) {
-            return Err(err);
-        }
-
-        // If the number of groups returned is less than the requested size, we are done.
-        nr_supp_gids = nr_supp_gids_in_bytes / size_of::<Gid>() as u32;
-        if nr_supp_gids as usize <= supp_gids.capacity() {
-            supp_gids.shrink_to(nr_supp_gids as usize);
-            // SAFETY: `getsockopt` filled at least `nr_supp_gids` items in the buffer.
-            unsafe { supp_gids.set_len(nr_supp_gids as usize) };
-            break;
-        }
-
-        // Otherwise, the vector is too small. Reserve capacity for all the groups and try again.
-        // The vector is empty, so the capacity that it reserves is the capacity for them all.
-        supp_gids.reserve(nr_supp_gids as usize);
-        // SAFETY: The number of supplementary GIDs on Linux is bounded 65k which fits in
-        // u32.
-        nr_supp_gids_in_bytes = (supp_gids.capacity() as u32) * (size_of::<Gid>() as u32);
+    let mut buffer: [libc::gid_t; STACK_GROUPS] = [0; STACK_GROUPS];
+    let count = read_peer_groups(fd, &mut buffer)?;
+    if count > buffer.len() {
+        return peer_groups_on_heap(fd, count);
     }
 
-    Ok(supp_gids)
+    Ok(buffer[..count].iter().copied().map(Gid::from_raw).collect())
+}
+
+/// The supplementary groups of the peer of the socket `fd`, read into a buffer on the heap with a
+/// capacity of `count` groups, or of as many groups as the peer has, if it has more.
+#[cfg(target_os = "linux")]
+fn peer_groups_on_heap(fd: BorrowedFd<'_>, mut count: usize) -> io::Result<Vec<rustix::fs::Gid>> {
+    use rustix::fs::Gid;
+
+    loop {
+        let mut buffer: Vec<libc::gid_t> = vec![0; count];
+        count = read_peer_groups(fd, &mut buffer)?;
+        if count <= buffer.len() {
+            buffer.truncate(count);
+
+            return Ok(buffer.into_iter().map(Gid::from_raw).collect());
+        }
+    }
+}
+
+/// Read the supplementary groups of the peer of the socket `fd` into the buffer `groups`, and
+/// return how many groups the peer has. If the buffer is too small for them, read none of them,
+/// and return a count larger than the capacity of the buffer.
+#[cfg(target_os = "linux")]
+fn read_peer_groups(fd: BorrowedFd<'_>, groups: &mut [libc::gid_t]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    let size = size_of_val(groups);
+    let mut len = libc::socklen_t::try_from(size).unwrap_or(libc::socklen_t::MAX);
+    // SAFETY: The buffer `groups` holds the `len` bytes that the call writes at most, and `fd`
+    // stays open for as long as the call lasts.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERGROUPS,
+            groups.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    // The kernel tells the size of the groups, whether they fit in the buffer or not.
+    let count = usize::try_from(len).unwrap_or(usize::MAX) / size_of::<libc::gid_t>();
+    if ret == 0 {
+        return Ok(count);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ERANGE) if count > groups.len() => Ok(count),
+        _ => Err(err),
+    }
 }
 
 /// Probe whether `user.*` extended attributes can be set on a fresh socket.
@@ -617,11 +633,13 @@ const VARLINK_XATTR: &str = "user.varlink";
 /// The value is based on what is used in `zbus`, which comes from sdbus.
 const MAX_FDS: usize = 1024;
 
-// Linux can go up to NGROUPS_MAX supplementary groups (65K). It is safe to assume that
-// most users will have a couple of supplementary groups by default. We allocate 128
-// because integers are tiny.
+/// The capacity of the buffer on the stack that [`peer_groups`] reads the supplementary groups of a
+/// peer into.
+///
+/// Linux allows a process up to `NGROUPS_MAX` groups, 65536, but most users are in a few, and a
+/// buffer for 128 takes 512 bytes.
 #[cfg(target_os = "linux")]
-const INITIAL_NUMBER_SUPPLEMENTARY_GROUPS: libc::socklen_t = 128 as libc::socklen_t;
+const STACK_GROUPS: usize = 128;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -705,9 +723,23 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
-    /// The lookup of the groups of a peer reads them all, whatever the capacity of its buffer at
-    /// first: with too little, it grows the buffer to fit them all, rather than asking for them
-    /// again with the same buffer, forever.
+    /// The supplementary groups of a peer are those of its process, read into the buffer on the
+    /// stack.
+    ///
+    /// The peer of a socket pair is this process itself, so its groups are those of this process,
+    /// which has fewer of them than the buffer on the stack holds.
+    #[test]
+    fn peer_groups_are_those_of_its_process() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+
+        let groups = peer_groups(socket.as_fd()).unwrap();
+
+        assert_eq!(groups, rustix::process::getgroups().unwrap());
+    }
+
+    /// The lookup of the groups of a peer on the heap reads them all, whatever the capacity of its
+    /// buffer at first: with too little, it grows the buffer to fit them all, rather than asking
+    /// for them again with the same buffer, forever.
     ///
     /// The peer of a socket pair is this process itself, so its groups are those of this process.
     /// The lookup starts with each capacity from none to one more than the number of groups of the
@@ -727,10 +759,8 @@ mod tests {
             let capacities = capacities.clone();
             move || {
                 for capacity in capacities {
-                    let capacity = libc::socklen_t::try_from(capacity).unwrap();
-                    sender
-                        .send(peer_groups(socket.as_fd(), capacity).unwrap())
-                        .unwrap();
+                    let found = peer_groups_on_heap(socket.as_fd(), capacity).unwrap();
+                    sender.send(found).unwrap();
                 }
             }
         });
