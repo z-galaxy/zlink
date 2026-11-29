@@ -35,8 +35,9 @@ impl Credentials {
 
     /// The numeric process ID, on platforms that have this concept.
     ///
-    /// On Unix, this is the process ID defined by POSIX.
-    pub fn process_id(&self) -> Pid {
+    /// On Unix, this is the process ID defined by POSIX. It's `None` where it isn't known: on
+    /// FreeBSD and DragonFly, for any peer.
+    pub fn process_id(&self) -> Option<Pid> {
         self.basic.process_id
     }
 
@@ -75,12 +76,14 @@ impl Credentials {
 pub struct PassedCredentials {
     unix_user_id: Uid,
     unix_primary_group_id: Gid,
-    process_id: Pid,
+    process_id: Option<Pid>,
 }
 
 impl PassedCredentials {
     /// Create a new `PassedCredentials` instance.
-    pub fn new(unix_user_id: Uid, unix_primary_group_id: Gid, process_id: Pid) -> Self {
+    ///
+    /// Credentials without a process ID can't be passed over a socket: a write with them fails.
+    pub fn new(unix_user_id: Uid, unix_primary_group_id: Gid, process_id: Option<Pid>) -> Self {
         Self {
             unix_user_id,
             unix_primary_group_id,
@@ -95,8 +98,8 @@ impl PassedCredentials {
 
     /// The numeric process ID, on platforms that have this concept.
     ///
-    /// On Unix, this is the process ID defined by POSIX.
-    pub fn process_id(&self) -> Pid {
+    /// On Unix, this is the process ID defined by POSIX. It's `None` where it isn't known.
+    pub fn process_id(&self) -> Option<Pid> {
         self.process_id
     }
 

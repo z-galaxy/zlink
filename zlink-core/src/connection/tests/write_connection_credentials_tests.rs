@@ -20,7 +20,7 @@ enum TestMethod {
 fn sample_creds() -> PassedCredentials {
     // SAFETY: 1 is a valid PID.
     let pid = Pid::from_raw(1).unwrap();
-    PassedCredentials::new(Uid::ROOT, Gid::ROOT, pid)
+    PassedCredentials::new(Uid::ROOT, Gid::ROOT, Some(pid))
 }
 
 #[tokio::test]

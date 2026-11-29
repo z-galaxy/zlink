@@ -103,7 +103,7 @@ async fn passed_credentials_over_unix_socket() {
         let creds = PassedCredentials::new(
             rustix::process::getuid(),
             rustix::process::getgid(),
-            rustix::process::getpid(),
+            Some(rustix::process::getpid()),
         );
         client.set_credentials(Some(creds));
 
@@ -121,7 +121,7 @@ async fn passed_credentials_over_unix_socket() {
         .expect("credentials should be received");
     assert_eq!(received.unix_user_id(), rustix::process::getuid());
     assert_eq!(received.unix_primary_group_id(), rustix::process::getgid());
-    assert_eq!(received.process_id(), rustix::process::getpid());
+    assert_eq!(received.process_id(), Some(rustix::process::getpid()));
 
     client_task.await.unwrap();
 }

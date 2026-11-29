@@ -37,7 +37,7 @@ pub fn verify_gid(creds: &Credentials) -> Result<(), &'static str> {
 
 /// Verify PID matches current process.
 ///
-/// On FreeBSD < 13 and DragonFly BSD, PID may be 0.
+/// On FreeBSD and DragonFly BSD, the PID may be missing.
 pub fn verify_pid(creds: &Credentials) -> Result<(), &'static str> {
     let expected_pid = rustix::process::getpid();
     let pid_ok = is_pid_valid(creds.process_id(), expected_pid);
@@ -48,16 +48,16 @@ pub fn verify_pid(creds: &Credentials) -> Result<(), &'static str> {
 }
 
 /// Check if the credential PID matches expected, accounting for platform quirks.
-fn is_pid_valid(actual: Pid, expected: Pid) -> bool {
+fn is_pid_valid(actual: Option<Pid>, expected: Pid) -> bool {
     #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     {
-        // FreeBSD 13+ has PID support, older versions return 0.
-        // DragonFly BSD currently returns 0 (PID support TBD).
-        actual == expected || actual == Pid::from_raw(0).unwrap()
+        // FreeBSD 13+ supports peer PIDs, but zlink does not query them yet. DragonFly BSD
+        // support is unknown.
+        actual.is_none() || actual == Some(expected)
     }
     #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
     {
-        actual == expected
+        actual == Some(expected)
     }
 }
 

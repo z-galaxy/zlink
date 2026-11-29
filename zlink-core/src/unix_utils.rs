@@ -40,7 +40,11 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
                     RecvAncillaryMessage::ScmRights(rights) => fds.extend(rights),
                     #[cfg(target_os = "linux")]
                     RecvAncillaryMessage::ScmCredentials(ucreds) => {
-                        creds = Some(PassedCredentials::new(ucreds.uid, ucreds.gid, ucreds.pid));
+                        creds = Some(PassedCredentials::new(
+                            ucreds.uid,
+                            ucreds.gid,
+                            Some(ucreds.pid),
+                        ));
                     }
                     // Ignore the rest (currently non on Linux).
                     _ => (),
@@ -287,8 +291,15 @@ pub fn sendmsg(
 
     #[cfg(target_os = "linux")]
     if let Some(creds) = creds {
+        // The kernel only passes credentials with a process ID on.
+        let Some(pid) = creds.process_id() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "credentials without a process ID can't be passed",
+            ));
+        };
         let ucred = rustix::net::UCred {
-            pid: creds.process_id(),
+            pid,
             uid: creds.unix_user_id(),
             gid: creds.unix_primary_group_id(),
         };
@@ -315,7 +326,7 @@ pub fn sendmsg(
 /// - **macOS/iOS**: Uses `getpeereid()` for uid and `LOCAL_PEERPID` for pid.
 /// - **OpenBSD**: Uses `getpeereid()` for uid and `SO_PEERCRED` for pid.
 /// - **NetBSD**: Uses `getpeereid()` for uid and `LOCAL_PEEREID` for pid.
-/// - **FreeBSD/DragonFly**: Uses `getpeereid()` for uid. PID is 0 (FIXME: use `LOCAL_PEERCRED`).
+/// - **FreeBSD/DragonFly**: Uses `getpeereid()` for uid. No PID (FIXME: use `LOCAL_PEERCRED`).
 pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
     use std::os::fd::AsRawFd;
 
@@ -376,10 +387,10 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
         };
 
         #[cfg(target_os = "android")]
-        let creds = Credentials::new(PassedCredentials::new(uid, primary_gid, pid));
+        let creds = Credentials::new(PassedCredentials::new(uid, primary_gid, Some(pid)));
         #[cfg(target_os = "linux")]
         let creds = Credentials::new(
-            PassedCredentials::new(uid, primary_gid, pid),
+            PassedCredentials::new(uid, primary_gid, Some(pid)),
             supplementary_gids,
             process_fd,
         );
@@ -430,7 +441,6 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
             }
 
             rustix::process::Pid::from_raw(pid)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid peer PID"))?
         };
 
         #[cfg(target_os = "openbsd")]
@@ -462,7 +472,6 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 
             let creds = unsafe { creds.assume_init() };
             rustix::process::Pid::from_raw(creds.pid)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid peer PID"))?
         };
 
         #[cfg(target_os = "netbsd")]
@@ -496,12 +505,11 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 
             let creds = unsafe { creds.assume_init() };
             rustix::process::Pid::from_raw(creds.unp_pid)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid peer PID"))?
         };
 
         // FIXME: FreeBSD 13+ has cr_pid in xucred, DragonFly status unknown.
         #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        let pid = rustix::process::Pid::from_raw(0).unwrap();
+        let pid = None;
 
         Ok(Credentials::new(PassedCredentials::new(uid, gid, pid)))
     }
@@ -725,6 +733,22 @@ mod tests {
         let err =
             set_entrypoint_xattr(Path::new("test.sock"), "user.zlink.test", b"1").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Credentials without a process ID fail the write, before anything of it goes over the socket.
+    #[test]
+    fn credentials_without_a_pid_are_not_passed() {
+        use std::io::Read;
+
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let uid = rustix::process::getuid();
+        let creds = PassedCredentials::new(uid, rustix::process::getgid(), None);
+        let err = sendmsg(&a, b"x", &[], Some(&creds)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Nothing went over the socket.
+        b.set_nonblocking(true).unwrap();
+        let err = b.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     }
 
     /// The supplementary groups of a peer are those of its process, read into the buffer on the
