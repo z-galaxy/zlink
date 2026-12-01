@@ -111,17 +111,24 @@ impl MethodInfo {
         // Extract parameters (skip self).
         let mut params = Vec::new();
         for (idx, arg) in method.sig.inputs.iter().skip(1).enumerate() {
+            // Extract the zlink attributes of the parameter.
+            let param_attrs = match arg {
+                syn::FnArg::Typed(pat_type) => extract_param_attrs(&pat_type.attrs),
+                syn::FnArg::Receiver(_) => ParamAttrs::default(),
+            };
             let Some(mut param_info) = ParamInfo::from_fn_arg(arg) else {
+                if param_attrs.is_any() {
+                    return Err(Error::new_spanned(
+                        arg,
+                        "a parameter with `#[zlink(...)]` attributes must be named by an identifier",
+                    ));
+                }
                 continue;
             };
-            // Try to extract zlink attributes from the parameter.
-            if let syn::FnArg::Typed(pat_type) = arg {
-                let param_attrs = extract_param_attrs(&pat_type.attrs);
-                param_info.serialized_name = param_attrs.rename;
-                param_info.is_connection = param_attrs.is_connection;
-                param_info.is_fds = param_attrs.is_fds;
-                param_info.is_state = param_attrs.is_state;
-            }
+            param_info.serialized_name = param_attrs.rename;
+            param_info.is_connection = param_attrs.is_connection;
+            param_info.is_fds = param_attrs.is_fds;
+            param_info.is_state = param_attrs.is_state;
             // For streaming methods, the first param must be `more: bool`.
             if is_streaming && idx == 0 {
                 param_info.is_more = true;
@@ -512,6 +519,13 @@ struct ParamAttrs {
     is_state: bool,
 }
 
+impl ParamAttrs {
+    /// Whether the parameter has any of the attributes.
+    fn is_any(&self) -> bool {
+        self.rename.is_some() || self.is_connection || self.is_fds || self.is_state
+    }
+}
+
 /// Extract zlink attributes from parameter attributes.
 fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
     let mut result = ParamAttrs::default();
@@ -787,8 +801,29 @@ pub(super) fn extract_first_tuple_element(ty: &Type) -> Option<Type> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quote::ToTokens;
+    use quote::{ToTokens, quote};
     use syn::{FnArg, parse_quote};
+
+    #[test]
+    fn params_with_attributes_must_be_named_by_an_identifier() {
+        for params in [
+            quote! { #[zlink(fds)] _: Vec<OwnedFd> },
+            quote! { #[zlink(rename = "pair")] (a, b): (u32, u32) },
+        ] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self, #params) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{params}` must be rejected");
+            };
+            assert!(
+                err.to_string().contains("must be named by an identifier"),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn upgrade_cannot_be_combined_with_more_or_return_fds() {
