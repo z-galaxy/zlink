@@ -29,7 +29,8 @@ struct HandleBodyContext<'a> {
     stream_item_type_map: &'a BTreeMap<String, Ident>,
     interfaces: &'a [String],
     type_name: &'a str,
-    /// Whether streaming methods require boxing (any uses `impl Trait`).
+    /// Whether the streams of the streaming and deferred methods require boxing (any uses
+    /// `impl Trait`, which a deferred one always does).
     needs_stream_boxing: bool,
 }
 
@@ -130,11 +131,12 @@ pub(super) fn generate_trait_impls(
         impl_comments,
     )?;
 
-    // Generate the ReplyStreamParams enum for streaming methods.
+    // Generate the ReplyStreamParams enum for the streaming and deferred methods.
     let (reply_stream_params_enum, stream_item_type_map) =
         generate_reply_stream_params_enum(methods_info, &reply_stream_params_name);
 
-    // Generate the ReplyStreamError enum (only when at least one streaming method emits errors).
+    // Generate the ReplyStreamError enum (only when at least one streaming or deferred method
+    // emits errors).
     let (reply_stream_error_enum, stream_error_type_map) =
         generate_reply_stream_error_enum(methods_info, &reply_stream_error_name);
     let reply_stream_error_ty = if stream_error_type_map.is_empty() {
@@ -143,10 +145,11 @@ pub(super) fn generate_trait_impls(
         quote! { #reply_stream_error_name }
     };
 
-    // Check if any streaming method uses `impl Trait` (requires boxing).
+    // Check if any streaming or deferred method uses `impl Trait` (requires boxing), which a
+    // deferred one always does.
     let needs_stream_boxing = methods_info
         .iter()
-        .any(|m| m.is_streaming && m.stream_uses_impl_trait);
+        .any(|m| m.replies_through_stream() && m.stream_uses_impl_trait);
 
     // Generate the `handle` method body.
     let handle_body_ctx = HandleBodyContext {
@@ -212,14 +215,15 @@ pub(super) fn generate_trait_impls(
             #user_predicates
     };
 
-    // Check for streaming methods and determine stream types.
-    let has_streaming_methods = methods_info.iter().any(|m| m.is_streaming);
+    // Check for the methods that reply through the stream, the streaming and deferred ones, and
+    // determine the stream types.
+    let has_streaming_methods = methods_info.iter().any(|m| m.replies_through_stream());
 
     // Generate the ReplyStream type and enum (if using concrete types).
     let (reply_stream_type, reply_stream_params_type, reply_stream_enum) = if has_streaming_methods
     {
         if needs_stream_boxing {
-            // Use boxing when any streaming method uses `impl Trait`.
+            // Use boxing when any streaming or deferred method uses `impl Trait`.
             (
                 quote! {
                     ::std::boxed::Box<
@@ -251,8 +255,8 @@ pub(super) fn generate_trait_impls(
             )
         }
     } else {
-        // No streaming methods - use empty stream. The error type is `Infallible` (uninhabited)
-        // so the `Err` arm of the stream item is statically unreachable.
+        // No streaming or deferred methods - use empty stream. The error type is `Infallible`
+        // (uninhabited) so the `Err` arm of the stream item is statically unreachable.
         (
             quote! {
                 #crate_path::futures_util::stream::Empty<
@@ -594,7 +598,7 @@ fn build_stream_error_type_variant_map(methods_info: &[MethodInfo]) -> HashMap<S
     let mut variant_idx = 0;
 
     for method in methods_info {
-        if !method.is_streaming {
+        if !method.replies_through_stream() {
             continue;
         }
 
@@ -618,7 +622,7 @@ fn build_stream_item_type_variant_map(methods_info: &[MethodInfo]) -> BTreeMap<S
     let mut type_to_variant: BTreeMap<String, Ident> = BTreeMap::new();
 
     for method in methods_info {
-        if !method.is_streaming {
+        if !method.replies_through_stream() {
             continue;
         }
 
@@ -626,14 +630,12 @@ fn build_stream_item_type_variant_map(methods_info: &[MethodInfo]) -> BTreeMap<S
             continue;
         };
 
-        // Use a simple string representation to check for duplicates.
+        // Use a simple string representation to check for duplicates. The variants are named by
+        // index, as types of different paths can have the same name.
         let type_str = stream_item_type.to_token_stream().to_string();
+        let idx = type_to_variant.len();
         if let std::collections::btree_map::Entry::Vacant(e) = type_to_variant.entry(type_str) {
-            // Use the type name as the variant name.
-            let variant_name = extract_type_name(stream_item_type)
-                .map(|name| format_ident!("{}", name))
-                .unwrap_or_else(|| format_ident!("__Unknown"));
-            e.insert(variant_name);
+            e.insert(format_ident!("__ReplyStreamVariant{}", idx));
         }
     }
 
@@ -708,10 +710,11 @@ fn generate_reply_error_enum(
     (enum_def, error_type_map)
 }
 
-/// Generate the ReplyStreamError enum for errors emitted as streaming method items.
+/// Generate the ReplyStreamError enum for errors emitted as items of the streams of the streaming
+/// and deferred methods.
 ///
-/// Returns the (optional) enum definition and the type map. When no streaming method emits
-/// errors, the enum is omitted and `Infallible` is used as the associated type.
+/// Returns the (optional) enum definition and the type map. When no streaming or deferred method
+/// emits errors, the enum is omitted and `Infallible` is used as the associated type.
 fn generate_reply_stream_error_enum(
     methods_info: &[MethodInfo],
     enum_name: &Ident,
@@ -730,7 +733,7 @@ fn generate_reply_stream_error_enum(
 
     for (type_str, idx) in type_variant_pairs {
         for method in methods_info {
-            if !method.is_streaming {
+            if !method.replies_through_stream() {
                 continue;
             }
             let Some(ref err_type) = method.stream_error_type else {
@@ -768,7 +771,7 @@ fn generate_reply_stream_error_enum(
     (enum_def, type_map)
 }
 
-/// Generate the ReplyStreamParams enum for streaming method replies.
+/// Generate the ReplyStreamParams enum for the replies of the streaming and deferred methods.
 /// Returns the enum definition and the type map.
 fn generate_reply_stream_params_enum(
     methods_info: &[MethodInfo],
@@ -781,7 +784,7 @@ fn generate_reply_stream_params_enum(
     for (type_str, variant_name) in &type_map {
         // Find the actual stream item type from methods.
         for method in methods_info {
-            if !method.is_streaming {
+            if !method.replies_through_stream() {
                 continue;
             }
             let Some(ref item_type) = method.stream_item_type else {
@@ -797,7 +800,7 @@ fn generate_reply_stream_params_enum(
         }
     }
 
-    // If no streaming methods, generate an empty enum with a unit variant.
+    // If no streaming or deferred methods, generate an empty enum with a unit variant.
     if variants.is_empty() {
         let enum_def = quote! {
             #[allow(private_interfaces)]
@@ -893,7 +896,8 @@ fn build_stream_item_map_closure(map_body: &TokenStream, return_fds: bool) -> To
     }
 }
 
-/// This avoids boxing when all streaming methods return concrete types.
+/// This avoids boxing when all streaming methods return concrete types, and there's no deferred
+/// one.
 fn generate_reply_stream_enum(
     methods_info: &[MethodInfo],
     enum_name: &Ident,
@@ -1167,7 +1171,7 @@ fn generate_interface_descriptions(
                 // wrapper structs to appear redundantly as top-level type definitions in the IDL.
                 // A future enhancement could let users write `-> (field: type)` directly in the
                 // method attribute to sidestep the wrapper-struct requirement.
-                let out_params_const = if method.is_streaming {
+                let out_params_const = if method.replies_through_stream() {
                     method.stream_item_type.clone()
                 } else {
                     method.return_type.clone()
@@ -1265,8 +1269,8 @@ fn generate_interface_descriptions(
             })
             .collect();
 
-        // Collect error types for this interface, including those raised by streaming method
-        // items. Deduplicate using string representation.
+        // Collect error types for this interface, including those raised by the stream items of
+        // streaming and deferred methods. Deduplicate using string representation.
         let mut seen_error_types = HashSet::new();
         let error_types: Vec<TokenStream> = methods_info
             .iter()
@@ -1557,7 +1561,74 @@ fn generate_user_methods_match(
 
         // Build the return expression based on method type.
         // Each branch must produce a `HandleResult`, not a raw `MethodReply`.
-        let return_expr = if method.is_streaming {
+        let return_expr = if method.is_deferred {
+            // Deferred method - the future of the reply goes to the server as a stream of the
+            // reply alone, its items converted to the enum types.
+            let (output_pat, reply) = match &method.stream_item_type {
+                Some(item_type) => {
+                    let type_str = item_type.to_token_stream().to_string();
+                    let variant = stream_item_type_map
+                        .get(&type_str)
+                        .cloned()
+                        .unwrap_or_else(|| format_ident!("__Unknown"));
+                    let params = quote! { #reply_stream_params_name::#variant(__output) };
+
+                    (
+                        quote! { __output },
+                        quote! { #crate_path::Reply::new(::core::option::Option::Some(#params)) },
+                    )
+                }
+                None => (
+                    quote! { () },
+                    quote! { #crate_path::Reply::new(::core::option::Option::None) },
+                ),
+            };
+            let result_ty = quote! {
+                ::core::result::Result::<
+                    #crate_path::Reply<#reply_stream_params_name>,
+                    #reply_stream_error_ty,
+                >
+            };
+            let map_body = if method.stream_error_type.is_some() {
+                quote! {
+                    match __r {
+                        ::core::result::Result::Ok(#output_pat) => #result_ty::Ok(#reply),
+                        ::core::result::Result::Err(__err) => {
+                            #result_ty::Err(::core::convert::Into::into(__err))
+                        }
+                    }
+                }
+            } else {
+                quote! { { let #output_pat = __r; #result_ty::Ok(#reply) } }
+            };
+            let item_map = build_stream_item_map_closure(&map_body, false);
+            let output = method
+                .deferred_output
+                .as_ref()
+                .expect("deferred method must have deferred_output");
+
+            // The future is boxed as one of its declared output, which the method body, inlined
+            // where the method takes a `PeerInfo`, doesn't declare, and which the error type of
+            // its output is inferred from. The inlined body is an async block that returns the
+            // future, which clippy would take for one that forgot to await it.
+            wrap_handle_result_no_fds(quote! {
+                #[allow(clippy::async_yields_async)]
+                let __future: ::core::pin::Pin<
+                    ::std::boxed::Box<dyn ::core::future::Future<Output = #output>>,
+                > = ::std::boxed::Box::pin(#method_call);
+                let __stream = #crate_path::futures_util::stream::once(__future);
+                let __mapped = #crate_path::futures_util::StreamExt::map(__stream, #item_map);
+                let __boxed: ::std::boxed::Box<
+                    dyn #crate_path::futures_util::Stream<
+                            Item = #crate_path::service::ReplyStreamItem<
+                                #reply_stream_params_name,
+                                #reply_stream_error_ty,
+                            >
+                        > + ::core::marker::Unpin
+                > = ::std::boxed::Box::new(__mapped);
+                #crate_path::service::MethodReply::Deferred(__boxed)
+            })
+        } else if method.is_streaming {
             // Streaming method - wrap the stream to convert items to the enum type.
             // The stream produces Reply<T> items, we map to Reply<ReplyStreamParams>.
             let item_type = method
@@ -1576,7 +1647,7 @@ fn generate_user_methods_match(
             let method_variant_name = format_ident!("{}", method.varlink_name);
 
             let streaming_reply = if *needs_stream_boxing {
-                // Use boxing when any streaming method uses `impl Trait`.
+                // Use boxing when any streaming or deferred method uses `impl Trait`.
                 let map_body = build_stream_map_body(
                     method.stream_error_type.is_some(),
                     &stream_variant_name,
@@ -1601,7 +1672,8 @@ fn generate_user_methods_match(
                     #crate_path::service::MethodReply::Multi(__boxed)
                 }
             } else {
-                // Use enum variant when all streaming methods return concrete types.
+                // Use enum variant when all streaming methods return concrete types, and there's
+                // no deferred one.
                 quote! {
                     let __stream = #method_call;
                     #crate_path::service::MethodReply::Multi(

@@ -435,6 +435,9 @@ impl<'a> Codegen<'a> {
                 #krate::service::MethodReply::Multi(__stream) => {
                     #krate::service::MethodReply::Multi(#reply_stream::#variant(__stream))
                 }
+                #krate::service::MethodReply::Deferred(__stream) => {
+                    #krate::service::MethodReply::Deferred(#reply_stream::#variant(__stream))
+                }
                 #krate::service::MethodReply::Upgrade(__params, __state) => {
                     #krate::service::MethodReply::Upgrade(
                         __params.map(#reply_params::#variant),

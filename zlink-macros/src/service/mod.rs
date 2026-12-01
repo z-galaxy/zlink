@@ -148,11 +148,11 @@ fn expand(attr: TokenStream, input: TokenStream, mode: Mode) -> Result<TokenStre
     // Remove zlink attributes from method parameters.
     remove_zlink_param_attrs(&mut output_impl);
 
-    // Add `+ 'static` to streaming methods with `impl Trait` return types. This is required
-    // because the returned stream must outlive the `handle` call (it's stored in a Vec and polled
-    // independently). In Rust edition 2024, `impl Trait` captures all in-scope lifetimes by
-    // default, including the anonymous `&self` lifetime, making the stream non-`'static` without
-    // this explicit bound.
+    // Add `+ 'static` to the streaming and deferred methods with `impl Trait` return types. This
+    // is required because the returned stream, or the future of a deferred reply, must outlive the
+    // `handle` call (it's stored in a Vec and polled independently). In Rust edition 2024,
+    // `impl Trait` captures all in-scope lifetimes by default, including the anonymous `&self`
+    // lifetime, making them non-`'static` without this explicit bound.
     add_static_to_streaming_impl_trait(&mut output_impl, &methods_info);
 
     // Output the original impl block plus the generated trait impls.
@@ -202,7 +202,7 @@ fn remove_zlink_param_attrs(item_impl: &mut ItemImpl) {
     }
 }
 
-/// Add `+ 'static` bound to streaming methods that return `impl Trait`.
+/// Add `+ 'static` bound to streaming and deferred methods that return `impl Trait`.
 ///
 /// The `Service` trait requires `ReplyStream` to be `'static` since the stream outlives the
 /// `handle` call. In Rust 2024, `impl Trait` captures all in-scope lifetimes including `&self`,
@@ -210,7 +210,7 @@ fn remove_zlink_param_attrs(item_impl: &mut ItemImpl) {
 fn add_static_to_streaming_impl_trait(item_impl: &mut ItemImpl, methods_info: &[MethodInfo]) {
     let streaming_impl_trait_methods: std::collections::HashSet<_> = methods_info
         .iter()
-        .filter(|m| m.is_streaming && m.stream_uses_impl_trait)
+        .filter(|m| m.replies_through_stream() && m.stream_uses_impl_trait)
         .map(|m| m.name.to_string())
         .collect();
 

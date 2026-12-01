@@ -32,6 +32,14 @@ pub(super) struct MethodInfo {
     pub body: TokenStream,
     /// Whether this method returns a stream of replies (has `#[zlink(more)]`).
     pub is_streaming: bool,
+    /// Whether this method returns a future of its reply (has `#[zlink(deferred)]`), which the
+    /// server sends once it comes, while it serves the other connections meanwhile.
+    ///
+    /// The reply goes through the stream of replies too, so the item type of the stream is the
+    /// output type of the future (the `T` of `T` or `Result<T, E>`).
+    pub is_deferred: bool,
+    /// The output type of the future that a deferred method returns, as it's declared.
+    pub deferred_output: Option<Type>,
     /// The item type of the stream (the `T` in `Stream<Item = Reply<T>>` or
     /// `Stream<Item = Result<Reply<T>, E>>`).
     pub stream_item_type: Option<Type>,
@@ -39,7 +47,8 @@ pub(super) struct MethodInfo {
     pub stream_error_type: Option<Type>,
     /// The full return type for streaming methods (for generating enum variants).
     pub stream_return_type: Option<Type>,
-    /// Whether the streaming method returns `impl Trait` (requires boxing).
+    /// Whether the streaming method returns `impl Trait`, as a deferred one always does (requires
+    /// boxing).
     pub stream_uses_impl_trait: bool,
     /// Whether this method returns file descriptors (`#[zlink(return_fds)]`).
     pub return_fds: bool,
@@ -88,6 +97,25 @@ impl MethodInfo {
 
         // Check if this is a streaming method.
         let is_streaming = method_attrs.is_streaming;
+        // A deferred reply is a single one, which can't confirm an upgrade either, as nothing
+        // would take the connection over, and the file descriptors that a method returns go with
+        // a reply that it returns at once.
+        let is_deferred = method_attrs.is_deferred;
+        for (conflicts, attr) in [
+            (is_streaming, "streaming (`more`)"),
+            (method_attrs.is_upgrade, "upgrade (`upgrade`)"),
+            (
+                method_attrs.return_fds,
+                "return file descriptors (`return_fds`)",
+            ),
+        ] {
+            if is_deferred && conflicts {
+                return Err(Error::new_spanned(
+                    &method.sig,
+                    format!("method cannot be both deferred (`deferred`) and {attr}"),
+                ));
+            }
+        }
 
         // Check if this is an upgrade method. A single reply confirms an upgrade so it can't be a
         // stream. It can't send file descriptors with the reply either since the write half can
@@ -211,6 +239,7 @@ impl MethodInfo {
         }
 
         // Extract return type and check if it's a Result or Stream.
+        let mut deferred_output = None;
         let (
             return_type,
             returns_result,
@@ -353,6 +382,27 @@ impl MethodInfo {
                     }
                 }
             }
+        } else if is_deferred {
+            // A deferred method is an `async fn` that returns `impl Future<Output = T>` or
+            // `impl Future<Output = Result<T, E>>`, whose output is its reply.
+            let message = "deferred methods must be `async fn`s that return `impl Future<Output = \
+                           T>` or `impl Future<Output = Result<T, E>>`";
+            if method.sig.asyncness.is_none() {
+                return Err(Error::new_spanned(&method.sig, message));
+            }
+            let output = match &method.sig.output {
+                ReturnType::Default => return Err(Error::new_spanned(&method.sig, message)),
+                ReturnType::Type(_, ty) => {
+                    extract_future_output_type(ty).ok_or_else(|| Error::new_spanned(ty, message))?
+                }
+            };
+            deferred_output = Some(output.clone());
+            let (item_type, err_type) = match extract_result_types(&output) {
+                Some((ok_type, err_type)) => (ok_type, Some(err_type)),
+                None => (Some(output).filter(|ty| !is_unit_type(ty)), None),
+            };
+
+            (None, false, None, item_type, err_type, None, true)
         } else {
             // For non-streaming methods, extract Result types as before.
             match &method.sig.output {
@@ -405,6 +455,8 @@ impl MethodInfo {
             error_type,
             body,
             is_streaming,
+            is_deferred,
+            deferred_output,
             stream_item_type,
             stream_error_type,
             stream_return_type,
@@ -421,6 +473,12 @@ impl MethodInfo {
         self.interface
             .as_ref()
             .map(|iface| format!("{}.{}", iface, self.varlink_name))
+    }
+
+    /// Whether this method replies through the stream of replies: a streaming method does, and so
+    /// does a deferred one, with a stream of its single reply.
+    pub(super) fn replies_through_stream(&self) -> bool {
+        self.is_streaming || self.is_deferred
     }
 
     /// Whether this method has a `#[zlink(peer_info)]` parameter.
@@ -450,6 +508,8 @@ struct MethodAttrs {
     rename: Option<LitStr>,
     /// Whether this method returns a stream of replies.
     is_streaming: bool,
+    /// Whether this method returns a future of its reply.
+    is_deferred: bool,
     /// Whether this method returns file descriptors.
     return_fds: bool,
     /// Whether this method upgrades its connection to another protocol.
@@ -498,6 +558,11 @@ impl MethodAttrs {
                         return Err(meta.error("duplicate `more` attribute"));
                     }
                     result.is_streaming = true;
+                } else if meta.path.is_ident("deferred") {
+                    if result.is_deferred {
+                        return Err(meta.error("duplicate `deferred` attribute"));
+                    }
+                    result.is_deferred = true;
                 } else if meta.path.is_ident("return_fds") {
                     if result.return_fds {
                         return Err(meta.error("duplicate `return_fds` attribute"));
@@ -739,6 +804,33 @@ pub(super) fn extract_stream_item_type(ty: &Type) -> Option<Type> {
     }
 }
 
+/// Extract the `Output` type from `impl Future<Output = T>`.
+fn extract_future_output_type(ty: &Type) -> Option<Type> {
+    let Type::ImplTrait(impl_trait) = ty else {
+        return None;
+    };
+
+    impl_trait.bounds.iter().find_map(|bound| {
+        let syn::TypeParamBound::Trait(trait_bound) = bound else {
+            return None;
+        };
+        let last_segment = trait_bound.path.segments.last()?;
+        if last_segment.ident != "Future" {
+            return None;
+        }
+        let PathArguments::AngleBracketed(args) = &last_segment.arguments else {
+            return None;
+        };
+
+        args.args.iter().find_map(|arg| match arg {
+            GenericArgument::AssocType(assoc_type) if assoc_type.ident == "Output" => {
+                Some(assoc_type.ty.clone())
+            }
+            _ => None,
+        })
+    })
+}
+
 /// Extract the `Item` type from a trait bound like `Stream<Item = T>`.
 fn extract_stream_item_from_trait_bound(trait_bound: &syn::TraitBound) -> Option<Type> {
     // Check if this is a Stream trait.
@@ -905,6 +997,91 @@ mod tests {
                 .starts_with("`#[zlink(connection)]` was replaced by `#[zlink(peer_info)]`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn deferred_cannot_be_combined_with_more_upgrade_or_return_fds() {
+        for (attrs, conflict) in [
+            (
+                "deferred, more",
+                "deferred (`deferred`) and streaming (`more`)",
+            ),
+            (
+                "deferred, upgrade",
+                "deferred (`deferred`) and upgrade (`upgrade`)",
+            ),
+            (
+                "deferred, return_fds",
+                "deferred (`deferred`) and return file descriptors (`return_fds`)",
+            ),
+        ] {
+            let attrs: TokenStream = attrs.parse().unwrap();
+            let mut method: ImplItemFn = parse_quote! {
+                #[zlink(#attrs)]
+                async fn probe(&self) -> impl Future<Output = Reply> { async { todo!() } }
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{attrs}` must be rejected");
+            };
+            assert_eq!(
+                err.to_string(),
+                format!("method cannot be both {conflict}"),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_method_returns_future_of_reply() {
+        for (output, item, error) in [
+            ("Reply", Some("Reply"), None),
+            ("Result<Reply, Error>", Some("Reply"), Some("Error")),
+            ("()", None, None),
+            ("Result<(), Error>", None, Some("Error")),
+        ] {
+            let output: Type = syn::parse_str(output).unwrap();
+            let mut method: ImplItemFn = parse_quote! {
+                #[zlink(deferred)]
+                async fn probe(&self) -> impl Future<Output = #output> { async { todo!() } }
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let info = MethodInfo::extract(&mut method, &mut interface).unwrap();
+            assert!(info.is_deferred && info.replies_through_stream());
+            let to_string = |ty: Option<Type>| ty.map(|ty| ty.to_token_stream().to_string());
+            assert_eq!(to_string(info.stream_item_type).as_deref(), item);
+            assert_eq!(to_string(info.stream_error_type).as_deref(), error);
+            // The attribute is removed from the method.
+            assert!(method.attrs.is_empty());
+        }
+
+        let rejected: [ImplItemFn; 4] = [
+            parse_quote! { #[zlink(deferred)] async fn probe(&self) {} },
+            parse_quote! { #[zlink(deferred)] async fn probe(&self) -> Reply { todo!() } },
+            parse_quote! {
+                #[zlink(deferred)]
+                async fn probe(&self) -> impl Stream<Item = Reply> { todo!() }
+            },
+            parse_quote! {
+                #[zlink(deferred)]
+                fn probe(&self) -> impl Future<Output = Reply> { async { todo!() } }
+            },
+        ];
+        for mut method in rejected {
+            let mut interface = Some("org.example.probe".to_owned());
+            let sig = method.sig.to_token_stream().to_string();
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{sig}` must be rejected");
+            };
+            assert!(
+                err.to_string()
+                    .starts_with("deferred methods must be `async fn`s"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

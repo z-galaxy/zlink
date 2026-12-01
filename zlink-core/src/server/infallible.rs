@@ -8,7 +8,8 @@ use serde::{Serialize, Serializer};
 ///
 /// Recommended choice for [`Service::ReplyError`] and [`Service::ReplyStreamError`] when the
 /// corresponding methods cannot fail. The [`interface`] macro also picks it for
-/// [`Service::ReplyStreamError`] when no streaming method declares an error type.
+/// [`Service::ReplyStreamError`] when none of its streaming or deferred methods declares an error
+/// type.
 ///
 /// It exists because of [serde-rs/serde#2740]: `core::convert::Infallible` has no `Serialize`
 /// impl in `serde`, which makes it unusable for trait associated types bounded by `Serialize`.

@@ -1447,6 +1447,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   `types` on the impl block does.
 /// * `#[zlink(more)]` - Mark a method that can send multiple replies. See [Streaming
 ///   Methods](#streaming-methods).
+/// * `#[zlink(deferred)]` - Mark a method that returns the future of its reply, which the server
+///   sends once it comes, serving the other connections meanwhile. See [Deferred
+///   Replies](#deferred-replies).
 /// * `#[zlink(return_fds)]` - Mark a method that returns file descriptors along with its reply. See
 ///   [File Descriptors](#file-descriptors).
 /// * `#[zlink(upgrade)]` - Mark a method that upgrades its connection to another protocol. The
@@ -1797,6 +1800,103 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///             })
 ///             .collect();
 ///         futures_util::stream::iter(items)
+///     }
+/// }
+/// ```
+///
+/// # Deferred Replies
+///
+/// A `Server` handles one method call at a time, so that methods can take `&mut self` without any
+/// locks, and a method that waits, such as for a timer, for I/O or for another service, holds up
+/// the method calls on all the other connections meanwhile. An `async fn` marked with
+/// `#[zlink(deferred)]` returns the future of its reply instead, as `impl Future<Output = T>` or
+/// `impl Future<Output = Result<T, E>>`. The method itself runs as any other does, with the
+/// interface at hand, and the server then serves the other connections while the future runs, and
+/// sends its output as the reply once it comes. The future can't borrow the interface, its state or
+/// the parameters of the method, as it outlives the call to the method, so it takes what it needs
+/// along by value. The calls on the same connection are only handled once the reply is sent, as
+/// Varlink requires, and a one-way call runs the future all the same, but gets no reply. A server
+/// that stops waits for the future, as for any call in progress, and handles no other call
+/// meanwhile, so a future that waits for another client must also complete once the service is
+/// told to stop. A `MultiServer`, which serves each connection with a service of its own, serves
+/// the other connections while any method waits, and deferred replies as a `Server` does, so that a
+/// service can be served by either server.
+///
+/// In the interface description, the method is like any other: its output parameters are the fields
+/// of `T`, and the errors of `E` are listed as those of a method that returns `Result<T, E>` are.
+/// Deferred methods can't be combined with `#[zlink(more)]`, `#[zlink(upgrade)]` or
+/// `#[zlink(return_fds)]`.
+///
+/// ```rust
+/// use zlink::{interface, introspect::Type};
+///
+/// #[derive(Debug, serde::Serialize, Type)]
+/// struct Rebuilt {
+///     entries: u64,
+/// }
+///
+/// struct Index {
+///     path: String,
+///     rebuilds: u64,
+/// }
+///
+/// #[interface("org.example.index")]
+/// impl Index {
+///     #[zlink(deferred)]
+///     async fn rebuild(&mut self) -> impl Future<Output = Rebuilt> {
+///         // The method has the interface at hand...
+///         self.rebuilds += 1;
+///         let path = self.path.clone();
+///
+///         // ...but the future of its reply doesn't.
+///         async move {
+///             let entries = rebuild_index(&path).await;
+///
+///             Rebuilt { entries }
+///         }
+///     }
+/// }
+/// # async fn rebuild_index(_path: &str) -> u64 { 0 }
+/// ```
+///
+/// A future that borrows the interface doesn't compile:
+///
+/// ```rust,compile_fail
+/// # use zlink::{interface, introspect::Type};
+/// # #[derive(Debug, serde::Serialize, Type)]
+/// # struct Rebuilt { entries: u64 }
+/// # struct Index { path: String }
+/// # async fn rebuild_index(_path: &str) -> u64 { 0 }
+/// #[interface("org.example.index")]
+/// impl Index {
+///     #[zlink(deferred)]
+///     async fn rebuild(&mut self) -> impl Future<Output = Rebuilt> {
+///         async move {
+///             let entries = rebuild_index(&self.path).await;
+///
+///             Rebuilt { entries }
+///         }
+///     }
+/// }
+/// ```
+///
+/// Nor does one that borrows a parameter of the method:
+///
+/// ```rust,compile_fail
+/// # use zlink::{interface, introspect::Type};
+/// # #[derive(Debug, serde::Serialize, Type)]
+/// # struct Rebuilt { entries: u64 }
+/// # struct Index;
+/// # async fn rebuild_index(_path: &str) -> u64 { 0 }
+/// #[interface("org.example.index")]
+/// impl Index {
+///     #[zlink(deferred)]
+///     async fn rebuild(&mut self, path: &str) -> impl Future<Output = Rebuilt> {
+///         async move {
+///             let entries = rebuild_index(path).await;
+///
+///             Rebuilt { entries }
+///         }
 ///     }
 /// }
 /// ```

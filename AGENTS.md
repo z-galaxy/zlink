@@ -73,6 +73,8 @@ This is a Rust workspace implementing an asynchronous Varlink IPC library. The a
 - **MultiServer**: A server that serves each connection with a service of its own, which a closure
   or another `MakeService` makes, all of them concurrently from one task, so a method that waits
   holds up no other connection
+- **Deferred replies**: An `#[interface]` method marked `#[zlink(deferred)]` returns the future of
+  its reply (`MethodReply::Deferred`), which the server polls while it serves the other connections
 - **Interface**: Trait for one interface of a service, with the state that the interfaces share;
   `#[interface]` implements it for the type of an `impl` block
 - **Service**: Trait defining IPC service implementations; `#[derive(Service)]` implements it for a
