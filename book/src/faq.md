@@ -41,9 +41,10 @@ than true concurrency, with none of the coordination.
 
 The `Server` handles one method call at a time, which is what lets the methods of a service take
 `&mut self` without any locks ([exterior mutability](design.html#a-server-without-locks)). A
-method that waits for a while therefore holds up the calls on every other connection. Either have
-it reply through a [streaming method](service.html#streaming-methods), whose replies the server
-sends as they come while it goes on serving the other calls, or serve each connection with
+method that waits for a while therefore holds up the calls on every other connection. Have it
+[defer its reply](service.html#deferring-replies), which the server waits for while it goes on
+serving the other calls, have it reply through a [streaming method](service.html#streaming-methods),
+whose replies the server sends as they come, or serve each connection with
 [a service of its own](service.html#serving-each-connection-with-a-service-of-its-own) through a
 `MultiServer`, which handles the calls on different connections concurrently.
 

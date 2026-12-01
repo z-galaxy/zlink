@@ -92,8 +92,11 @@ atomics, copies, and cross-task hand-offs buys back much more than parallel hand
 Compute-heavy methods can always spawn work off and [stream results
 back](service.html#streaming-methods).
 
-Where methods spend their time waiting instead — on a disk, a timer or another service — a
-`MultiServer` keeps the same model one level down: each connection gets a
+Where methods spend their time waiting instead — on a disk, a timer or another service — they can
+[defer their replies](service.html#deferring-replies): the server goes on serving the other calls
+while the reply is on its way, from a future that takes what it needs along rather than borrowing
+the service. Where a method needs its service as it waits, a `MultiServer` keeps the same model one
+level down: each connection gets a
 [service of its own](service.html#serving-each-connection-with-a-service-of-its-own), all of them
 still driven from the one task. Each service still takes `&mut self` without locks, while a call
 that waits on one connection no longer holds up the others. Only what the connections share needs

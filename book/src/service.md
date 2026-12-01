@@ -181,19 +181,67 @@ contention, no deadlocks, at zero runtime cost.
 the [Design for efficiency](design.html) chapter explains why this model, combined with cheap
 connections and pipelining, usually comes out *ahead*. If a method genuinely needs long-running
 work, spawn a task for it and stream progress back through a
-[streaming method](#streaming-methods), or serve
-[each connection with a service of its own](#serving-each-connection-with-a-service-of-its-own).
+[streaming method](#streaming-methods). If it waits rather than computes, [defer its
+reply](#deferring-replies), or serve [each connection with a service of its
+own](#serving-each-connection-with-a-service-of-its-own).
+
+## Deferring replies
+
+A method that waits — for a disk, a timer or another service — holds up the method calls of every
+other client while it does, since the `Server` handles one call at a time. Mark it with
+`#[zlink(deferred)]` and have it return the *future* of its reply instead: the method itself still
+runs with `&mut self` at hand, and the server then serves the other connections while the future
+runs, sending its output as the reply once it comes:
+
+```rust,noplayground
+# #[derive(Debug, serde::Serialize, serde::Deserialize, zlink::introspect::Type)]
+# struct Rebuilt { entries: u64 }
+# async fn rebuild_index(_path: &str) -> u64 { 0 }
+struct Index {
+    path: String,
+    rebuilds: u64,
+}
+
+#[zlink::interface("org.zlink.Index")]
+impl Index {
+    #[zlink(deferred)]
+    async fn rebuild(&mut self) -> impl Future<Output = Rebuilt> {
+        // Exclusive access to the state, as in any other method...
+        self.rebuilds += 1;
+        let path = self.path.clone();
+
+        // ...and none in the future, which takes what it needs along.
+        async move {
+            let entries = rebuild_index(&path).await;
+            Rebuilt { entries }
+        }
+    }
+}
+
+#[derive(zlink::Service)]
+struct IndexService(Index);
+```
+
+The future can't borrow the interface, its state or the parameters of the method — the compiler
+won't let it — so the state stays exclusive to one method at a time and still needs no lock. To a
+client, the method is like any other: no `more` flag, a single reply, and the same interface
+description; returning `impl Future<Output = Result<T, E>>` replies with an error just as returning
+`Result<T, E>` does. The calls on the same connection wait for the reply, as Varlink wants them
+handled in order. A server that [stops gracefully](restarts.html) waits for the deferred replies to
+come, as it does for the other calls in progress, and handles no other call meanwhile: a future that
+waits for another client must also complete once the service is told to stop.
 
 ## Serving each connection with a service of its own
 
-A method that waits — for a disk, a timer or another service — holds up the method calls of every
-other client while it does, since the `Server` handles one call at a time. `MultiServer` makes a
-service for each connection that it accepts instead, with a closure that it calls with the
-connection, and serves the connections concurrently: while a call on one connection waits, the calls
-on the others are handled. Each service is dropped along with its connection, once the server finds
-the connection closed. Like the `Server`, it spawns no tasks, and its methods still take `&mut self`
-without any locks, since nothing but its connection reaches a service. The calls on each connection
-are still handled one after the other, as Varlink requires.
+The future of a deferred reply can't borrow the service, so a method that needs its service while it
+waits still holds up the method calls of every other client. `MultiServer` makes a service for each
+connection that it accepts instead, with a closure that it calls with the connection, and serves the
+connections concurrently: while a call on one connection waits, the calls on the others are handled.
+Each service is dropped along with its connection, once the server finds the connection closed. Like
+the `Server`, it spawns no tasks, and its methods still take `&mut self` without any locks, since
+nothing but its connection reaches a service. The calls on each connection are still handled one
+after the other, as Varlink requires. It serves deferred replies as the `Server` does, so that a
+service can be served by either.
 
 What the connections share, the services each hold an `Rc` of, which the closure clones:
 
@@ -654,11 +702,11 @@ if let Err(e) = listener.set_xattr("user.userdb.uid", "1000-1999") {
 ## Under the hood: the `Service` and `Interface` traits
 
 The `zlink::Service` trait is what a `Server` serves. Its `handle` method receives each incoming
-`Call` and returns a `MethodReply` (single reply, error, stream, or upgrade). An upgrade reply comes
-with a value of the trait's `Upgrade` type, which implements `TakeOver` to take the connection over
-once the reply is sent. You can implement the trait by hand for maximum control — the generated
-introspection then becomes your responsibility — but for nearly all services, the two macros are the
-way to go.
+`Call` and returns a `MethodReply` (single reply, error, stream, deferred reply, or upgrade). An
+upgrade reply comes with a value of the trait's `Upgrade` type, which implements `TakeOver` to take
+the connection over once the reply is sent. You can implement the trait by hand for maximum control
+— the generated introspection then becomes your responsibility — but for nearly all services, the
+two macros are the way to go.
 
 `service::Interface` is the `Service` trait for a single interface, which also gets the state that
 the interfaces share. The `interface` macro implements it for the type of the `impl` block: it
