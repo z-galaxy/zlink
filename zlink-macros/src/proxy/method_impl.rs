@@ -192,8 +192,14 @@ pub(super) fn generate_method_impl(
     // body
     let mut method_sig = method.sig.clone();
     method_sig.output = syn::parse2(quote! { -> #return_type })?;
+    // The stream of a `more` method implements `Debug` even where the trait doesn't declare it,
+    // which callers on a `Connection` can rely on, so the method refines the trait's on purpose.
+    let allow_refining = method_attrs
+        .is_streaming
+        .then(|| quote! { #[allow(refining_impl_trait)] });
 
     Ok(quote! {
+        #allow_refining
         #method_sig
         {
             #implementation
@@ -472,7 +478,7 @@ fn generate_streaming_method(
             #crate_path::Result<
                 impl #crate_path::futures_util::stream::Stream<
                     Item = #crate_path::Result<(::core::result::Result<#reply_type, #error_type>, ::std::vec::Vec<::std::os::fd::OwnedFd>)>
-                >
+                > + ::core::fmt::Debug
             >
         }
     } else {
@@ -480,20 +486,25 @@ fn generate_streaming_method(
             #crate_path::Result<
                 impl #crate_path::futures_util::stream::Stream<
                     Item = #crate_path::Result<::core::result::Result<#reply_type, #error_type>>
-                >
+                > + ::core::fmt::Debug
             >
         }
     };
 
     #[cfg(feature = "std")]
-    let send_call_args = quote! { &call, #fds_init };
+    let call_args = quote! { &call, #fds_init };
     #[cfg(not(feature = "std"))]
-    let send_call_args = quote! { &call };
+    let call_args = quote! { &call };
 
+    // The call is sent as a chain of one, so that its replies come in the stream that
+    // `Chain::send` returns.
     let send_and_receive = quote! {
         #method_call_setup
         let call = #crate_path::Call::new(method_call).set_more(true);
-        self.send_call(#send_call_args).await?;
+        let stream = self
+            .chain_call(#call_args)?
+            .send::<#reply_type, #error_type>()
+            .await?;
     };
 
     #[cfg(feature = "std")]
@@ -534,11 +545,6 @@ fn generate_streaming_method(
 
     let implementation = quote! {
         #send_and_receive
-
-        let stream = #crate_path::connection::chain::ReplyStream::<#reply_type, #error_type>::new(
-            self.read_mut(),
-            1,
-        );
 
         use #crate_path::futures_util::stream::{Stream, StreamExt};
         Ok(#map_stream)

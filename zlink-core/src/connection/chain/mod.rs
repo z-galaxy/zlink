@@ -1,10 +1,11 @@
 //! Chain method calls.
 
 mod reply_stream;
-pub use reply_stream::ReplyStream;
 
 use crate::{Call, Connection, Result, connection::Socket};
 use core::fmt::Debug;
+use futures_util::stream::Stream;
+use reply_stream::ChainResult;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// A chain of method calls that will be sent together.
@@ -85,9 +86,22 @@ where
     /// that allows reading the replies.
     ///
     /// In std mode, each reply includes any file descriptors received.
+    ///
+    /// The replies are of owned types (`DeserializeOwned`), as they can't borrow from the buffer
+    /// that the connection reads into, which the next reply reuses. This limitation may be lifted
+    /// in the future when Rust supports lending streams.
+    ///
+    /// The stream is `Send` if the connection and the futures of its socket are, so that a task
+    /// that holds it across an `.await` can run on a multi-threaded runtime. It isn't `Unpin`, so
+    /// it needs to be pinned to be polled, e.g. with [`core::pin::pin!`], or boxed with
+    /// [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't `Send`, which also gives it
+    /// a type that can be named, e.g. to keep it in a field.
+    ///
+    /// [`StreamExt::boxed`]: futures_util::StreamExt::boxed
+    /// [`StreamExt::boxed_local`]: futures_util::StreamExt::boxed_local
     pub async fn send<ReplyParams, ReplyError>(
         self,
-    ) -> Result<ReplyStream<'c, ReplyParams, ReplyError>>
+    ) -> Result<impl Stream<Item = Result<ChainResult<ReplyParams, ReplyError>>> + Debug + 'c>
     where
         ReplyParams: DeserializeOwned + Debug,
         ReplyError: DeserializeOwned + Debug,
@@ -95,7 +109,7 @@ where
         // Flush all enqueued calls.
         self.connection.write.flush().await?;
 
-        Ok(ReplyStream::new(
+        Ok(reply_stream::new(
             self.connection.read_mut(),
             self.reply_count,
         ))
@@ -125,8 +139,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Call;
-    use futures_util::pin_mut;
+    use crate::{
+        Call,
+        connection::socket::{ReadHalf, ReadResult},
+    };
+    use alloc::{rc::Rc, sync::Arc, task::Wake};
+    use core::{
+        cell::RefCell,
+        pin::{Pin, pin},
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Waker},
+    };
+    use futures_util::{FutureExt, Stream, pin_mut};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -145,7 +169,7 @@ mod tests {
     }
 
     // Use consolidated mock socket from test_utils.
-    use crate::test_utils::mock_socket::MockSocket;
+    use crate::test_utils::mock_socket::{MockSocket, MockWriteHalf};
 
     #[tokio::test]
     async fn homogeneous_calls() -> crate::Result<()> {
@@ -287,6 +311,97 @@ mod tests {
         assert_eq!(user.unwrap().parameters().unwrap().id, 2);
 
         assert!(replies.next().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replies_end_at_a_malformed_reply() -> crate::Result<()> {
+        let responses = [
+            r#"{"parameters":{"id":1},"continues":true}"#,
+            r#"{"parameters":{"di":2},"continues":true}"#,
+            r#"{"parameters":{"id":3}}"#,
+        ];
+        let socket = MockSocket::with_responses(&responses);
+        let mut conn = Connection::new(socket);
+
+        let call1 = Call::new(GetUser { id: 1 }).set_more(true);
+        let call2 = Call::new(GetUser { id: 3 });
+
+        {
+            #[cfg(feature = "std")]
+            let replies = conn
+                .chain_call::<GetUser>(&call1, vec![])?
+                .append(&call2, vec![])?
+                .send::<User, ApiError>()
+                .await?;
+            #[cfg(not(feature = "std"))]
+            let replies = conn
+                .chain_call::<GetUser>(&call1)?
+                .append(&call2)?
+                .send::<User, ApiError>()
+                .await?;
+
+            use futures_util::stream::StreamExt;
+            pin_mut!(replies);
+
+            #[cfg(feature = "std")]
+            let (user, _fds) = replies.next().await.unwrap()?;
+            #[cfg(not(feature = "std"))]
+            let user = replies.next().await.unwrap()?;
+            assert_eq!(user.unwrap().parameters().unwrap().id, 1);
+
+            // Whether the malformed reply continues can't be told, nor which call the replies after
+            // it belong to, so the replies end with its error.
+            let error = replies.next().await.unwrap().unwrap_err();
+            assert!(matches!(error, crate::Error::Json(_)), "{error:?}");
+            assert!(replies.next().await.is_none());
+        }
+
+        // The reply after it is left to receive.
+        #[cfg(feature = "std")]
+        let (user, _fds) = conn.receive_reply::<User, ApiError>().await?;
+        #[cfg(not(feature = "std"))]
+        let user = conn.receive_reply::<User, ApiError>().await?;
+        assert_eq!(user.unwrap().parameters().unwrap().id, 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn replies_keep_the_read_in_flight() -> crate::Result<()> {
+        let wire = Rc::new(RefCell::new(Wire::default()));
+        let mut conn = Connection::new(ForgetfulSocket(wire.clone()));
+        let call = Call::new(GetUser { id: 1 });
+        #[cfg(feature = "std")]
+        let chain = conn.chain_call::<GetUser>(&call, vec![])?;
+        #[cfg(not(feature = "std"))]
+        let chain = conn.chain_call::<GetUser>(&call)?;
+        let replies = chain.send::<User, ApiError>().now_or_never();
+        let mut replies = pin!(replies.expect("the call isn't sent at once")?);
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(task.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(replies.as_mut().poll_next(&mut cx).is_pending());
+
+        // The reply comes in, and the socket wakes the read that waits for it, which it couldn't if
+        // the stream had dropped that read.
+        let data = br#"{"parameters":{"id":1}}"#;
+        wire.borrow_mut().data.extend_from_slice(data);
+        wire.borrow_mut().data.push(b'\0');
+        let waiting = wire.borrow_mut().waiting.take();
+        waiting.expect("the read in flight was dropped").wake();
+        assert!(task.woken.load(Ordering::Relaxed));
+
+        let Poll::Ready(Some(result)) = replies.as_mut().poll_next(&mut cx) else {
+            panic!("the reply isn't received");
+        };
+        #[cfg(feature = "std")]
+        let (user, _fds) = result?;
+        #[cfg(not(feature = "std"))]
+        let user = result?;
+        assert_eq!(user.unwrap().parameters().unwrap().id, 1);
+        assert!(matches!(replies.poll_next(&mut cx), Poll::Ready(None)));
+
         Ok(())
     }
 
@@ -815,5 +930,124 @@ mod tests {
             .await?;
 
         Ok(())
+    }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn more_method_of_a_proxy() -> crate::Result<()> {
+        let responses = [
+            r#"{"parameters":{"id":1},"continues":true}"#,
+            r#"{"parameters":{"id":2}}"#,
+        ];
+        let socket = MockSocket::with_responses(&responses);
+        let mut conn = Connection::new(socket);
+
+        use futures_util::stream::StreamExt;
+        let users = conn.users().await?;
+        // The stream implements `Debug`, though the trait doesn't declare it.
+        let _: &dyn core::fmt::Debug = &users;
+        pin_mut!(users);
+        assert_eq!(users.next().await.unwrap()?.unwrap().id, 1);
+        assert_eq!(users.next().await.unwrap()?.unwrap().id, 2);
+        assert!(users.next().await.is_none());
+
+        Ok(())
+    }
+
+    // Without `std`, the macro generates other code for a `more` method, which this builds too.
+    #[cfg(feature = "proxy")]
+    #[crate::proxy(interface = "org.example.Users", crate = "crate")]
+    trait UsersProxy {
+        #[zlink(more)]
+        async fn users(
+            &mut self,
+        ) -> crate::Result<
+            impl futures_util::stream::Stream<
+                Item = crate::Result<core::result::Result<User, ApiError>>,
+            >,
+        >;
+    }
+
+    /// A socket whose reads wait for data as those on a readiness future do, as
+    /// [`ForgetfulReadHalf`] says.
+    #[derive(Debug)]
+    struct ForgetfulSocket(Rc<RefCell<Wire>>);
+
+    impl Socket for ForgetfulSocket {
+        type ReadHalf = ForgetfulReadHalf;
+        type WriteHalf = MockWriteHalf;
+
+        fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+            (ForgetfulReadHalf(self.0), MockWriteHalf::new())
+        }
+
+        fn join(read: Self::ReadHalf, _write: Self::WriteHalf) -> crate::Result<Self> {
+            Ok(Self(read.0))
+        }
+    }
+
+    /// A read half whose reads wait for data as those on a readiness future do: a read dropped
+    /// while pending gives up its wait, so the task that polled it isn't woken when the data
+    /// comes in.
+    #[derive(Debug)]
+    struct ForgetfulReadHalf(Rc<RefCell<Wire>>);
+
+    impl ReadHalf for ForgetfulReadHalf {
+        fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = crate::Result<ReadResult>> {
+            ForgetfulRead {
+                wire: self.0.clone(),
+                buf,
+            }
+        }
+    }
+
+    /// A read of a [`ForgetfulReadHalf`].
+    struct ForgetfulRead<'b> {
+        wire: Rc<RefCell<Wire>>,
+        buf: &'b mut [u8],
+    }
+
+    impl Future for ForgetfulRead<'_> {
+        type Output = crate::Result<ReadResult>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = &mut *self;
+            let mut wire = this.wire.borrow_mut();
+            if wire.data.is_empty() {
+                wire.waiting = Some(cx.waker().clone());
+
+                return Poll::Pending;
+            }
+            let len = wire.data.len().min(this.buf.len());
+            this.buf[..len].copy_from_slice(&wire.data[..len]);
+            wire.data.drain(..len);
+
+            Poll::Ready(Ok(ReadResult::new(len)))
+        }
+    }
+
+    impl Drop for ForgetfulRead<'_> {
+        fn drop(&mut self) {
+            self.wire.borrow_mut().waiting = None;
+        }
+    }
+
+    /// The data that a [`ForgetfulReadHalf`] reads, and the waker of the read that waits for it.
+    #[derive(Debug, Default)]
+    struct Wire {
+        data: Vec<u8>,
+        waiting: Option<Waker>,
+    }
+
+    /// A task that only records whether it's woken.
+    #[derive(Debug, Default)]
+    struct Task {
+        woken: AtomicBool,
+    }
+
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.woken.store(true, Ordering::Relaxed);
+        }
     }
 }

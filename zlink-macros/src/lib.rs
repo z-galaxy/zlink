@@ -912,6 +912,21 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// ErrorType>>>>`. The proxy will automatically set the 'more' flag on the call and return a
 /// stream of replies.
 ///
+/// The reply and error types must be owned (`DeserializeOwned`), as the replies can't borrow from
+/// the buffer that the connection reads into, which the next reply reuses.
+///
+/// The stream isn't `Unpin`, so it needs to be pinned to be polled, e.g. with `std::pin::pin!`,
+/// or boxed with [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't `Send`, which
+/// also gives it a type that can be named. It's `Send` if the connection and the futures of its
+/// socket are, so that a task that holds it across an `.await` can run on a multi-threaded runtime.
+///
+/// The stream also implements `Debug`, which code that calls the method on a connection can rely
+/// on. For code that is generic over the trait to rely on it too, the method can declare it, as in
+/// `impl Stream<Item = ...> + Debug`.
+///
+/// [`StreamExt::boxed`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed
+/// [`StreamExt::boxed_local`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed_local
+///
 /// # One-way Methods
 ///
 /// For fire-and-forget methods that don't expect a reply, use the `#[zlink(oneway)]` attribute.
