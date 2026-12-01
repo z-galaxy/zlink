@@ -192,8 +192,14 @@ pub(super) fn generate_method_impl(
     // body
     let mut method_sig = method.sig.clone();
     method_sig.output = syn::parse2(quote! { -> #return_type })?;
+    // The stream of a `more` method implements `Debug` even where the trait doesn't declare it,
+    // which callers on a `Connection` can rely on, so the method refines the trait's on purpose.
+    let allow_refining = method_attrs
+        .is_streaming
+        .then(|| quote! { #[allow(refining_impl_trait)] });
 
     Ok(quote! {
+        #allow_refining
         #method_sig
         {
             #implementation
@@ -472,7 +478,7 @@ fn generate_streaming_method(
             #crate_path::Result<
                 impl #crate_path::futures_util::stream::Stream<
                     Item = #crate_path::Result<(::core::result::Result<#reply_type, #error_type>, ::std::vec::Vec<::std::os::fd::OwnedFd>)>
-                >
+                > + ::core::fmt::Debug
             >
         }
     } else {
@@ -480,7 +486,7 @@ fn generate_streaming_method(
             #crate_path::Result<
                 impl #crate_path::futures_util::stream::Stream<
                     Item = #crate_path::Result<::core::result::Result<#reply_type, #error_type>>
-                >
+                > + ::core::fmt::Debug
             >
         }
     };

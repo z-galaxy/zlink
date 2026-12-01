@@ -944,6 +944,8 @@ mod tests {
 
         use futures_util::stream::StreamExt;
         let users = conn.users().await?;
+        // The stream implements `Debug`, though the trait doesn't declare it.
+        let _: &dyn core::fmt::Debug = &users;
         pin_mut!(users);
         assert_eq!(users.next().await.unwrap()?.unwrap().id, 1);
         assert_eq!(users.next().await.unwrap()?.unwrap().id, 2);

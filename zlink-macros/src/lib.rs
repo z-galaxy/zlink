@@ -920,6 +920,10 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// also gives it a type that can be named. It's `Send` if the connection and the futures of its
 /// socket are, so that a task that holds it across an `.await` can run on a multi-threaded runtime.
 ///
+/// The stream also implements `Debug`, which code that calls the method on a connection can rely
+/// on. For code that is generic over the trait to rely on it too, the method can declare it, as in
+/// `impl Stream<Item = ...> + Debug`.
+///
 /// [`StreamExt::boxed`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed
 /// [`StreamExt::boxed_local`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed_local
 ///
