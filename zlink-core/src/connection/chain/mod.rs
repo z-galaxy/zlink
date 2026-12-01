@@ -125,8 +125,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Call;
-    use futures_util::pin_mut;
+    use crate::{
+        Call,
+        connection::socket::{ReadHalf, ReadResult},
+    };
+    use alloc::{rc::Rc, sync::Arc, task::Wake};
+    use core::{
+        cell::RefCell,
+        pin::{Pin, pin},
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Waker},
+    };
+    use futures_util::{FutureExt, Stream, pin_mut};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -145,7 +155,7 @@ mod tests {
     }
 
     // Use consolidated mock socket from test_utils.
-    use crate::test_utils::mock_socket::MockSocket;
+    use crate::test_utils::mock_socket::{MockSocket, MockWriteHalf};
 
     #[tokio::test]
     async fn homogeneous_calls() -> crate::Result<()> {
@@ -339,6 +349,44 @@ mod tests {
         #[cfg(not(feature = "std"))]
         let user = conn.receive_reply::<User, ApiError>().await?;
         assert_eq!(user.unwrap().parameters().unwrap().id, 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn replies_keep_the_read_in_flight() -> crate::Result<()> {
+        let wire = Rc::new(RefCell::new(Wire::default()));
+        let mut conn = Connection::new(ForgetfulSocket(wire.clone()));
+        let call = Call::new(GetUser { id: 1 });
+        #[cfg(feature = "std")]
+        let chain = conn.chain_call::<GetUser>(&call, vec![])?;
+        #[cfg(not(feature = "std"))]
+        let chain = conn.chain_call::<GetUser>(&call)?;
+        let replies = chain.send::<User, ApiError>().now_or_never();
+        let mut replies = pin!(replies.expect("the call isn't sent at once")?);
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(task.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(replies.as_mut().poll_next(&mut cx).is_pending());
+
+        // The reply comes in, and the socket wakes the read that waits for it, which it couldn't if
+        // the stream had dropped that read.
+        let data = br#"{"parameters":{"id":1}}"#;
+        wire.borrow_mut().data.extend_from_slice(data);
+        wire.borrow_mut().data.push(b'\0');
+        let waiting = wire.borrow_mut().waiting.take();
+        waiting.expect("the read in flight was dropped").wake();
+        assert!(task.woken.load(Ordering::Relaxed));
+
+        let Poll::Ready(Some(result)) = replies.as_mut().poll_next(&mut cx) else {
+            panic!("the reply isn't received");
+        };
+        #[cfg(feature = "std")]
+        let (user, _fds) = result?;
+        #[cfg(not(feature = "std"))]
+        let user = result?;
+        assert_eq!(user.unwrap().parameters().unwrap().id, 1);
+        assert!(matches!(replies.poll_next(&mut cx), Poll::Ready(None)));
 
         Ok(())
     }
@@ -902,5 +950,88 @@ mod tests {
                 Item = crate::Result<core::result::Result<User, ApiError>>,
             >,
         >;
+    }
+
+    /// A socket whose reads wait for data as those on a readiness future do, as
+    /// [`ForgetfulReadHalf`] says.
+    #[derive(Debug)]
+    struct ForgetfulSocket(Rc<RefCell<Wire>>);
+
+    impl Socket for ForgetfulSocket {
+        type ReadHalf = ForgetfulReadHalf;
+        type WriteHalf = MockWriteHalf;
+
+        fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+            (ForgetfulReadHalf(self.0), MockWriteHalf::new())
+        }
+
+        fn join(read: Self::ReadHalf, _write: Self::WriteHalf) -> crate::Result<Self> {
+            Ok(Self(read.0))
+        }
+    }
+
+    /// A read half whose reads wait for data as those on a readiness future do: a read dropped
+    /// while pending gives up its wait, so the task that polled it isn't woken when the data
+    /// comes in.
+    #[derive(Debug)]
+    struct ForgetfulReadHalf(Rc<RefCell<Wire>>);
+
+    impl ReadHalf for ForgetfulReadHalf {
+        fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = crate::Result<ReadResult>> {
+            ForgetfulRead {
+                wire: self.0.clone(),
+                buf,
+            }
+        }
+    }
+
+    /// A read of a [`ForgetfulReadHalf`].
+    struct ForgetfulRead<'b> {
+        wire: Rc<RefCell<Wire>>,
+        buf: &'b mut [u8],
+    }
+
+    impl Future for ForgetfulRead<'_> {
+        type Output = crate::Result<ReadResult>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = &mut *self;
+            let mut wire = this.wire.borrow_mut();
+            if wire.data.is_empty() {
+                wire.waiting = Some(cx.waker().clone());
+
+                return Poll::Pending;
+            }
+            let len = wire.data.len().min(this.buf.len());
+            this.buf[..len].copy_from_slice(&wire.data[..len]);
+            wire.data.drain(..len);
+
+            Poll::Ready(Ok(ReadResult::new(len)))
+        }
+    }
+
+    impl Drop for ForgetfulRead<'_> {
+        fn drop(&mut self) {
+            self.wire.borrow_mut().waiting = None;
+        }
+    }
+
+    /// The data that a [`ForgetfulReadHalf`] reads, and the waker of the read that waits for it.
+    #[derive(Debug, Default)]
+    struct Wire {
+        data: Vec<u8>,
+        waiting: Option<Waker>,
+    }
+
+    /// A task that only records whether it's woken.
+    #[derive(Debug, Default)]
+    struct Task {
+        woken: AtomicBool,
+    }
+
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.woken.store(true, Ordering::Relaxed);
+        }
     }
 }
