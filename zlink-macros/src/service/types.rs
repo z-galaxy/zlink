@@ -1,12 +1,14 @@
 //! Types used in the processing of the `interface` and `service` attribute macros.
 
-use syn::{FnArg, Ident, LitStr, Pat, Type, TypeReference};
+use syn::{FnArg, Ident, LitStr, Pat, Token, Type, TypeReference};
 
 /// Information about a method parameter.
 #[derive(Clone)]
 pub(super) struct ParamInfo {
     /// The parameter name.
     pub name: Ident,
+    /// The `mut` of the parameter's binding, if it has one.
+    pub mutability: Option<Token![mut]>,
     /// The parameter type.
     pub ty: Type,
     /// The serialized name (from `#[zlink(rename = "...")]`). The literal is kept, not just its
@@ -66,6 +68,7 @@ impl ParamInfo {
 
         Some(Self {
             name: pat_ident.ident.clone(),
+            mutability: pat_ident.mutability,
             ty: (*pat_type.ty).clone(),
             serialized_name: None,
             is_connection: false,

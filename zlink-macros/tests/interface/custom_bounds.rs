@@ -26,6 +26,10 @@ async fn with_custom_socket_bounds() -> Result<(), Box<dyn std::error::Error>> {
             // which tests the fix for issue #216 (parameters with #[zlink(connection)]).
             let reply = conn.get_balance_with_creds(2).await?.unwrap();
             assert_eq!(reply.amount, 2000); // 1000 * 2
+            // A method with the connection can take the file descriptors as mutable as well.
+            let (read, write) = std::os::unix::net::UnixStream::pair()?;
+            let reply = conn.close_fds(vec![read.into(), write.into()]).await?.unwrap();
+            assert_eq!(reply.amount, 2);
             Ok::<(), Box<dyn std::error::Error>>(())
         } => res?,
     }
@@ -74,6 +78,20 @@ where
             amount: self.balance * multiplier,
         })
     }
+
+    /// Close the file descriptors that come with the call one by one, counting them.
+    async fn close_fds(
+        &self,
+        #[zlink(connection)] _conn: &mut zlink::Connection<Sock>,
+        #[zlink(fds)] mut fds: Vec<std::os::fd::OwnedFd>,
+    ) -> Balance {
+        let mut amount = 0;
+        while fds.pop().is_some() {
+            amount += 1;
+        }
+
+        Balance { amount }
+    }
 }
 
 #[zlink::proxy("org.example.creds")]
@@ -81,5 +99,9 @@ trait CredsProxy {
     async fn get_balance_with_creds(
         &mut self,
         multiplier: i64,
+    ) -> zlink::Result<Result<Balance, CredsError>>;
+    async fn close_fds(
+        &mut self,
+        #[zlink(fds)] fds: Vec<std::os::fd::OwnedFd>,
     ) -> zlink::Result<Result<Balance, CredsError>>;
 }

@@ -1468,10 +1468,7 @@ fn generate_user_methods_match(
                 .params
                 .iter()
                 .filter(|p| p.is_connection)
-                .map(|p| {
-                    let name = &p.name;
-                    quote! { let #name = __zlink_conn; }
-                })
+                .map(|p| inlined_binding(p, quote! { __zlink_conn }))
                 .collect();
 
             // Set up bindings for the `more` param (from call request).
@@ -1490,10 +1487,7 @@ fn generate_user_methods_match(
                 .params
                 .iter()
                 .filter(|p| p.is_fds)
-                .map(|p| {
-                    let name = &p.name;
-                    quote! { let #name = __zlink_fds; }
-                })
+                .map(|p| inlined_binding(p, quote! { __zlink_fds }))
                 .collect();
 
             // Set up bindings for the state param (borrowed from the shared state).
@@ -1842,6 +1836,23 @@ fn generate_user_methods_match(
             #(#user_match_arms)*
         }
     }
+}
+
+/// The binding, in the inlined body of a method, of `param` to `value`, with the type that the
+/// parameter declares, so that a parameter of the wrong type doesn't compile.
+///
+/// The lifetimes of the type are those that the method declares, which aren't in scope in the
+/// inlined body, so they're all left for the compiler to infer.
+fn inlined_binding(param: &ParamInfo, value: TokenStream) -> TokenStream {
+    let ParamInfo {
+        name, mutability, ..
+    } = param;
+    if matches!(param.ty, Type::ImplTrait(_)) {
+        return quote! { let #mutability #name = #value; };
+    }
+    let ty = convert_type_lifetimes(&param.ty, "'_");
+
+    quote! { let #mutability #name: #ty = #value; }
 }
 
 /// Generate the arms of the `match` in `Service::handle` that handle the calls to the
