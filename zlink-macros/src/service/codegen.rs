@@ -769,7 +769,7 @@ fn generate_reply_stream_error_enum(
 }
 
 /// Generate the ReplyStreamParams enum for streaming method replies.
-/// Returns the enum definition, From impls, and the type map.
+/// Returns the enum definition and the type map.
 fn generate_reply_stream_params_enum(
     methods_info: &[MethodInfo],
     enum_name: &Ident,
@@ -777,7 +777,6 @@ fn generate_reply_stream_params_enum(
     let type_map = build_stream_item_type_variant_map(methods_info);
 
     let mut variants: Vec<TokenStream> = Vec::new();
-    let mut from_impls: Vec<TokenStream> = Vec::new();
 
     for (type_str, variant_name) in &type_map {
         // Find the actual stream item type from methods.
@@ -793,13 +792,6 @@ fn generate_reply_stream_params_enum(
                     #variant_name(#item_type)
                 });
 
-                from_impls.push(quote! {
-                    impl ::core::convert::From<#item_type> for #enum_name {
-                        fn from(v: #item_type) -> Self {
-                            #enum_name::#variant_name(v)
-                        }
-                    }
-                });
                 break;
             }
         }
@@ -825,8 +817,6 @@ fn generate_reply_stream_params_enum(
         pub enum #enum_name {
             #(#variants,)*
         }
-
-        #(#from_impls)*
     };
 
     (enum_def, type_map)
