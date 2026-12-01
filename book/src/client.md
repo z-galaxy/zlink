@@ -178,6 +178,14 @@ Each stream item is one reply. Note that the reply and error types of a streamin
 owned (`DeserializeOwned`): the connection's read buffer is reused from one stream item to the
 next, so borrowed data can't outlive a single iteration.
 
+The stream isn't `Unpin`, so it has to be pinned to be polled, e.g. with `std::pin::pin!`, or
+boxed with [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't `Send`, which also gives
+it a type that can be named, e.g. to keep it in a struct. It's `Send` if the connection and the
+futures of its socket are, so a task that holds it across an `.await` can be spawned on a
+multi-threaded runtime. The Unix sockets of zlink's runtimes all are, but for those on zruntime's
+`LocalRuntime`, such as the ones that `connect_local` and `bind_local` make, which stay on their
+thread.
+
 Since a streaming call occupies its connection for as long as the stream lives, the idiomatic
 pattern is to dedicate a connection to each subscription and open another one for your
 request/response traffic. Connections are cheap — this is the Varlink way. ✨
@@ -208,3 +216,5 @@ don't have to write any of the above by hand — [`zlink-codegen`](introspection
 can generate the trait, types, and error enums for you.
 
 [`varlinkctl`]: https://www.freedesktop.org/software/systemd/man/latest/varlinkctl.html
+[`StreamExt::boxed`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed
+[`StreamExt::boxed_local`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed_local

@@ -1,10 +1,11 @@
 //! Chain method calls.
 
 mod reply_stream;
-pub use reply_stream::ReplyStream;
 
 use crate::{Call, Connection, Result, connection::Socket};
 use core::fmt::Debug;
+use futures_util::stream::Stream;
+use reply_stream::ChainResult;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// A chain of method calls that will be sent together.
@@ -85,9 +86,22 @@ where
     /// that allows reading the replies.
     ///
     /// In std mode, each reply includes any file descriptors received.
+    ///
+    /// The replies are of owned types (`DeserializeOwned`), as they can't borrow from the buffer
+    /// that the connection reads into, which the next reply reuses. This limitation may be lifted
+    /// in the future when Rust supports lending streams.
+    ///
+    /// The stream is `Send` if the connection and the futures of its socket are, so that a task
+    /// that holds it across an `.await` can run on a multi-threaded runtime. It isn't `Unpin`, so
+    /// it needs to be pinned to be polled, e.g. with [`core::pin::pin!`], or boxed with
+    /// [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't `Send`, which also gives it
+    /// a type that can be named, e.g. to keep it in a field.
+    ///
+    /// [`StreamExt::boxed`]: futures_util::StreamExt::boxed
+    /// [`StreamExt::boxed_local`]: futures_util::StreamExt::boxed_local
     pub async fn send<ReplyParams, ReplyError>(
         self,
-    ) -> Result<ReplyStream<'c, ReplyParams, ReplyError>>
+    ) -> Result<impl Stream<Item = Result<ChainResult<ReplyParams, ReplyError>>> + Debug + 'c>
     where
         ReplyParams: DeserializeOwned + Debug,
         ReplyError: DeserializeOwned + Debug,
@@ -95,7 +109,7 @@ where
         // Flush all enqueued calls.
         self.connection.write.flush().await?;
 
-        Ok(ReplyStream::new(
+        Ok(reply_stream::new(
             self.connection.read_mut(),
             self.reply_count,
         ))

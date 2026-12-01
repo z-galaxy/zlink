@@ -95,6 +95,11 @@ Things to know about chains:
 
 * **Oneway calls chain too**, and consume no reply slot: a chain of three calls where one is
   `oneway` yields exactly two replies.
+* **Pin or box the stream.** It isn't `Unpin`, so it has to be pinned to be polled, as `pin_mut!`
+  does above, or boxed with [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't
+  `Send`, which also gives it a type that can be named. It's `Send` if the connection and the
+  futures of its socket are, so a task that holds it across an `.await` can be spawned on a
+  multi-threaded runtime.
 
 ## Low-level chaining
 
@@ -165,3 +170,5 @@ The [next chapter](design.html) puts this in the broader context of zlink's desi
 
 [spec]: https://varlink.org/Method-Call
 [`resolved` example]: https://github.com/z-galaxy/zlink/blob/main/zlink/examples/resolved.rs
+[`StreamExt::boxed`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed
+[`StreamExt::boxed_local`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed_local
