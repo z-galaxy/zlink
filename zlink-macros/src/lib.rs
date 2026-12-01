@@ -912,6 +912,9 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// ErrorType>>>>`. The proxy will automatically set the 'more' flag on the call and return a
 /// stream of replies.
 ///
+/// The reply and error types must be owned (`DeserializeOwned`), as the replies can't borrow from
+/// the buffer that the connection reads into, which the next reply reuses.
+///
 /// # One-way Methods
 ///
 /// For fire-and-forget methods that don't expect a reply, use the `#[zlink(oneway)]` attribute.
