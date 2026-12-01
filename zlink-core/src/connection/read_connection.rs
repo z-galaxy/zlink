@@ -184,6 +184,40 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.read_message(|call, _| Ok(call?)).await
     }
 
+    /// Take the call that [`ReadConnection::fill`] made sure is buffered, along with the read
+    /// half and the credentials that came with it, which the call doesn't borrow.
+    #[cfg(feature = "server")]
+    pub(super) fn take_call<'m, Method>(
+        &'m mut self,
+    ) -> Result<(RecvResult<Call<Method>>, Sender<'m, Read>)>
+    where
+        Method: Deserialize<'m> + Debug,
+    {
+        let (call, this) = self.take_message(|call, _| Ok(call?))?;
+
+        Ok((call, this.sender()))
+    }
+
+    /// The read half and what came with the latest message.
+    #[cfg(feature = "server")]
+    pub(super) fn sender(&self) -> Sender<'_, Read> {
+        Sender {
+            socket: &self.socket,
+            id: self.id,
+            #[cfg(all(feature = "std", target_os = "linux"))]
+            credentials: self.received_credentials.as_ref(),
+        }
+    }
+
+    /// Read from the socket unless a complete message is buffered already.
+    pub(super) async fn fill(&mut self) -> Result<()> {
+        if self.msg_pos == self.msgs_end {
+            self.read_from_socket().await?;
+        }
+
+        Ok(())
+    }
+
     // Receives the next message, reading from the socket first if no complete one is buffered.
     //
     // `f` is passed the result of deserializing the message as `M`, along with the bytes of the
@@ -195,10 +229,22 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     where
         M: Deserialize<'m> + Debug,
     {
-        if self.msg_pos == self.msgs_end {
-            self.read_from_socket().await?;
-        }
+        self.fill().await?;
 
+        self.take_message(f).map(|(msg, _)| msg)
+    }
+
+    // Takes the next message, which must be buffered, and gives it along with the connection,
+    // which the message only borrows the buffer of.
+    //
+    // `f` is as for `read_message`.
+    fn take_message<'m, M, T>(
+        &'m mut self,
+        f: impl FnOnce(serde_json::Result<M>, &'m [u8]) -> Result<T>,
+    ) -> Result<(RecvResult<T>, &'m Self)>
+    where
+        M: Deserialize<'m> + Debug,
+    {
         let start = self.msg_pos;
         let mut stream =
             Deserializer::from_slice(&self.buffer[start..self.msgs_end]).into_iter::<M>();
@@ -241,11 +287,9 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         let msg = f(msg, buffer)?;
 
         #[cfg(feature = "std")]
-        {
-            Ok((msg, fds))
-        }
+        return Ok(((msg, fds), self));
         #[cfg(not(feature = "std"))]
-        Ok(msg)
+        Ok((msg, self))
     }
 
     // The index of the NUL byte terminating the message that `pos` is in.
@@ -379,6 +423,16 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     {
         self.received_credentials.as_ref()
     }
+}
+
+/// The read half of a connection whose call a server handles, and what came with the call, which
+/// the call doesn't borrow.
+#[cfg(feature = "server")]
+pub(super) struct Sender<'m, Read> {
+    pub(super) socket: &'m Read,
+    pub(super) id: usize,
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    pub(super) credentials: Option<&'m std::sync::Arc<PassedCredentials>>,
 }
 
 impl<Read: ReadHalf> ReadConnection<Read> {

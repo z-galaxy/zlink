@@ -217,7 +217,7 @@ where
 {
     let call: Call<S::MethodCall<'_>> = serde_json::from_str(json)?;
     let mut conn = Connection::new(MockSocket::with_responses(&[]));
-    let (reply, _fds) = service.handle(&call, &mut conn, Vec::new()).await;
+    let (reply, _fds) = service.handle(&call, conn.peer_info(), Vec::new()).await;
     let MethodReply::Single(Some(params)) = reply else {
         panic!("{json} wasn't replied to with parameters");
     };

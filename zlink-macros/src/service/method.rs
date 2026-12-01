@@ -28,7 +28,7 @@ pub(super) struct MethodInfo {
     pub returns_result: bool,
     /// The error type if the method returns `Result<T, E>` (the `E`).
     pub error_type: Option<Type>,
-    /// The method body tokens (for inlining methods with connection params).
+    /// The method body tokens (for inlining methods with peer params).
     pub body: TokenStream,
     /// Whether this method returns a stream of replies (has `#[zlink(more)]`).
     pub is_streaming: bool,
@@ -116,6 +116,14 @@ impl MethodInfo {
                 syn::FnArg::Typed(pat_type) => extract_param_attrs(&pat_type.attrs),
                 syn::FnArg::Receiver(_) => ParamAttrs::default(),
             };
+            if param_attrs.is_connection {
+                return Err(Error::new_spanned(
+                    arg,
+                    "`#[zlink(connection)]` was replaced by `#[zlink(peer)]`, whose parameter is a \
+                     `zlink::connection::PeerInfo<'_, Sock>`: a method doesn't get the \
+                     connection itself, as the server reads and writes its messages",
+                ));
+            }
             let Some(mut param_info) = ParamInfo::from_fn_arg(arg) else {
                 if param_attrs.is_any() {
                     return Err(Error::new_spanned(
@@ -125,8 +133,14 @@ impl MethodInfo {
                 }
                 continue;
             };
+            if param_attrs.is_peer && param_attrs.is_fds {
+                return Err(Error::new_spanned(
+                    arg,
+                    "a parameter can't be both `#[zlink(peer)]` and `#[zlink(fds)]`",
+                ));
+            }
             param_info.serialized_name = param_attrs.rename;
-            param_info.is_connection = param_attrs.is_connection;
+            param_info.is_peer = param_attrs.is_peer;
             param_info.is_fds = param_attrs.is_fds;
             param_info.is_state = param_attrs.is_state;
             // For streaming methods, the first param must be `more: bool`.
@@ -142,6 +156,12 @@ impl MethodInfo {
             return Err(Error::new_spanned(
                 &second.name,
                 "at most one `#[zlink(state)]` parameter is allowed per method",
+            ));
+        }
+        if let Some(second) = params.iter().filter(|p| p.is_peer).nth(1) {
+            return Err(Error::new_spanned(
+                &second.name,
+                "at most one `#[zlink(peer)]` parameter is allowed per method",
             ));
         }
 
@@ -403,12 +423,12 @@ impl MethodInfo {
             .map(|iface| format!("{}.{}", iface, self.varlink_name))
     }
 
-    /// Check if this method has a connection parameter.
-    pub(super) fn has_connection_param(&self) -> bool {
-        self.params.iter().any(|p| p.is_connection)
+    /// Check if this method has a peer parameter.
+    pub(super) fn has_peer_param(&self) -> bool {
+        self.params.iter().any(|p| p.is_peer)
     }
 
-    /// Get parameters that are serialized (excludes connection, more, fds and state parameters).
+    /// Get parameters that are serialized (excludes peer, more, fds and state parameters).
     pub(super) fn serialized_params(&self) -> impl Iterator<Item = &ParamInfo> {
         self.params.iter().filter(|p| p.is_serialized())
     }
@@ -511,7 +531,10 @@ impl MethodAttrs {
 struct ParamAttrs {
     /// Custom serialized name for the parameter.
     rename: Option<LitStr>,
-    /// Whether this parameter should receive the connection.
+    /// Whether this parameter receives what the method knows of the peer.
+    is_peer: bool,
+    /// Whether this parameter is marked with `#[zlink(connection)]`, which `#[zlink(peer)]`
+    /// replaced.
     is_connection: bool,
     /// Whether this parameter receives file descriptors.
     is_fds: bool,
@@ -522,7 +545,7 @@ struct ParamAttrs {
 impl ParamAttrs {
     /// Whether the parameter has any of the attributes.
     fn is_any(&self) -> bool {
-        self.rename.is_some() || self.is_connection || self.is_fds || self.is_state
+        self.rename.is_some() || self.is_peer || self.is_connection || self.is_fds || self.is_state
     }
 }
 
@@ -554,6 +577,9 @@ fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
                         result.rename = Some(lit_str.clone());
                     }
                 }
+                Meta::Path(path) if path.is_ident("peer") => {
+                    result.is_peer = true;
+                }
                 Meta::Path(path) if path.is_ident("connection") => {
                     result.is_connection = true;
                 }
@@ -583,12 +609,8 @@ fn validate_state_param(param: &ParamInfo, arg: &syn::FnArg) -> Result<(), Error
              can't be a `#[zlink(state)]` parameter",
         ));
     }
-    if param.is_connection || param.is_fds {
-        let other = if param.is_connection {
-            "connection"
-        } else {
-            "fds"
-        };
+    if param.is_peer || param.is_fds {
+        let other = if param.is_peer { "peer" } else { "fds" };
         return Err(Error::new_spanned(
             arg,
             format!("a `#[zlink(state)]` parameter can't also be `#[zlink({other})]`"),
@@ -823,6 +845,55 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn peer_params_are_checked() {
+        for (params, message) in [
+            (
+                quote! { #[zlink(peer)] a: PeerInfo<'_, Sock>, #[zlink(peer)] b: PeerInfo<'_, Sock> },
+                "at most one `#[zlink(peer)]` parameter",
+            ),
+            (
+                quote! { #[zlink(peer, fds)] fds: Vec<OwnedFd> },
+                "can't be both `#[zlink(peer)]` and `#[zlink(fds)]`",
+            ),
+            (
+                quote! { #[zlink(peer)] _: PeerInfo<'_, Sock> },
+                "must be named by an identifier",
+            ),
+            (
+                quote! { #[zlink(connection)] _: &mut Connection<Sock> },
+                "`#[zlink(connection)]` was replaced by `#[zlink(peer)]`",
+            ),
+        ] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self, #params) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{params}` must be rejected");
+            };
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn connection_attribute_points_to_peer() {
+        let mut method: ImplItemFn = parse_quote! {
+            async fn probe(&self, #[zlink(connection)] conn: &mut Connection<Sock>) {}
+        };
+        let mut interface = Some("org.example.probe".to_owned());
+
+        let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            panic!("`#[zlink(connection)]` must be rejected");
+        };
+        assert!(
+            err.to_string()
+                .starts_with("`#[zlink(connection)]` was replaced by `#[zlink(peer)]`"),
+            "{err}"
+        );
     }
 
     #[test]

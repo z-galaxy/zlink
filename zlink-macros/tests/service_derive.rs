@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::os::fd::OwnedFd;
 use zlink::{
     Call, Connection, Reply,
-    connection::Socket,
+    connection::{PeerInfo, Socket},
     idl::{Interface as Description, Method},
     names::{InterfaceName, TypeName},
     service::{
@@ -446,7 +446,7 @@ where
 {
     let call: Call<S::MethodCall<'_>> = serde_json::from_str(json).unwrap();
     let mut conn = Connection::new(MockSocket::with_responses(&[]));
-    let (reply, fds) = service.handle(&call, &mut conn, Vec::new()).await;
+    let (reply, fds) = service.handle(&call, conn.peer_info(), Vec::new()).await;
     assert!(fds.is_empty());
 
     match reply {
@@ -520,7 +520,7 @@ where
         &'ser mut self,
         state: &'ser mut u64,
         call: Call<&'ser <Self as Interface<Sock, u64>>::MethodCall<'_>>,
-        _conn: &mut Connection<Sock>,
+        _peer: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, u64>>::ReplyParams<'ser>,
@@ -627,7 +627,7 @@ where
         &'ser mut self,
         _state: &'ser mut State,
         _call: Call<&'ser <Self as Interface<Sock, State>>::MethodCall<'_>>,
-        _conn: &mut Connection<Sock>,
+        _peer: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, State>>::ReplyParams<'ser>,
@@ -690,7 +690,7 @@ where
         &'ser mut self,
         state: &'ser mut u64,
         _call: Call<&'ser <Self as Interface<Sock, u64>>::MethodCall<'_>>,
-        _conn: &mut Connection<Sock>,
+        _peer: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, u64>>::ReplyParams<'ser>,
@@ -746,7 +746,7 @@ where
         &'ser mut self,
         _state: &'ser mut State,
         _call: Call<&'ser <Self as Interface<Sock, State>>::MethodCall<'_>>,
-        _conn: &mut Connection<Sock>,
+        _peer: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, State>>::ReplyParams<'ser>,

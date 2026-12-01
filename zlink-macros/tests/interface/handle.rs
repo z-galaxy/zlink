@@ -46,7 +46,7 @@ async fn dispatch(greeter: &mut Greeter, json: &str) -> Result<String, String> {
         greeter,
         &mut state,
         Call::new(&method),
-        &mut conn,
+        conn.peer_info(),
         Vec::new(),
     )
     .await;
