@@ -486,14 +486,19 @@ fn generate_streaming_method(
     };
 
     #[cfg(feature = "std")]
-    let send_call_args = quote! { &call, #fds_init };
+    let call_args = quote! { &call, #fds_init };
     #[cfg(not(feature = "std"))]
-    let send_call_args = quote! { &call };
+    let call_args = quote! { &call };
 
+    // The call is sent as a chain of one, so that its replies come in the stream that
+    // `Chain::send` returns.
     let send_and_receive = quote! {
         #method_call_setup
         let call = #crate_path::Call::new(method_call).set_more(true);
-        self.send_call(#send_call_args).await?;
+        let stream = self
+            .chain_call(#call_args)?
+            .send::<#reply_type, #error_type>()
+            .await?;
     };
 
     #[cfg(feature = "std")]
@@ -534,11 +539,6 @@ fn generate_streaming_method(
 
     let implementation = quote! {
         #send_and_receive
-
-        let stream = #crate_path::connection::chain::ReplyStream::<#reply_type, #error_type>::new(
-            self.read_mut(),
-            1,
-        );
 
         use #crate_path::futures_util::stream::{Stream, StreamExt};
         Ok(#map_stream)

@@ -816,4 +816,38 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn more_method_of_a_proxy() -> crate::Result<()> {
+        let responses = [
+            r#"{"parameters":{"id":1},"continues":true}"#,
+            r#"{"parameters":{"id":2}}"#,
+        ];
+        let socket = MockSocket::with_responses(&responses);
+        let mut conn = Connection::new(socket);
+
+        use futures_util::stream::StreamExt;
+        let users = conn.users().await?;
+        pin_mut!(users);
+        assert_eq!(users.next().await.unwrap()?.unwrap().id, 1);
+        assert_eq!(users.next().await.unwrap()?.unwrap().id, 2);
+        assert!(users.next().await.is_none());
+
+        Ok(())
+    }
+
+    // Without `std`, the macro generates other code for a `more` method, which this builds too.
+    #[cfg(feature = "proxy")]
+    #[crate::proxy(interface = "org.example.Users", crate = "crate")]
+    trait UsersProxy {
+        #[zlink(more)]
+        async fn users(
+            &mut self,
+        ) -> crate::Result<
+            impl futures_util::stream::Stream<
+                Item = crate::Result<core::result::Result<User, ApiError>>,
+            >,
+        >;
+    }
 }
