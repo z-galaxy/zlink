@@ -291,6 +291,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replies_end_at_a_malformed_reply() -> crate::Result<()> {
+        let responses = [
+            r#"{"parameters":{"id":1},"continues":true}"#,
+            r#"{"parameters":{"di":2},"continues":true}"#,
+            r#"{"parameters":{"id":3}}"#,
+        ];
+        let socket = MockSocket::with_responses(&responses);
+        let mut conn = Connection::new(socket);
+
+        let call1 = Call::new(GetUser { id: 1 }).set_more(true);
+        let call2 = Call::new(GetUser { id: 3 });
+
+        {
+            #[cfg(feature = "std")]
+            let replies = conn
+                .chain_call::<GetUser>(&call1, vec![])?
+                .append(&call2, vec![])?
+                .send::<User, ApiError>()
+                .await?;
+            #[cfg(not(feature = "std"))]
+            let replies = conn
+                .chain_call::<GetUser>(&call1)?
+                .append(&call2)?
+                .send::<User, ApiError>()
+                .await?;
+
+            use futures_util::stream::StreamExt;
+            pin_mut!(replies);
+
+            #[cfg(feature = "std")]
+            let (user, _fds) = replies.next().await.unwrap()?;
+            #[cfg(not(feature = "std"))]
+            let user = replies.next().await.unwrap()?;
+            assert_eq!(user.unwrap().parameters().unwrap().id, 1);
+
+            // Whether the malformed reply continues can't be told, nor which call the replies after
+            // it belong to, so the replies end with its error.
+            let error = replies.next().await.unwrap().unwrap_err();
+            assert!(matches!(error, crate::Error::Json(_)), "{error:?}");
+            assert!(replies.next().await.is_none());
+        }
+
+        // The reply after it is left to receive.
+        #[cfg(feature = "std")]
+        let (user, _fds) = conn.receive_reply::<User, ApiError>().await?;
+        #[cfg(not(feature = "std"))]
+        let user = conn.receive_reply::<User, ApiError>().await?;
+        assert_eq!(user.unwrap().parameters().unwrap().id, 3);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn oneway_calls_no_reply() -> crate::Result<()> {
         // Only the first call expects a reply; the second is oneway.
         let responses = [r#"{"parameters":{"id":1}}"#];
