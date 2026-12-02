@@ -1460,10 +1460,10 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   names are not valid in the Varlink IDL.
 /// * `#[zlink(fds)]` - Mark this parameter, of type `Vec<OwnedFd>`, to receive the file descriptors
 ///   sent along with the call. See [File Descriptors](#file-descriptors).
-/// * `#[zlink(peer)]` - Mark this parameter, of type `PeerInfo<'_, Sock>`, to receive what is known
-///   of the peer that made the call, such as its credentials. See [Peer
-///   Parameter](#peer-parameter). **Requires an explicit generic socket type parameter** (e.g.,
-///   `impl<Sock> MyInterface`).
+/// * `#[zlink(peer_info)]` - Mark this parameter, of type `PeerInfo<'_, Sock>`, to receive what is
+///   known of the peer that made the call, such as its credentials. See [Peer Info
+///   Parameter](#peer-info-parameter). **Requires an explicit generic socket type parameter**
+///   (e.g., `impl<Sock> MyInterface`).
 /// * `#[zlink(state)]` - Mark this parameter, of type `&T` or `&mut T`, to borrow the state that
 ///   the interfaces of the service share. See [Shared State](#shared-state).
 ///
@@ -1506,7 +1506,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// implement `TakeOver<Sock>`, which it can do for only some sockets.
 ///
 /// The methods remain regular methods of the type, which can be called directly, except for those
-/// with a [peer parameter](#peer-parameter) (see there).
+/// with a [peer info parameter](#peer-info-parameter) (see there).
 ///
 /// # Shared State
 ///
@@ -1514,7 +1514,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// another. The data that they share is kept by the struct that derives
 /// [`Service`](derive@Service), in a field marked with `#[zlink(state)]`, and lent to the interface
 /// that handles a call. A method borrows it through a parameter marked with `#[zlink(state)]`, of
-/// type `&T` or `&mut T`, where `T` is the type of the state. Like the peer, the state isn't a
+/// type `&T` or `&mut T`, where `T` is the type of the state. Like the peer info, the state isn't a
 /// parameter of the method on the wire, nor in the interface description. A method has at most
 /// one state parameter, and all the state parameters of a block borrow the same type of state.
 ///
@@ -1617,13 +1617,13 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// The first type parameter is used as the socket type for the generated `Interface` impl. The
 /// `Socket` bound is automatically added, so you only need to specify additional bounds.
 ///
-/// # Peer Parameter
+/// # Peer Info Parameter
 ///
 /// Methods can learn about the peer that made the call, such as its credentials, through a
-/// `#[zlink(peer)]` parameter. It's a `PeerInfo` rather than the connection, as the server reads
-/// and writes the messages of the connection: a method can't read or write any while it handles a
-/// call. A method that fetches the credentials of the peer declares the parameter `mut`, since
-/// `PeerInfo::credentials` keeps them for the next call on the connection.
+/// `#[zlink(peer_info)]` parameter. It's a `PeerInfo` rather than the connection, as the server
+/// reads and writes the messages of the connection: a method can't read or write any while it
+/// handles a call. A method that fetches the credentials of the peer declares the parameter `mut`,
+/// since `PeerInfo::credentials` keeps them for the next call on the connection.
 ///
 /// ```rust
 /// use zlink::{
@@ -1646,15 +1646,15 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// {
 ///     async fn check_credentials(
 ///         &self,
-///         #[zlink(peer)] mut peer: PeerInfo<'_, Sock>,
+///         #[zlink(peer_info)] mut peer_info: PeerInfo<'_, Sock>,
 ///     ) -> Result<(), MyError> {
-///         let _creds = peer.credentials().await;
+///         let _creds = peer_info.credentials().await;
 ///         Ok(())
 ///     }
 /// }
 /// ```
 ///
-/// Methods with peer parameters are only callable through the `Interface` trait, and the
+/// Methods with a peer info parameter are only callable through the `Interface` trait, and the
 /// `Service` that the interface is part of (not directly on the type), since they require the
 /// socket type to be known.
 ///
@@ -1815,7 +1815,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// over, as `(Reply, State)` or `Result<(Reply, State), Error>`, where `State` implements
 /// `TakeOver<Sock>`. Only the reply is part of the interface description. Upgrade methods are
 /// otherwise like regular ones, and they don't need an explicit generic socket type parameter
-/// unless they have a [peer parameter](#peer-parameter). They can't be combined with
+/// unless they have a [peer info parameter](#peer-info-parameter). They can't be combined with
 /// `#[zlink(more)]` since a single reply confirms an upgrade, nor with `#[zlink(return_fds)]`: pass
 /// file descriptors over the upgraded connection instead.
 ///
@@ -1845,8 +1845,8 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   protocols, they can share one state type, e.g. an enum whose `take_over` matches on itself.
 /// * The state can't refuse the upgrade, since the reply that confirms it is sent before the state
 ///   takes the connection over. Do the checks that the upgrade depends on, e.g. of the credentials
-///   of the peer, in the upgrade method instead, using a `#[zlink(peer)]` parameter, and return an
-///   error to refuse the upgrade.
+///   of the peer, in the upgrade method instead, using a `#[zlink(peer_info)]` parameter, and
+///   return an error to refuse the upgrade.
 ///
 /// ```rust
 /// use serde::Serialize;

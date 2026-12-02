@@ -925,7 +925,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             method: &'ser Call<Self::MethodCall<'_>>,
-            _peer: PeerInfo<'_, MockSocket>,
+            _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Recording> {
             self.0.borrow_mut().handled += 1;
@@ -989,7 +989,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             _method: &'ser Call<Self::MethodCall<'_>>,
-            _peer: PeerInfo<'_, MockSocket>,
+            _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>> {
             self.state.borrow_mut().handled += 1;
@@ -1046,7 +1046,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             method: &'ser Call<Self::MethodCall<'_>>,
-            _peer: PeerInfo<'_, MockSocket>,
+            _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Transferred>
         {
@@ -1138,7 +1138,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             method: &'ser Call<Self::MethodCall<'_>>,
-            _peer: PeerInfo<'_, MockSocket>,
+            _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Parked> {
             let calls = &self.0;
@@ -1267,7 +1267,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             method: &'ser Call<Self::MethodCall<'_>>,
-            _peer: PeerInfo<'_, MockSocket>,
+            _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<Echoed<'ser>, Self::ReplyStream, varlink_service::Error<'ser>, ()>
         {

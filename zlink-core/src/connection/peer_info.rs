@@ -17,7 +17,7 @@ use super::{ReadConnection, Socket};
 ///
 /// A server gives it to the service along with each method call (see
 /// [`Service::handle`](crate::Service::handle)), and an interface method gets it through a
-/// `#[zlink(peer)]` parameter. It tells which connection the call came over and who is at its
+/// `#[zlink(peer_info)]` parameter. It tells which connection the call came over and who is at its
 /// other end, but it doesn't give the connection itself: a service neither reads nor writes
 /// messages while it handles a call, as the server writes its reply and reads the next call once
 /// it's done.
@@ -50,7 +50,7 @@ where
     ///
     /// They're fetched from the socket on the first call, and kept for the connection, as
     /// [`Connection::peer_credentials`] does, with which they're shared. They're borrowed from the
-    /// connection rather than from `self`, so the peer can be used while they're held.
+    /// connection rather than from `self`, so `self` can still be used while they're held.
     ///
     /// [`Connection::peer_credentials`]: super::Connection::peer_credentials
     #[cfg(feature = "std")]
@@ -129,17 +129,17 @@ mod tests {
     async fn credentials_are_fetched_once_and_kept_for_the_connection() {
         let mut conn = Connection::new(MockSocket::with_responses(&[]));
         let fetched = {
-            let mut peer = conn.peer_info();
-            let credentials = peer.credentials().await.unwrap();
-            // The credentials borrow the connection rather than the peer, which is still usable.
-            let again = peer.credentials().await.unwrap();
+            let mut peer_info = conn.peer_info();
+            let credentials = peer_info.credentials().await.unwrap();
+            // The credentials borrow the connection rather than `peer_info`, which is still usable.
+            let again = peer_info.credentials().await.unwrap();
             assert!(Arc::ptr_eq(credentials, again));
 
             credentials.clone()
         };
 
-        // The connection keeps them, and so does a peer made of it afterwards, whose credentials
-        // outlive it.
+        // The connection keeps them, and so does a `PeerInfo` made of it afterwards, whose
+        // credentials outlive it.
         assert!(Arc::ptr_eq(
             &fetched,
             conn.peer_credentials().await.unwrap()

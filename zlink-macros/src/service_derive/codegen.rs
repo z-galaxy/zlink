@@ -289,7 +289,7 @@ impl<'a> Codegen<'a> {
                 async fn handle<'__zlink_ser>(
                     &'__zlink_ser mut self,
                     __zlink_call: &'__zlink_ser #krate::Call<Self::MethodCall<'_>>,
-                    __zlink_peer: #krate::connection::PeerInfo<'_, #sock>,
+                    __zlink_peer_info: #krate::connection::PeerInfo<'_, #sock>,
                     #fds_param
                 ) -> #krate::service::HandleResult<
                     Self::ReplyParams<'__zlink_ser>,
@@ -381,7 +381,7 @@ impl<'a> Codegen<'a> {
                         .set_oneway(__zlink_call.oneway())
                         .set_more(__zlink_call.more())
                         .set_upgrade(__zlink_call.upgrade()),
-                    __zlink_peer,
+                    __zlink_peer_info,
                     #fds_arg
                 )
                 .await;

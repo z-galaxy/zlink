@@ -107,12 +107,13 @@ where
 
     /// Handle a method call.
     ///
-    /// `peer` is what is known of the peer that made the call, such as its credentials. The server
-    /// writes the reply once this returns, and only then reads the next call on the connection.
+    /// `peer_info` is what is known of the peer that made the call, such as its credentials. The
+    /// server writes the reply once this returns, and only then reads the next call on the
+    /// connection.
     fn handle<'ser>(
         &'ser mut self,
         method: &'ser Call<Self::MethodCall<'_>>,
-        peer: PeerInfo<'_, Sock>,
+        peer_info: PeerInfo<'_, Sock>,
         #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
     ) -> impl Future<
         Output = HandleResult<

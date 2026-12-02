@@ -43,7 +43,7 @@ async fn run_client(socket_path: &std::path::Path) -> Result<(), Box<dyn std::er
         .unwrap();
     assert_eq!(reply.desktop_file_id, "org.example.Foo.desktop");
 
-    // Also exercise the connection-param code path (the method body is inlined by the macro).
+    // Also exercise the peer info param code path (the method body is inlined by the macro).
     let reply = conn
         .launch("org.example.Bar.desktop", HashMap::new())
         .await?
@@ -105,7 +105,7 @@ impl<Sock> Launcher {
         &mut self,
         desktop_file_id: String,
         #[zlink(rename = "options")] _options: HashMap<String, String>,
-        #[zlink(peer)] _peer: zlink::connection::PeerInfo<'_, Sock>,
+        #[zlink(peer_info)] _peer_info: zlink::connection::PeerInfo<'_, Sock>,
     ) -> Result<Launched, LauncherError> {
         Ok(Launched { desktop_file_id })
     }

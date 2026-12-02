@@ -273,11 +273,11 @@ pub(super) fn generate_trait_impls(
     #[cfg(not(feature = "std"))]
     let handle_fds_param = quote! {};
 
-    // Suppress the unused warning of the peer where no method uses it.
-    let peer_suppression = if methods_info.iter().any(|m| m.has_peer_param()) {
+    // Suppress the unused warning of the peer info where no method uses it.
+    let peer_info_suppression = if methods_info.iter().any(|m| m.has_peer_info_param()) {
         quote! {}
     } else {
-        quote! { let _ = __zlink_peer; }
+        quote! { let _ = __zlink_peer_info; }
     };
 
     let interface_impl = (service_attrs.mode == Mode::Interface).then(|| {
@@ -321,7 +321,7 @@ pub(super) fn generate_trait_impls(
                     &'__zlink_ser mut self,
                     __zlink_state: &'__zlink_ser mut #state_ty,
                     __zlink_call: #crate_path::Call<&'__zlink_ser Self::MethodCall<'_>>,
-                    __zlink_peer: #crate_path::connection::PeerInfo<'_, #socket_ty>,
+                    __zlink_peer_info: #crate_path::connection::PeerInfo<'_, #socket_ty>,
                     #handle_fds_param
                 ) -> #crate_path::service::HandleResult<
                     Self::ReplyParams<'__zlink_ser>,
@@ -329,7 +329,7 @@ pub(super) fn generate_trait_impls(
                     Self::ReplyError<'__zlink_ser>,
                     Self::Upgrade,
                 > {
-                    #peer_suppression
+                    #peer_info_suppression
                     let __user_method = *__zlink_call.method();
                     #user_methods_match
                 }
@@ -355,7 +355,7 @@ pub(super) fn generate_trait_impls(
                 async fn handle<'__zlink_ser>(
                     &'__zlink_ser mut self,
                     __zlink_call: &'__zlink_ser #crate_path::Call<Self::MethodCall<'_>>,
-                    __zlink_peer: #crate_path::connection::PeerInfo<'_, #socket_ty>,
+                    __zlink_peer_info: #crate_path::connection::PeerInfo<'_, #socket_ty>,
                     #handle_fds_param
                 ) -> #crate_path::service::HandleResult<
                     Self::ReplyParams<'__zlink_ser>,
@@ -363,7 +363,7 @@ pub(super) fn generate_trait_impls(
                     Self::ReplyError<'__zlink_ser>,
                     Self::Upgrade,
                 > {
-                    #peer_suppression
+                    #peer_info_suppression
                     match __zlink_call.method() {
                         #varlink_service_match
                         #method_call_name::__UserMethods(__user_method) => {
@@ -484,7 +484,7 @@ fn generate_method_call_enum(
 
 /// Generate the struct that the parameters of a call to `method` are deserialized into.
 fn generate_params_struct(method: &MethodInfo, struct_name: &Ident) -> TokenStream {
-    // Only include serialized params (exclude peer params).
+    // Only include serialized params (exclude peer info params).
     let params: Vec<_> = method.serialized_params().collect();
     let marker = marker_name(&params);
     let fields = params.iter().map(|param| {
@@ -1131,7 +1131,7 @@ fn generate_interface_descriptions(
                     crate_path,
                 );
 
-                // Input parameters (excluding peer params).
+                // Input parameters (excluding peer info params).
                 let in_params: Vec<TokenStream> = method
                     .serialized_params()
                     .map(|p| {
@@ -1402,7 +1402,7 @@ fn wrap_handle_result_with_fds(inner: TokenStream, _fds_expr: TokenStream) -> To
 /// Generate the `match` over the user methods that calls the method represented by `__user_method`.
 ///
 /// It's the body of a `handle` method, in whose scope `__user_method` is a reference to the user
-/// methods enum, and `__zlink_call` the call, `__zlink_peer` what is known of the peer,
+/// methods enum, and `__zlink_call` the call, `__zlink_peer_info` what is known of the peer,
 /// `__zlink_fds` the file descriptors that came with the call and, in `Interface::handle`,
 /// `__zlink_state` the state that the interfaces of the service share.
 fn generate_user_methods_match(
@@ -1444,7 +1444,7 @@ fn generate_user_methods_match(
         let enum_variant_name = format_ident!("{}", method.varlink_name);
         let method_name = &method.name;
 
-        // Only include serialized params in the pattern (exclude peer params).
+        // Only include serialized params in the pattern (exclude peer info params).
         let serialized_params: Vec<_> = method.serialized_params().collect();
 
         // Build the pattern for the match arm.
@@ -1457,18 +1457,18 @@ fn generate_user_methods_match(
         };
 
         // Build the method call expression.
-        // For methods with peer params, inline the body (the method isn't in the output
+        // For methods with peer info params, inline the body (the method isn't in the output
         // impl). For other methods, call the method normally.
-        let method_call = if method.has_peer_param() {
+        let method_call = if method.has_peer_info_param() {
             // Inline the method body with variable bindings.
             let body = &method.body;
 
-            // Set up bindings for peer params.
-            let peer_bindings: Vec<TokenStream> = method
+            // Set up bindings for peer info params.
+            let peer_info_bindings: Vec<TokenStream> = method
                 .params
                 .iter()
-                .filter(|p| p.is_peer)
-                .map(|p| inlined_binding(p, quote! { __zlink_peer }))
+                .filter(|p| p.is_peer_info)
+                .map(|p| inlined_binding(p, quote! { __zlink_peer_info }))
                 .collect();
 
             // Set up bindings for the `more` param (from call request).
@@ -1512,7 +1512,7 @@ fn generate_user_methods_match(
 
             quote! {
                 {
-                    #(#peer_bindings)*
+                    #(#peer_info_bindings)*
                     #(#more_bindings)*
                     #(#fds_bindings)*
                     #(#state_bindings)*
