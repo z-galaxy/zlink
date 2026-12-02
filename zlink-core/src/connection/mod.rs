@@ -720,6 +720,28 @@ where
         self.write.set_credentials(credentials);
     }
 
+    /// What is known of the peer at the other end of the connection.
+    ///
+    /// The server gives a service this, of the connection that a call came over, along with the
+    /// call (see [`Service::handle`](crate::Service::handle)). This lets code that hands calls to
+    /// a service itself, such as a test, do the same.
+    #[cfg(feature = "server")]
+    pub fn peer_info(&mut self) -> PeerInfo<'_, S> {
+        let Self {
+            read,
+            #[cfg(feature = "std")]
+            credentials,
+            ..
+        } = self;
+        let sender = read.sender();
+
+        PeerInfo::new(
+            sender,
+            #[cfg(feature = "std")]
+            credentials,
+        )
+    }
+
     /// Enqueue `value`, such as a reply, along with `fds`, for the next flush to send.
     #[cfg(feature = "server")]
     pub(crate) fn enqueue<T>(

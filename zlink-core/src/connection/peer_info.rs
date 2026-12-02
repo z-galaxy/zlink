@@ -88,52 +88,10 @@ where
     {
         self.passed_credentials
     }
-}
 
-impl<S> Debug for PeerInfo<'_, S>
-where
-    S: Socket,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PeerInfo")
-            .field("connection_id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'c, S> super::Connection<S>
-where
-    S: Socket,
-{
-    /// What is known of the peer at the other end of the connection.
-    ///
-    /// The server gives a service this, of the connection that a call came over, along with the
-    /// call (see [`Service::handle`](crate::Service::handle)). This lets code that hands calls to
-    /// a service itself, such as a test, do the same.
-    pub fn peer_info(&'c mut self) -> PeerInfo<'c, S> {
-        let Self {
-            read,
-            #[cfg(feature = "std")]
-            credentials,
-            ..
-        } = self;
-        let sender = read.sender();
-
-        PeerInfo::new(
-            sender,
-            #[cfg(feature = "std")]
-            credentials,
-        )
-    }
-}
-
-impl<'c, S> PeerInfo<'c, S>
-where
-    S: Socket,
-{
     /// The peer that sent the latest message read off a connection, along with `cache`, where the
     /// connection keeps the credentials of the peer.
-    fn new(
+    pub(super) fn new(
         sender: Sender<'c, S::ReadHalf>,
         #[cfg(feature = "std")] cache: &'c mut Option<Arc<Credentials>>,
     ) -> Self {
@@ -162,6 +120,17 @@ where
             #[cfg(not(feature = "std"))]
             socket: PhantomData,
         }
+    }
+}
+
+impl<S> Debug for PeerInfo<'_, S>
+where
+    S: Socket,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerInfo")
+            .field("connection_id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
