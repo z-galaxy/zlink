@@ -189,15 +189,33 @@ jobs:
           rust-target: ${{ matrix.target }}
           # The action keys its cache of the released API by job, and not by target.
           prefix-key: ${{ matrix.target }}
+          # cargo-semver-checks 0.52.0 fails to find the rustdoc of a proc-macro crate that it
+          # builds for a target, so `zlink-macros` is checked in a job of its own, for the host.
+          # Drop this, and that job, once it no longer does.
+          exclude: zlink-macros
+
+  # A proc-macro crate is built for the host whatever the target, so this checks `zlink-macros`
+  # once, for the host (see above).
+  semver-checks-macros:
+    name: semver-checks (zlink-macros)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Check semver
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: zlink-macros
 
   # The one check for the branch protection of `main` to require, so that the platforms above can
   # change without the protection having to. It runs whatever came of their jobs: a job that needs
   # a failed one is skipped otherwise, which the protection takes for a pass.
   semver-checks:
     if: always()
-    needs: semver-checks-target
+    needs: [semver-checks-target, semver-checks-macros]
     runs-on: ubuntu-latest
     steps:
       - name: Check that the API passed on every platform
         run: |
           [ "${{ needs.semver-checks-target.result }}" = success ]
+          [ "${{ needs.semver-checks-macros.result }}" = success ]
