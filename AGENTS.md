@@ -70,6 +70,9 @@ This is a Rust workspace implementing an asynchronous Varlink IPC library. The a
 ### Key Components
 - **Connection**: Low-level API for message send/receive with unique IDs for read/write halves
 - **Server**: Listens for connections and handles method calls via services
+- **MultiServer**: A server that serves each connection with a service of its own, which a closure
+  or another `MakeService` makes, all of them concurrently from one task, so a method that waits
+  holds up no other connection
 - **Interface**: Trait for one interface of a service, with the state that the interfaces share;
   `#[interface]` implements it for the type of an `impl` block
 - **Service**: Trait defining IPC service implementations; `#[derive(Service)]` implements it for a
