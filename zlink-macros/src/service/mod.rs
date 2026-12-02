@@ -76,17 +76,17 @@ fn expand(attr: TokenStream, input: TokenStream, mode: Mode) -> Result<TokenStre
         return Err(Error::new_spanned(&item_impl, message));
     }
 
-    // Validate that peer parameters are only used with explicit generic socket type.
+    // Validate that peer info parameters are only used with explicit generic socket type.
     let has_explicit_generics = item_impl
         .generics
         .params
         .iter()
         .any(|p| matches!(p, syn::GenericParam::Type(_)));
 
-    if !has_explicit_generics && methods_info.iter().any(|m| m.has_peer_param()) {
+    if !has_explicit_generics && methods_info.iter().any(|m| m.has_peer_info_param()) {
         return Err(Error::new_spanned(
             &item_impl,
-            "#[zlink(peer)] parameter requires an explicit generic socket type parameter. Use \
+            "#[zlink(peer_info)] parameter requires an explicit generic socket type parameter. Use \
              `impl<Sock> YourType` to specify a socket type.",
         ));
     }
@@ -126,12 +126,12 @@ fn expand(attr: TokenStream, input: TokenStream, mode: Mode) -> Result<TokenStre
     // Prepare the output impl block.
     let mut output_impl = item_impl;
 
-    // Remove methods that have peer parameters from the output impl.
+    // Remove methods that have peer info parameters from the output impl.
     // These methods are only callable via the Service trait (they need the socket type parameter),
     // and including them would result in unconstrained type parameter errors.
-    let methods_with_peer: std::collections::HashSet<_> = methods_info
+    let methods_with_peer_info: std::collections::HashSet<_> = methods_info
         .iter()
-        .filter(|m| m.has_peer_param())
+        .filter(|m| m.has_peer_info_param())
         .map(|m| m.name.to_string())
         .collect();
 
@@ -139,7 +139,7 @@ fn expand(attr: TokenStream, input: TokenStream, mode: Mode) -> Result<TokenStre
         let ImplItem::Fn(method) = item else {
             return true;
         };
-        !methods_with_peer.contains(&method.sig.ident.to_string())
+        !methods_with_peer_info.contains(&method.sig.ident.to_string())
     });
 
     // Strip generics from the original impl block - they are only for the Service impl.
@@ -418,8 +418,8 @@ mod tests {
         for (params, message) in [
             (quote! { #[zlink(state)] count: u64 }, "must be a reference"),
             (
-                quote! { #[zlink(state, peer)] count: &mut u64 },
-                "can't also be `#[zlink(peer)]`",
+                quote! { #[zlink(state, peer_info)] count: &mut u64 },
+                "can't also be `#[zlink(peer_info)]`",
             ),
             (
                 quote! { #[zlink(state)] first: &u64, #[zlink(state)] second: &u64 },

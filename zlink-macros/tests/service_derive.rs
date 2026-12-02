@@ -520,7 +520,7 @@ where
         &'ser mut self,
         state: &'ser mut u64,
         call: Call<&'ser <Self as Interface<Sock, u64>>::MethodCall<'_>>,
-        _peer: PeerInfo<'_, Sock>,
+        _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, u64>>::ReplyParams<'ser>,
@@ -627,7 +627,7 @@ where
         &'ser mut self,
         _state: &'ser mut State,
         _call: Call<&'ser <Self as Interface<Sock, State>>::MethodCall<'_>>,
-        _peer: PeerInfo<'_, Sock>,
+        _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, State>>::ReplyParams<'ser>,
@@ -690,7 +690,7 @@ where
         &'ser mut self,
         state: &'ser mut u64,
         _call: Call<&'ser <Self as Interface<Sock, u64>>::MethodCall<'_>>,
-        _peer: PeerInfo<'_, Sock>,
+        _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, u64>>::ReplyParams<'ser>,
@@ -746,7 +746,7 @@ where
         &'ser mut self,
         _state: &'ser mut State,
         _call: Call<&'ser <Self as Interface<Sock, State>>::MethodCall<'_>>,
-        _peer: PeerInfo<'_, Sock>,
+        _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
         <Self as Interface<Sock, State>>::ReplyParams<'ser>,

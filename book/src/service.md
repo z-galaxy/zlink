@@ -455,7 +455,7 @@ Some things to note:
   an enum with a variant for each, whose `take_over` matches on itself.
 * The reply confirming the upgrade has already been sent by the time the state takes over, so it
   can't refuse the upgrade anymore. Do the checks that the upgrade depends on, e.g. of the peer's
-  credentials, in the upgrade method instead, using a `#[zlink(peer)]` parameter, and return an
+  credentials, in the upgrade method instead, using a `#[zlink(peer_info)]` parameter, and return an
   error to refuse the upgrade.
 * The `interface` macro refuses what wouldn't make sense, without calling the method: a call to an
   upgrade method that doesn't ask for an upgrade gets the `ExpectedUpgrade` error that systemd's

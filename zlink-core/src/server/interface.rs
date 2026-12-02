@@ -87,15 +87,15 @@ where
 
     /// Handle a call to a method of this interface.
     ///
-    /// `state` is what the interfaces of the service share, and `peer` is what is known of the peer
-    /// that made the call (see [`Service::handle`]).
+    /// `state` is what the interfaces of the service share, and `peer_info` is what is known of the
+    /// peer that made the call (see [`Service::handle`]).
     ///
     /// [`Service::handle`]: super::service::Service::handle
     fn handle<'ser>(
         &'ser mut self,
         state: &'ser mut State,
         call: Call<&'ser Self::MethodCall<'_>>,
-        peer: PeerInfo<'_, Sock>,
+        peer_info: PeerInfo<'_, Sock>,
         #[cfg(feature = "std")] fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
     ) -> impl Future<
         Output = HandleResult<
