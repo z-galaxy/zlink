@@ -27,7 +27,7 @@ async fn methods_borrow_the_state() {
         r#"{"counts":[42]}"#
     );
 
-    // A method with the connection gets the state too.
+    // A method with the peer gets the state too.
     let json = r#"{"method":"org.example.counter.Reset"}"#;
     assert_eq!(
         dispatch(&mut counter, &mut count, json).await,
@@ -46,7 +46,7 @@ async fn dispatch(counter: &mut Counter, count: &mut u64, json: &str) -> String 
         counter,
         count,
         Call::new(&method),
-        &mut conn,
+        conn.peer_info(),
         Vec::new(),
     )
     .await;
@@ -82,10 +82,10 @@ impl<Sock> Counter {
     /// Reset the count, returning the one before.
     async fn reset(
         &mut self,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer)] peer: zlink::connection::PeerInfo<'_, Sock>,
         #[zlink(state)] count: &mut u64,
     ) -> Count {
-        let _ = conn;
+        let _ = peer;
 
         Count {
             count: std::mem::take(count),

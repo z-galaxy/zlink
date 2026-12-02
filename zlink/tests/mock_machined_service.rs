@@ -247,9 +247,9 @@ mod server {
             #[zlink(rename = "allocateUnit")] _allocate_unit: Option<bool>,
             #[zlink(rename = "allowInteractiveAuthentication")]
             _allow_interactive_authentication: Option<bool>,
-            #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+            #[zlink(peer)] peer: zlink::connection::PeerInfo<'_, Sock>,
         ) -> Result<(), MachinedError> {
-            verify_credentials(conn).await?;
+            verify_credentials(peer).await?;
             Ok(())
         }
 
@@ -259,9 +259,9 @@ mod server {
             #[zlink(rename = "pid")] _pid: Option<ProcessId>,
             #[zlink(rename = "allowInteractiveAuthentication")]
             _allow_interactive_authentication: Option<bool>,
-            #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+            #[zlink(peer)] peer: zlink::connection::PeerInfo<'_, Sock>,
         ) -> Result<(), MachinedError> {
-            verify_credentials(conn).await?;
+            verify_credentials(peer).await?;
             Ok(())
         }
 
@@ -271,9 +271,9 @@ mod server {
             #[zlink(rename = "pid")] _pid: Option<ProcessId>,
             #[zlink(rename = "allowInteractiveAuthentication")]
             _allow_interactive_authentication: Option<bool>,
-            #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+            #[zlink(peer)] peer: zlink::connection::PeerInfo<'_, Sock>,
         ) -> Result<(), MachinedError> {
-            verify_credentials(conn).await?;
+            verify_credentials(peer).await?;
             Ok(())
         }
 
@@ -285,9 +285,9 @@ mod server {
             _allow_interactive_authentication: Option<bool>,
             #[zlink(rename = "whom")] _whom: Option<String>,
             #[zlink(rename = "signal")] _signal: i64,
-            #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+            #[zlink(peer)] peer: zlink::connection::PeerInfo<'_, Sock>,
         ) -> Result<(), MachinedError> {
-            verify_credentials(conn).await?;
+            verify_credentials(peer).await?;
             Ok(())
         }
 
@@ -298,9 +298,9 @@ mod server {
             #[zlink(rename = "allowInteractiveAuthentication")]
             _allow_interactive_authentication: Option<bool>,
             #[zlink(rename = "acquireMetadata")] _acquire_metadata: Option<AcquireMetadata>,
-            #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+            #[zlink(peer)] peer: zlink::connection::PeerInfo<'_, Sock>,
         ) -> Result<ListReply<'static>, MachinedError> {
-            verify_credentials(conn).await?;
+            verify_credentials(peer).await?;
             Ok(MOCK_LIST_REPLY)
         }
 
@@ -316,9 +316,9 @@ mod server {
             #[zlink(rename = "path")] _path: Option<String>,
             #[zlink(rename = "args")] _args: Option<Vec<String>>,
             #[zlink(rename = "environment")] _environment: Option<Vec<String>>,
-            #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+            #[zlink(peer)] peer: zlink::connection::PeerInfo<'_, Sock>,
         ) -> Result<OpenReply, MachinedError> {
-            verify_credentials(conn).await?;
+            verify_credentials(peer).await?;
             Ok(OpenReply {
                 pty_file_descriptor: 42,
                 pty_path: "/dev/pts/42".to_string(),
@@ -327,13 +327,13 @@ mod server {
     }
 
     async fn verify_credentials<Sock>(
-        conn: &mut zlink::Connection<Sock>,
+        mut peer: zlink::connection::PeerInfo<'_, Sock>,
     ) -> Result<(), MachinedError>
     where
         Sock: zlink::connection::Socket,
         Sock::ReadHalf: FetchPeerCredentials,
     {
-        let Ok(creds) = conn.peer_credentials().await else {
+        let Ok(creds) = peer.credentials().await else {
             return Err(MachinedError::FetchPeerCredentialsFailed);
         };
         // Verify credentials match current process.

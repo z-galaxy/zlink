@@ -1,19 +1,21 @@
 //! Types used in the processing of the `interface` and `service` attribute macros.
 
-use syn::{FnArg, Ident, LitStr, Pat, Type, TypeReference};
+use syn::{FnArg, Ident, LitStr, Pat, Token, Type, TypeReference};
 
 /// Information about a method parameter.
 #[derive(Clone)]
 pub(super) struct ParamInfo {
     /// The parameter name.
     pub name: Ident,
+    /// The `mut` of the parameter's binding, if it has one.
+    pub mutability: Option<Token![mut]>,
     /// The parameter type.
     pub ty: Type,
     /// The serialized name (from `#[zlink(rename = "...")]`). The literal is kept, not just its
     /// value, so a bad wire name can be reported against the span the user wrote it at.
     pub serialized_name: Option<LitStr>,
-    /// Whether this parameter is marked with `#[zlink(connection)]`.
-    pub is_connection: bool,
+    /// Whether this parameter is marked with `#[zlink(peer)]`.
+    pub is_peer: bool,
     /// Whether this parameter is marked with `#[zlink(fds)]`.
     pub is_fds: bool,
     /// Whether this is the `more` parameter for streaming methods.
@@ -26,9 +28,9 @@ impl ParamInfo {
     /// Whether the parameter is one of the call's, i-e it is on the wire and in the IDL.
     ///
     /// The other parameters get what the service has rather than what the caller sent: the
-    /// connection, the `more` flag of the call, the file descriptors or the shared state.
+    /// peer, the `more` flag of the call, the file descriptors or the shared state.
     pub(super) fn is_serialized(&self) -> bool {
-        !self.is_connection && !self.is_more && !self.is_fds && !self.is_state
+        !self.is_peer && !self.is_more && !self.is_fds && !self.is_state
     }
 
     /// The reference type of a `#[zlink(state)]` parameter, `&T` or `&mut T`.
@@ -66,9 +68,10 @@ impl ParamInfo {
 
         Some(Self {
             name: pat_ident.ident.clone(),
+            mutability: pat_ident.mutability,
             ty: (*pat_type.ty).clone(),
             serialized_name: None,
-            is_connection: false,
+            is_peer: false,
             is_fds: false,
             is_more: false,
             is_state: false,

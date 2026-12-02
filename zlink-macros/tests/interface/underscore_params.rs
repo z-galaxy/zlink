@@ -105,7 +105,7 @@ impl<Sock> Launcher {
         &mut self,
         desktop_file_id: String,
         #[zlink(rename = "options")] _options: HashMap<String, String>,
-        #[zlink(connection)] _conn: &mut zlink::Connection<Sock>,
+        #[zlink(peer)] _peer: zlink::connection::PeerInfo<'_, Sock>,
     ) -> Result<Launched, LauncherError> {
         Ok(Launched { desktop_file_id })
     }

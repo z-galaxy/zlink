@@ -20,7 +20,10 @@ use futures_util::{FutureExt, StreamExt};
 use select_all::SelectAll;
 use service::{MethodReply, TakeOver, Upgraded};
 
-use crate::{Call, Connection, Reply, connection::Socket};
+use crate::{
+    Connection, Reply,
+    connection::{Received, Socket},
+};
 
 /// A server.
 ///
@@ -151,8 +154,8 @@ where
         }
         let mut reply_streams = Vec::<ReplyStream<Service::ReplyStream, Listener::Socket>>::new();
         let mut reply_stream_futures = Vec::new();
-        // Vec for futures from `Connection::receive_call`. Reused across iterations to avoid
-        // per-iteration allocations.
+        // Vec for futures from `Connection::receive_call_to_handle`. Reused across iterations to
+        // avoid per-iteration allocations.
         let mut read_futures = Vec::new();
         // The futures serving the upgraded connections, along with the IDs of the connections.
         let mut upgrades = Vec::new();
@@ -192,7 +195,7 @@ where
                 // SAFETY: Same as above - mutable references are not reused across iterations.
                 let connections: &mut Vec<Connection<Listener::Socket>> =
                     unsafe { &mut *(&mut connections as *mut Vec<_>) };
-                read_futures.extend(connections.iter_mut().map(|c| c.receive_call()));
+                read_futures.extend(connections.iter_mut().map(|c| c.receive_call_to_handle()));
             }
             let mut read_select_all = SelectAll::new(last_method_call_winner.map(|idx| idx + 1));
             for future in &mut read_futures {
@@ -225,25 +228,15 @@ where
                     trace!("Done serving upgraded client {}", id);
                 },
                 // 3. Read method calls from the existing connections and handle them.
-                (idx, result) = read_select_all.fuse() => {
-                        #[cfg(feature = "std")]
-                        let (call, fds) = match result {
-                            Ok((call, fds)) => (Ok(call), fds),
-                            Err(e) => (Err(e), alloc::vec![]),
-                        };
-                        #[cfg(not(feature = "std"))]
-                        let call = result;
+                (idx, received) = read_select_all.fuse() => {
                         last_method_call_winner = Some(idx);
 
-                        let next = match call {
-                            Ok(call) => {
-                                let conn = &mut connections[idx];
-                                #[cfg(feature = "std")]
-                                let handling = self.handle_call(call, conn, fds);
-                                #[cfg(not(feature = "std"))]
-                                let handling = self.handle_call(call, conn);
+                        let next = match received {
+                            Ok(received) => {
+                                let handling = self.handle_call(received);
                                 match while_serving_upgrades(handling, &mut upgrades).await {
                                     Ok(next) => {
+                                        let conn = &mut connections[idx];
                                         // Write the reply, unless the server stops first, so that
                                         // a client that doesn't read it can't block the shutdown.
                                         let writing = unless_stopped(conn.flush(), &mut stop);
@@ -368,17 +361,23 @@ where
         })
     }
 
-    /// Handle `call`, enqueuing its reply, if any, for the server to write.
+    /// Handle the call that was `received`, enqueuing its reply, if any, for the server to write.
     async fn handle_call(
         &mut self,
-        call: Call<Service::MethodCall<'_>>,
-        conn: &mut Connection<Listener::Socket>,
-        #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
+        received: Received<'_, Listener::Socket, Service::MethodCall<'_>>,
     ) -> crate::Result<NextStep<Service::ReplyStream, Service::Upgrade>> {
+        let Received {
+            call,
+            #[cfg(feature = "std")]
+            fds,
+            peer,
+            write,
+        } = received;
+        let id = peer.connection_id();
         #[cfg(feature = "std")]
-        let (reply, reply_fds) = self.service.handle(&call, conn, fds).await;
+        let (reply, reply_fds) = self.service.handle(&call, peer, fds).await;
         #[cfg(not(feature = "std"))]
-        let reply = self.service.handle(&call, conn).await;
+        let reply = self.service.handle(&call, peer).await;
 
         let (params, state) = match reply {
             // Don't send replies or errors for oneway calls.
@@ -390,25 +389,35 @@ where
             MethodReply::Single(params) => (params, None),
             MethodReply::Upgrade(params, state) => (params, Some(state)),
             MethodReply::Error(err) => {
+                trace!(
+                    "connection {}: enqueuing error: {:?}",
+                    id,
+                    crate::log::debug2format(&err)
+                );
                 #[cfg(feature = "std")]
-                conn.enqueue(&err, reply_fds)?;
+                write.enqueue(&err, reply_fds)?;
                 #[cfg(not(feature = "std"))]
-                conn.enqueue(&err)?;
+                write.enqueue(&err)?;
 
                 return Ok(NextStep::Receive);
             }
             MethodReply::Multi(s) => {
-                trace!("Client {} now turning into a reply stream", conn.id());
+                trace!("Client {} now turning into a reply stream", id);
 
                 return Ok(NextStep::Stream(s));
             }
         };
 
         let reply = Reply::new(params).set_continues(Some(false));
+        trace!(
+            "connection {}: enqueuing reply: {:?}",
+            id,
+            crate::log::debug2format(&reply)
+        );
         #[cfg(feature = "std")]
-        conn.enqueue(&reply, reply_fds)?;
+        write.enqueue(&reply, reply_fds)?;
         #[cfg(not(feature = "std"))]
-        conn.enqueue(&reply)?;
+        write.enqueue(&reply)?;
 
         // A successful reply confirms an upgrade, whether or not it comes with the state to take
         // the connection over with.
@@ -418,14 +427,14 @@ where
                 warn!(
                     "Upgrade of client {} confirmed without any state to take it over with, \
                      closing it",
-                    conn.id()
+                    id
                 );
                 NextStep::Close
             }
             (false, Some(_)) => {
                 warn!(
                     "Upgrade of client {} confirmed although it didn't ask for one, ignoring it",
-                    conn.id()
+                    id
                 );
                 NextStep::Receive
             }
@@ -551,8 +560,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        ReadyListener, Service,
-        connection::socket::ReadHalf,
+        Call, ReadyListener, Service,
+        connection::{PeerInfo, socket::ReadHalf},
         service::{HandleResult, Infallible, ReplyStreamItem},
         test_utils::mock_socket::MockSocket,
         varlink_service,
@@ -890,7 +899,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             method: &'ser Call<Self::MethodCall<'_>>,
-            _conn: &mut Connection<MockSocket>,
+            _peer: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Recording> {
             self.0.borrow_mut().handled += 1;
@@ -954,7 +963,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             _method: &'ser Call<Self::MethodCall<'_>>,
-            _conn: &mut Connection<MockSocket>,
+            _peer: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>> {
             self.state.borrow_mut().handled += 1;
@@ -1011,7 +1020,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             method: &'ser Call<Self::MethodCall<'_>>,
-            _conn: &mut Connection<MockSocket>,
+            _peer: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Transferred>
         {
@@ -1103,7 +1112,7 @@ mod tests {
         async fn handle<'ser>(
             &'ser mut self,
             method: &'ser Call<Self::MethodCall<'_>>,
-            _conn: &mut Connection<MockSocket>,
+            _peer: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
         ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Parked> {
             let calls = &self.0;

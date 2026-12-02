@@ -14,7 +14,10 @@ pub use super::{
     infallible::Infallible,
     upgrade::{TakeOver, Upgraded},
 };
-use crate::{Call, Connection, Reply, connection::Socket};
+use crate::{
+    Call, Reply,
+    connection::{PeerInfo, Socket},
+};
 
 /// The item type that a [`Service::ReplyStream`] yields.
 ///
@@ -103,10 +106,13 @@ where
     type Upgrade: TakeOver<Sock>;
 
     /// Handle a method call.
+    ///
+    /// `peer` is what is known of the peer that made the call, such as its credentials. The server
+    /// writes the reply once this returns, and only then reads the next call on the connection.
     fn handle<'ser>(
         &'ser mut self,
         method: &'ser Call<Self::MethodCall<'_>>,
-        conn: &mut Connection<Sock>,
+        peer: PeerInfo<'_, Sock>,
         #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
     ) -> impl Future<
         Output = HandleResult<

@@ -6,7 +6,11 @@ use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 
 use super::service::{HandleResult, ReplyStreamItem, TakeOver};
-use crate::{Call, Connection, connection::Socket, idl};
+use crate::{
+    Call,
+    connection::{PeerInfo, Socket},
+    idl,
+};
 
 /// One interface of a service that is made up of several.
 ///
@@ -83,12 +87,15 @@ where
 
     /// Handle a call to a method of this interface.
     ///
-    /// `state` is what the interfaces of the service share.
+    /// `state` is what the interfaces of the service share, and `peer` is what is known of the peer
+    /// that made the call (see [`Service::handle`]).
+    ///
+    /// [`Service::handle`]: super::service::Service::handle
     fn handle<'ser>(
         &'ser mut self,
         state: &'ser mut State,
         call: Call<&'ser Self::MethodCall<'_>>,
-        conn: &mut Connection<Sock>,
+        peer: PeerInfo<'_, Sock>,
         #[cfg(feature = "std")] fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
     ) -> impl Future<
         Output = HandleResult<

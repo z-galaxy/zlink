@@ -328,9 +328,9 @@ where
     #[zlink(upgrade)]
     async fn echo_with_credentials(
         &self,
-        #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
+        #[zlink(peer)] mut peer: zlink::connection::PeerInfo<'_, Sock>,
     ) -> Result<((), Protocol), UpgradeError> {
-        conn.peer_credentials()
+        peer.credentials()
             .await
             .map_err(|_| UpgradeError::NoCredentials)?;
 

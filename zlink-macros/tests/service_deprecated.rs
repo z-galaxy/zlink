@@ -35,7 +35,7 @@ async fn single_interface() {
     let call: Call<<Greeter as Service<MockSocket>>::MethodCall<'_>> =
         serde_json::from_str(r#"{"method":"org.example.greeter.Nope"}"#).unwrap();
     let mut conn = Connection::new(MockSocket::with_responses(&[]));
-    let (reply, _fds) = Service::handle(&mut greeter, &call, &mut conn, Vec::new()).await;
+    let (reply, _fds) = Service::handle(&mut greeter, &call, conn.peer_info(), Vec::new()).await;
     let MethodReply::Error(err) = reply else {
         panic!("an unknown method got {reply:?}");
     };
@@ -115,7 +115,7 @@ where
 {
     let call: Call<S::MethodCall<'_>> = serde_json::from_str(json).unwrap();
     let mut conn = Connection::new(MockSocket::with_responses(&[]));
-    let (reply, _fds) = service.handle(&call, &mut conn, Vec::new()).await;
+    let (reply, _fds) = service.handle(&call, conn.peer_info(), Vec::new()).await;
     let MethodReply::Single(Some(params)) = reply else {
         panic!("{json} wasn't replied to with parameters");
     };
