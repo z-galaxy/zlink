@@ -251,9 +251,9 @@ where
                             Ok(call) => {
                                 let conn = &mut connections[idx];
                                 #[cfg(feature = "std")]
-                                let handling = self.handle_call(call, conn, fds);
+                                let handling = handle_call(&mut self.service, call, conn, fds);
                                 #[cfg(not(feature = "std"))]
-                                let handling = self.handle_call(call, conn);
+                                let handling = handle_call(&mut self.service, call, conn);
                                 match while_serving_upgrades(handling, &mut upgrades).await {
                                     Ok(next) => {
                                         // Write the reply, unless the server stops first, so that
@@ -381,73 +381,6 @@ where
             connections,
         })
     }
-
-    /// Handle `call`, enqueuing its reply, if any, for the server to write.
-    async fn handle_call(
-        &mut self,
-        call: Call<Service::MethodCall<'_>>,
-        conn: &mut Connection<Listener::Socket>,
-        #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
-    ) -> crate::Result<NextStep<Service::ReplyStream, Service::Upgrade>> {
-        #[cfg(feature = "std")]
-        let (reply, reply_fds) = self.service.handle(&call, conn.peer_info(), fds).await;
-        #[cfg(not(feature = "std"))]
-        let reply = self.service.handle(&call, conn.peer_info()).await;
-
-        let (params, state) = match reply {
-            // Don't send replies or errors for oneway calls.
-            MethodReply::Single(_) | MethodReply::Error(_) | MethodReply::Upgrade(..)
-                if call.oneway() =>
-            {
-                return Ok(NextStep::Receive);
-            }
-            MethodReply::Single(params) => (params, None),
-            MethodReply::Upgrade(params, state) => (params, Some(state)),
-            MethodReply::Error(err) => {
-                #[cfg(feature = "std")]
-                conn.enqueue(&err, reply_fds)?;
-                #[cfg(not(feature = "std"))]
-                conn.enqueue(&err)?;
-
-                return Ok(NextStep::Receive);
-            }
-            MethodReply::Multi(s) => {
-                trace!("Client {} now turning into a reply stream", conn.id());
-
-                return Ok(NextStep::Stream(s));
-            }
-        };
-
-        let reply = Reply::new(params).set_continues(Some(false));
-        #[cfg(feature = "std")]
-        conn.enqueue(&reply, reply_fds)?;
-        #[cfg(not(feature = "std"))]
-        conn.enqueue(&reply)?;
-
-        // A successful reply confirms an upgrade, whether or not it comes with the state to take
-        // the connection over with.
-        let next = match (call.upgrade(), state) {
-            (true, Some(state)) => NextStep::Upgrade(state),
-            (true, None) => {
-                warn!(
-                    "Upgrade of client {} confirmed without any state to take it over with, \
-                     closing it",
-                    conn.id()
-                );
-                NextStep::Close
-            }
-            (false, Some(_)) => {
-                warn!(
-                    "Upgrade of client {} confirmed although it didn't ask for one, ignoring it",
-                    conn.id()
-                );
-                NextStep::Receive
-            }
-            (false, None) => NextStep::Receive,
-        };
-
-        Ok(next)
-    }
 }
 
 /// What a server gives back as it stops (see [`Server::run_until`]).
@@ -465,6 +398,82 @@ where
     /// calls that the server read but didn't handle, and the unwritten part of an interrupted
     /// reply (see [`Server::run_until`]).
     pub connections: Vec<Connection<Listener::Socket>>,
+}
+
+/// Handle `call`, which came over `conn`, with `service`, enqueuing its reply, if any, for the
+/// server to write.
+///
+/// `call` may borrow the read buffer of `conn`, which the callers reach through a pointer, so this
+/// must not read into the buffer, nor receive on `conn`, while `call` lives: it gives the service
+/// only `conn.peer_info()`, which reads nothing into it, and only enqueues the reply on `conn`.
+async fn handle_call<Sock, Service>(
+    service: &mut Service,
+    call: Call<Service::MethodCall<'_>>,
+    conn: &mut Connection<Sock>,
+    #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
+) -> crate::Result<NextStep<Service::ReplyStream, Service::Upgrade>>
+where
+    Sock: Socket,
+    Service: service::Service<Sock>,
+{
+    #[cfg(feature = "std")]
+    let (reply, reply_fds) = service.handle(&call, conn.peer_info(), fds).await;
+    #[cfg(not(feature = "std"))]
+    let reply = service.handle(&call, conn.peer_info()).await;
+
+    let (params, state) = match reply {
+        // Don't send replies or errors for oneway calls.
+        MethodReply::Single(_) | MethodReply::Error(_) | MethodReply::Upgrade(..)
+            if call.oneway() =>
+        {
+            return Ok(NextStep::Receive);
+        }
+        MethodReply::Single(params) => (params, None),
+        MethodReply::Upgrade(params, state) => (params, Some(state)),
+        MethodReply::Error(err) => {
+            #[cfg(feature = "std")]
+            conn.enqueue(&err, reply_fds)?;
+            #[cfg(not(feature = "std"))]
+            conn.enqueue(&err)?;
+
+            return Ok(NextStep::Receive);
+        }
+        MethodReply::Multi(s) => {
+            trace!("Client {} now turning into a reply stream", conn.id());
+
+            return Ok(NextStep::Stream(s));
+        }
+    };
+
+    let reply = Reply::new(params).set_continues(Some(false));
+    #[cfg(feature = "std")]
+    conn.enqueue(&reply, reply_fds)?;
+    #[cfg(not(feature = "std"))]
+    conn.enqueue(&reply)?;
+
+    // A successful reply confirms an upgrade, whether or not it comes with the state to take
+    // the connection over with.
+    let next = match (call.upgrade(), state) {
+        (true, Some(state)) => NextStep::Upgrade(state),
+        (true, None) => {
+            warn!(
+                "Upgrade of client {} confirmed without any state to take it over with, \
+                 closing it",
+                conn.id()
+            );
+            NextStep::Close
+        }
+        (false, Some(_)) => {
+            warn!(
+                "Upgrade of client {} confirmed although it didn't ask for one, ignoring it",
+                conn.id()
+            );
+            NextStep::Receive
+        }
+        (false, None) => NextStep::Receive,
+    };
+
+    Ok(next)
 }
 
 /// Drive `future` to completion while serving the upgraded connections.
