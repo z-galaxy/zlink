@@ -1,8 +1,6 @@
 //! What a service knows of the peer whose method call it handles.
 
 use core::fmt::{self, Debug};
-#[cfg(not(feature = "std"))]
-use core::marker::PhantomData;
 
 #[cfg(feature = "std")]
 use std::sync::Arc;
@@ -13,7 +11,7 @@ use super::Credentials;
 use super::PassedCredentials;
 #[cfg(feature = "std")]
 use super::socket::FetchPeerCredentials;
-use super::{Socket, read_connection::Sender};
+use super::{ReadConnection, Socket};
 
 /// What a service knows of the peer whose method call it handles.
 ///
@@ -27,19 +25,14 @@ pub struct PeerInfo<'c, S>
 where
     S: Socket,
 {
-    id: usize,
-    #[cfg(feature = "std")]
-    socket: &'c S::ReadHalf,
+    /// The read half of the connection to the peer.
+    read: &'c ReadConnection<S::ReadHalf>,
     /// The credentials of the peer, once they're known.
     #[cfg(feature = "std")]
     credentials: Option<&'c Arc<Credentials>>,
     /// Where the connection keeps the credentials of the peer, while they aren't known.
     #[cfg(feature = "std")]
     cache: Option<&'c mut Option<Arc<Credentials>>>,
-    #[cfg(all(feature = "std", target_os = "linux"))]
-    passed_credentials: Option<&'c Arc<PassedCredentials>>,
-    #[cfg(not(feature = "std"))]
-    socket: PhantomData<&'c S>,
 }
 
 impl<'c, S> PeerInfo<'c, S>
@@ -50,7 +43,7 @@ where
     ///
     /// [`Connection::id`]: super::Connection::id
     pub fn connection_id(&self) -> usize {
-        self.id
+        self.read.id()
     }
 
     /// The credentials of the peer.
@@ -68,7 +61,7 @@ where
         if let Some(credentials) = self.credentials {
             return Ok(credentials);
         }
-        let fetched = self.socket.fetch_peer_credentials().await?;
+        let fetched = self.read.read_half().fetch_peer_credentials().await?;
         // The cache is kept for as long as the credentials aren't known, which they are from here.
         let cache = self.cache.take().expect("the cache of unknown credentials");
         let credentials = &*cache.insert(Arc::new(fetched));
@@ -86,13 +79,13 @@ where
     where
         S::ReadHalf: super::socket::UnixSocket,
     {
-        self.passed_credentials
+        self.read.received_credentials()
     }
 
-    /// The peer that sent the latest message read off a connection, along with `cache`, where the
-    /// connection keeps the credentials of the peer.
+    /// What is known of the peer at the other end of the connection whose read half is `read`,
+    /// along with `cache`, where the connection keeps the credentials of the peer.
     pub(super) fn new(
-        sender: Sender<'c, S::ReadHalf>,
+        read: &'c ReadConnection<S::ReadHalf>,
         #[cfg(feature = "std")] cache: &'c mut Option<Arc<Credentials>>,
     ) -> Self {
         #[cfg(feature = "std")]
@@ -104,21 +97,13 @@ where
                 (cache.as_ref(), None)
             }
         };
-        #[cfg(not(feature = "std"))]
-        let _ = sender.socket;
 
         Self {
-            id: sender.id,
-            #[cfg(feature = "std")]
-            socket: sender.socket,
+            read,
             #[cfg(feature = "std")]
             credentials,
             #[cfg(feature = "std")]
             cache,
-            #[cfg(all(feature = "std", target_os = "linux"))]
-            passed_credentials: sender.credentials,
-            #[cfg(not(feature = "std"))]
-            socket: PhantomData,
         }
     }
 }
@@ -129,7 +114,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PeerInfo")
-            .field("connection_id", &self.id)
+            .field("connection_id", &self.read.id())
             .finish_non_exhaustive()
     }
 }

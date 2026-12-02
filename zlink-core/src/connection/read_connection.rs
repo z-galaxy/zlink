@@ -184,17 +184,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.read_message(|call, _| Ok(call?)).await
     }
 
-    /// The read half and what came with the latest message.
-    #[cfg(feature = "server")]
-    pub(super) fn sender(&self) -> Sender<'_, Read> {
-        Sender {
-            socket: &self.socket,
-            id: self.id,
-            #[cfg(all(feature = "std", target_os = "linux"))]
-            credentials: self.received_credentials.as_ref(),
-        }
-    }
-
     // Receives the next message, reading from the socket first if no complete one is buffered.
     //
     // `f` is passed the result of deserializing the message as `M`, along with the bytes of the
@@ -390,16 +379,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     {
         self.received_credentials.as_ref()
     }
-}
-
-/// The read half of a connection whose call a server handles, and what came with the call, which
-/// the call doesn't borrow.
-#[cfg(feature = "server")]
-pub(super) struct Sender<'m, Read> {
-    pub(super) socket: &'m Read,
-    pub(super) id: usize,
-    #[cfg(all(feature = "std", target_os = "linux"))]
-    pub(super) credentials: Option<&'m std::sync::Arc<PassedCredentials>>,
 }
 
 impl<Read: ReadHalf> ReadConnection<Read> {

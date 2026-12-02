@@ -733,10 +733,9 @@ where
             credentials,
             ..
         } = self;
-        let sender = read.sender();
 
         PeerInfo::new(
-            sender,
+            read,
             #[cfg(feature = "std")]
             credentials,
         )
