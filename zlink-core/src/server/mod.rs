@@ -174,8 +174,9 @@ where
             reply_stream_futures.clear();
             {
                 // SAFETY: Rust has no way to know that we don't re-use the mutable references in
-                // each iteration (since we clear the `reply_stream_futures` vector) so we need to
-                // go through a pointer to work around this.
+                // each iteration (since we clear the `reply_stream_futures` vector), and that the
+                // futures holding them are dropped before `reply_streams` changes, so we need to go
+                // through a pointer to work around this.
                 let reply_streams: &mut Vec<ReplyStream<Service::ReplyStream, Listener::Socket>> =
                     unsafe { &mut *(&mut reply_streams as *mut Vec<_>) };
                 reply_stream_futures.extend(reply_streams.iter_mut().map(|s| s.stream.next()));
@@ -189,15 +190,17 @@ where
             // Prepare futures for reading method calls from connections.
             read_futures.clear();
             {
-                // SAFETY: Same as above - mutable references are not reused across iterations.
+                // SAFETY: Same as above - mutable references are not reused across iterations, and
+                // the futures holding them are dropped before `connections` changes.
                 let connections: &mut Vec<Connection<Listener::Socket>> =
                     unsafe { &mut *(&mut connections as *mut Vec<_>) };
                 read_futures.extend(connections.iter_mut().map(|c| c.receive_call()));
             }
             let mut read_select_all = SelectAll::new(last_method_call_winner.map(|idx| idx + 1));
             for future in &mut read_futures {
-                // SAFETY: Futures in `read_futures` are dropped in place via `clear()` at the
-                // start of the next iteration, never moved while pinned.
+                // SAFETY: Futures in `read_futures` are dropped in place via `clear()`, before the
+                // connections change or at the start of the next iteration, never moved while
+                // pinned.
                 unsafe {
                     read_select_all.push_unchecked(future);
                 }
@@ -210,13 +213,20 @@ where
                 upgrade_select_all.push(future);
             }
 
+            // The branches that change `connections` or `reply_streams` first drop the futures that
+            // borrow them, as a push can move them all and a removal moves the last one, and the
+            // futures of some sockets, such as zruntime's, use what they borrow when they're
+            // dropped.
             futures_util::select_biased! {
                 // 0. Stop, which comes first so that nothing more is taken once it's time to.
                 () = stop => stopped = true,
                 // 1. Accept a new connection.
-                conn = listener.accept().fuse() => match conn? {
-                    Some(conn) => connections.push(conn),
-                    None => listener_closed = true,
+                conn = listener.accept().fuse() => {
+                    read_futures.clear();
+                    match conn? {
+                        Some(conn) => connections.push(conn),
+                        None => listener_closed = true,
+                    }
                 },
                 // 2. Serve the upgraded connections. They come before the method calls so that
                 // they're polled even if there's always a method call to handle.
@@ -226,6 +236,8 @@ where
                 },
                 // 3. Read method calls from the existing connections and handle them.
                 (idx, result) = read_select_all.fuse() => {
+                        read_futures.clear();
+                        reply_stream_futures.clear();
                         #[cfg(feature = "std")]
                         let (call, fds) = match result {
                             Ok((call, fds)) => (Ok(call), fds),
@@ -305,6 +317,8 @@ where
                 }
                 // 4. Read replies from the reply streams and send them off.
                 reply = reply_stream_select_all.fuse() => {
+                    read_futures.clear();
+                    reply_stream_futures.clear();
                     let (idx, item) = reply;
                     last_reply_stream_winner = Some(idx);
                     let id = reply_streams[idx].conn.id();
@@ -643,6 +657,28 @@ mod tests {
             }
         }
         panic!("the server stopped serving the upgraded connection");
+    }
+
+    // The reads in progress on the connections borrow them, and those of some sockets, such as
+    // zruntime's, use what they borrow when they're dropped. So the server drops them before it
+    // changes its connections, which a connection that it accepts can move. The `miri_core` CI job
+    // runs this under Miri, which catches a read of a connection that moved.
+    #[test]
+    fn reads_in_progress_are_dropped_before_the_connections_move() {
+        let ready = Rc::new(Cell::new(4));
+        let server = Server::new(Gated(ready.clone()), Silent);
+        let mut run = pin!(server.run());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // The server accepts four connections and waits for calls on them, then a fifth one, which
+        // the server's list of connections has to grow for.
+        for accepted in [4, 5] {
+            for _ in 0..10 {
+                assert!(run.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(ready.get(), 0, "{accepted} connections");
+            ready.set(1);
+        }
     }
 
     // A reply can borrow its call, which borrows the read buffer of the connection, so the server
@@ -1282,6 +1318,107 @@ mod tests {
             return reply;
         }
     }
+
+    // Hands out a connection, which never sends anything, each time it's polled while `ready` is
+    // above zero, and waits otherwise.
+    #[derive(Debug)]
+    struct Gated(Rc<Cell<usize>>);
+
+    impl listener::Listener for Gated {
+        type Socket = Idle;
+
+        async fn accept(&mut self) -> crate::Result<Option<Connection<Idle>>> {
+            poll_fn(|_| match self.0.get() {
+                0 => Poll::Pending,
+                ready => {
+                    self.0.set(ready - 1);
+
+                    Poll::Ready(())
+                }
+            })
+            .await;
+
+            Ok(Some(Connection::new(Idle(Canary::default()))))
+        }
+    }
+
+    // A service for connections that never send a call.
+    struct Silent;
+
+    impl Service<Idle> for Silent {
+        type MethodCall<'de> = Method;
+        type ReplyParams<'ser>
+            = ()
+        where
+            Self: 'ser;
+        type ReplyStreamParams = ();
+        type ReplyStreamError = Infallible;
+        type ReplyStream = futures_util::stream::Empty<ReplyStreamItem<(), Infallible>>;
+        type ReplyError<'ser>
+            = varlink_service::Error<'ser>
+        where
+            Self: 'ser;
+        type Upgrade = ();
+
+        async fn handle<'ser>(
+            &'ser mut self,
+            _method: &'ser Call<Self::MethodCall<'_>>,
+            _peer_info: PeerInfo<'_, Idle>,
+            #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
+        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, ()> {
+            unreachable!("no connection sends a call");
+        }
+    }
+
+    // A socket that never sends anything, whose reads look at the socket when they're dropped, as
+    // those of zruntime's sockets do.
+    #[derive(Debug)]
+    struct Idle(Canary);
+
+    impl Socket for Idle {
+        type ReadHalf = Idle;
+        type WriteHalf = crate::test_utils::mock_socket::MockWriteHalf;
+
+        fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+            (self, Self::WriteHalf::new())
+        }
+
+        fn join(read: Self::ReadHalf, _write: Self::WriteHalf) -> crate::Result<Self> {
+            Ok(read)
+        }
+    }
+
+    impl ReadHalf for Idle {
+        async fn read(
+            &mut self,
+            _buf: &mut [u8],
+        ) -> crate::Result<crate::connection::socket::ReadResult> {
+            let _looking = Looking(&self.0);
+
+            core::future::pending().await
+        }
+    }
+
+    // Looks at the canary of its socket as it's dropped.
+    struct Looking<'a>(&'a Canary);
+
+    impl Drop for Looking<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.0.0, CANARY);
+        }
+    }
+
+    // A value that a read looks at as it's dropped, which it finds intact while the socket is.
+    #[derive(Debug)]
+    struct Canary(u64);
+
+    impl Default for Canary {
+        fn default() -> Self {
+            Self(CANARY)
+        }
+    }
+
+    const CANARY: u64 = 0x5afe_5afe_5afe_5afe;
 
     // Hands out its sockets, one connection after the other, and then reports its closure.
     #[derive(Debug)]
