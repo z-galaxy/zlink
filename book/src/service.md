@@ -181,7 +181,76 @@ contention, no deadlocks, at zero runtime cost.
 the [Design for efficiency](design.html) chapter explains why this model, combined with cheap
 connections and pipelining, usually comes out *ahead*. If a method genuinely needs long-running
 work, spawn a task for it and stream progress back through a
-[streaming method](#streaming-methods).
+[streaming method](#streaming-methods), or serve
+[each connection with a service of its own](#serving-each-connection-with-a-service-of-its-own).
+
+## Serving each connection with a service of its own
+
+A method that waits — for a disk, a timer or another service — holds up the method calls of every
+other client while it does, since the `Server` handles one call at a time. `MultiServer` makes a
+service for each connection that it accepts instead, with a closure that it calls with the
+connection, and serves the connections concurrently: while a call on one connection waits, the calls
+on the others are handled. Each service is dropped along with its connection, once the server finds
+the connection closed. Like the `Server`, it spawns no tasks, and its methods still take `&mut self`
+without any locks, since nothing but its connection reaches a service. The calls on each connection
+are still handled one after the other, as Varlink requires.
+
+What the connections share, the services each hold an `Rc` of, which the closure clones:
+
+```rust,noplayground
+use std::{cell::Cell, rc::Rc};
+
+use zlink::MultiServer;
+# #[derive(Debug, serde::Serialize, serde::Deserialize, zlink::introspect::Type)]
+# struct Count { count: u64 }
+
+struct Session {
+    // The calls on this connection.
+    calls: u64,
+    // The calls on all the connections.
+    all_calls: Rc<Cell<u64>>,
+}
+
+#[zlink::interface("org.zlink.Session")]
+impl Session {
+    async fn count(&mut self) -> Count {
+        self.calls += 1;
+        self.all_calls.set(self.all_calls.get() + 1);
+        Count { count: self.calls }
+    }
+}
+
+#[derive(zlink::Service)]
+struct SessionService(Session);
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let all_calls = Rc::new(Cell::new(0));
+let listener = zlink::zruntime::unix::bind("/run/org.zlink.Session")?;
+let make_service = |_conn: &mut _| SessionService(Session {
+    calls: 0,
+    all_calls: all_calls.clone(),
+});
+MultiServer::new(listener, make_service).run().await?;
+# Ok(())
+# }
+```
+
+The calls on different connections interleave at every `.await`, so shared state that a method
+changes across an `.await` can change under it, and a `RefCell` borrow must not be held across one:
+a call on another connection that borrows it meanwhile panics. The connections take turns, each
+having at most one call handled in a round, in which the server accepts at most one connection, so
+that neither a client that keeps sending calls nor clients that keep connecting can hold up the
+others. Like the `Server`, the `MultiServer` runs on the task that polls it, so a method that blocks
+the thread, by computing for long rather than awaiting, still holds up every connection: spawn such
+work, or run it on a thread of its own.
+
+`MultiServer::run_until` stops it [gracefully](restarts.html), as `Server::run_until` does, and
+gives back each connection with its service. The closure gets each connection, as a mutable
+reference, as it's accepted. A service that needs to know more of the peer than the closure can find
+out synchronously, such as its credentials, finds it out in a method, through a
+`#[zlink(peer_info)]` parameter, and keeps it. Anything else that makes the services, such as a type
+of your own that holds what they're made from, implements `MakeService`, and is given to
+`MultiServer::from_make_service` instead.
 
 ## Several interfaces and shared state
 
