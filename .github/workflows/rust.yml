@@ -148,7 +148,8 @@ jobs:
           round_robin \
           empty_select_all \
           all_futures_pending \
-          test_serialize
+          test_serialize \
+          replies_can_borrow_their_calls
 
   doc_build:
     runs-on: ubuntu-latest

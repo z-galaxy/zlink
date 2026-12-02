@@ -13,8 +13,7 @@ use super::Credentials;
 use super::PassedCredentials;
 #[cfg(feature = "std")]
 use super::socket::FetchPeerCredentials;
-use super::{Socket, WriteConnection, read_connection::Sender};
-use crate::{Call, Result};
+use super::{Socket, read_connection::Sender};
 
 /// What a service knows of the peer whose method call it handles.
 ///
@@ -126,58 +125,6 @@ where
             credentials,
         )
     }
-
-    /// Receive a method call to handle, along with the peer to hand the service, which only knows
-    /// of it, and the write half to enqueue the reply on.
-    ///
-    /// The call borrows the read buffer, which nothing reads into until the call is dropped.
-    pub(crate) async fn receive_call_to_handle<Method>(
-        &'c mut self,
-    ) -> Result<Received<'c, S, Method>>
-    where
-        Method: serde::Deserialize<'c> + Debug,
-    {
-        self.read.fill().await?;
-        // Nothing is read until the call is handled, so the file descriptors held for writes can be
-        // let go of now, as `Connection::enqueue` does.
-        #[cfg(all(feature = "std", target_os = "macos"))]
-        self.drain_held_fds();
-        let Self {
-            read,
-            write,
-            #[cfg(feature = "std")]
-            credentials,
-        } = self;
-        let (call, sender) = read.take_call::<Method>()?;
-        #[cfg(feature = "std")]
-        let (call, fds) = call;
-        let peer = PeerInfo::new(
-            sender,
-            #[cfg(feature = "std")]
-            credentials,
-        );
-
-        Ok(Received {
-            call,
-            #[cfg(feature = "std")]
-            fds,
-            peer,
-            write,
-        })
-    }
-}
-
-/// A method call that a server received to handle, with what the server handles it with: the
-/// peer for the service, and the write half of the connection for the reply.
-pub(crate) struct Received<'c, S, Method>
-where
-    S: Socket,
-{
-    pub(crate) call: Call<Method>,
-    #[cfg(feature = "std")]
-    pub(crate) fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
-    pub(crate) peer: PeerInfo<'c, S>,
-    pub(crate) write: &'c mut WriteConnection<S::WriteHalf>,
 }
 
 impl<'c, S> PeerInfo<'c, S>

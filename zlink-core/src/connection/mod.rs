@@ -83,8 +83,6 @@ pub use handover::Handover;
 mod peer_info;
 #[cfg(feature = "server")]
 pub use peer_info::PeerInfo;
-#[cfg(feature = "server")]
-pub(crate) use peer_info::Received;
 mod read_connection;
 #[cfg(feature = "std")]
 pub use credentials::Credentials;
@@ -723,7 +721,7 @@ where
     }
 
     /// Enqueue `value`, such as a reply, along with `fds`, for the next flush to send.
-    #[cfg(all(feature = "server", test))]
+    #[cfg(feature = "server")]
     pub(crate) fn enqueue<T>(
         &mut self,
         value: &T,

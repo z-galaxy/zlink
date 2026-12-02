@@ -298,8 +298,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.flush().await
     }
 
-    /// Enqueue `value`, such as a reply, along with `fds`, for the next flush to send.
-    pub(crate) fn enqueue<T>(
+    pub(super) fn enqueue<T>(
         &mut self,
         value: &T,
         #[cfg(feature = "std")] fds: Vec<OwnedFd>,
