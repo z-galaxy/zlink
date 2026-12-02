@@ -149,7 +149,8 @@ jobs:
           empty_select_all \
           all_futures_pending \
           test_serialize \
-          replies_can_borrow_their_calls
+          replies_can_borrow_their_calls \
+          reads_in_progress_are_dropped_before_the_connections_move
 
   doc_build:
     runs-on: ubuntu-latest
