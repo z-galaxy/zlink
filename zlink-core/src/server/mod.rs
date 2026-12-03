@@ -1,4 +1,5 @@
 pub(crate) mod listener;
+mod multi;
 mod select_all;
 pub mod service;
 
@@ -17,6 +18,7 @@ use core::{
     task::Poll,
 };
 use futures_util::{FutureExt, StreamExt};
+pub use multi::{MakeService, MultiServer, MultiStopped};
 use select_all::SelectAll;
 use service::{MethodReply, TakeOver, Upgraded};
 
@@ -24,7 +26,11 @@ use crate::{Call, Connection, Reply, connection::Socket};
 
 /// A server.
 ///
-/// The server listens for incoming connections and handles method calls using a service.
+/// The server listens for incoming connections and handles method calls using a service. It handles
+/// one method call at a time, so that the methods of the service can take `&mut self` without any
+/// locks, and a method that takes a while to reply holds up the method calls on all the other
+/// connections meanwhile. [`MultiServer`] serves each connection with a service of its own instead,
+/// so that the connections are served concurrently.
 #[derive(Debug)]
 pub struct Server<Listener, Service>
 where
@@ -251,9 +257,9 @@ where
                             Ok(call) => {
                                 let conn = &mut connections[idx];
                                 #[cfg(feature = "std")]
-                                let handling = self.handle_call(call, conn, fds);
+                                let handling = handle_call(&mut self.service, call, conn, fds);
                                 #[cfg(not(feature = "std"))]
-                                let handling = self.handle_call(call, conn);
+                                let handling = handle_call(&mut self.service, call, conn);
                                 match while_serving_upgrades(handling, &mut upgrades).await {
                                     Ok(next) => {
                                         // Write the reply, unless the server stops first, so that
@@ -381,73 +387,6 @@ where
             connections,
         })
     }
-
-    /// Handle `call`, enqueuing its reply, if any, for the server to write.
-    async fn handle_call(
-        &mut self,
-        call: Call<Service::MethodCall<'_>>,
-        conn: &mut Connection<Listener::Socket>,
-        #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
-    ) -> crate::Result<NextStep<Service::ReplyStream, Service::Upgrade>> {
-        #[cfg(feature = "std")]
-        let (reply, reply_fds) = self.service.handle(&call, conn.peer_info(), fds).await;
-        #[cfg(not(feature = "std"))]
-        let reply = self.service.handle(&call, conn.peer_info()).await;
-
-        let (params, state) = match reply {
-            // Don't send replies or errors for oneway calls.
-            MethodReply::Single(_) | MethodReply::Error(_) | MethodReply::Upgrade(..)
-                if call.oneway() =>
-            {
-                return Ok(NextStep::Receive);
-            }
-            MethodReply::Single(params) => (params, None),
-            MethodReply::Upgrade(params, state) => (params, Some(state)),
-            MethodReply::Error(err) => {
-                #[cfg(feature = "std")]
-                conn.enqueue(&err, reply_fds)?;
-                #[cfg(not(feature = "std"))]
-                conn.enqueue(&err)?;
-
-                return Ok(NextStep::Receive);
-            }
-            MethodReply::Multi(s) => {
-                trace!("Client {} now turning into a reply stream", conn.id());
-
-                return Ok(NextStep::Stream(s));
-            }
-        };
-
-        let reply = Reply::new(params).set_continues(Some(false));
-        #[cfg(feature = "std")]
-        conn.enqueue(&reply, reply_fds)?;
-        #[cfg(not(feature = "std"))]
-        conn.enqueue(&reply)?;
-
-        // A successful reply confirms an upgrade, whether or not it comes with the state to take
-        // the connection over with.
-        let next = match (call.upgrade(), state) {
-            (true, Some(state)) => NextStep::Upgrade(state),
-            (true, None) => {
-                warn!(
-                    "Upgrade of client {} confirmed without any state to take it over with, \
-                     closing it",
-                    conn.id()
-                );
-                NextStep::Close
-            }
-            (false, Some(_)) => {
-                warn!(
-                    "Upgrade of client {} confirmed although it didn't ask for one, ignoring it",
-                    conn.id()
-                );
-                NextStep::Receive
-            }
-            (false, None) => NextStep::Receive,
-        };
-
-        Ok(next)
-    }
 }
 
 /// What a server gives back as it stops (see [`Server::run_until`]).
@@ -465,6 +404,82 @@ where
     /// calls that the server read but didn't handle, and the unwritten part of an interrupted
     /// reply (see [`Server::run_until`]).
     pub connections: Vec<Connection<Listener::Socket>>,
+}
+
+/// Handle `call`, which came over `conn`, with `service`, enqueuing its reply, if any, for the
+/// server to write.
+///
+/// `call` may borrow the read buffer of `conn`, which the callers reach through a pointer, so this
+/// must not read into the buffer, nor receive on `conn`, while `call` lives: it gives the service
+/// only `conn.peer_info()`, which reads nothing into it, and only enqueues the reply on `conn`.
+async fn handle_call<Sock, Service>(
+    service: &mut Service,
+    call: Call<Service::MethodCall<'_>>,
+    conn: &mut Connection<Sock>,
+    #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
+) -> crate::Result<NextStep<Service::ReplyStream, Service::Upgrade>>
+where
+    Sock: Socket,
+    Service: service::Service<Sock>,
+{
+    #[cfg(feature = "std")]
+    let (reply, reply_fds) = service.handle(&call, conn.peer_info(), fds).await;
+    #[cfg(not(feature = "std"))]
+    let reply = service.handle(&call, conn.peer_info()).await;
+
+    let (params, state) = match reply {
+        // Don't send replies or errors for oneway calls.
+        MethodReply::Single(_) | MethodReply::Error(_) | MethodReply::Upgrade(..)
+            if call.oneway() =>
+        {
+            return Ok(NextStep::Receive);
+        }
+        MethodReply::Single(params) => (params, None),
+        MethodReply::Upgrade(params, state) => (params, Some(state)),
+        MethodReply::Error(err) => {
+            #[cfg(feature = "std")]
+            conn.enqueue(&err, reply_fds)?;
+            #[cfg(not(feature = "std"))]
+            conn.enqueue(&err)?;
+
+            return Ok(NextStep::Receive);
+        }
+        MethodReply::Multi(s) => {
+            trace!("Client {} now turning into a reply stream", conn.id());
+
+            return Ok(NextStep::Stream(s));
+        }
+    };
+
+    let reply = Reply::new(params).set_continues(Some(false));
+    #[cfg(feature = "std")]
+    conn.enqueue(&reply, reply_fds)?;
+    #[cfg(not(feature = "std"))]
+    conn.enqueue(&reply)?;
+
+    // A successful reply confirms an upgrade, whether or not it comes with the state to take
+    // the connection over with.
+    let next = match (call.upgrade(), state) {
+        (true, Some(state)) => NextStep::Upgrade(state),
+        (true, None) => {
+            warn!(
+                "Upgrade of client {} confirmed without any state to take it over with, \
+                 closing it",
+                conn.id()
+            );
+            NextStep::Close
+        }
+        (false, Some(_)) => {
+            warn!(
+                "Upgrade of client {} confirmed although it didn't ask for one, ignoring it",
+                conn.id()
+            );
+            NextStep::Receive
+        }
+        (false, None) => NextStep::Receive,
+    };
+
+    Ok(next)
 }
 
 /// Drive `future` to completion while serving the upgraded connections.
@@ -1045,19 +1060,19 @@ mod tests {
     // Serves a transfer over the connection that a `Start` call upgrades, which a `Finish` call on
     // another connection waits for.
     #[derive(Debug)]
-    struct Transferring(Rc<Transfer>);
+    pub(super) struct Transferring(pub(super) Rc<Transfer>);
 
     #[derive(Debug, Default)]
-    struct Transfer {
+    pub(super) struct Transfer {
         // Raised by the `Finish` call for the transfer to complete.
-        go: Flag,
+        pub(super) go: Flag,
         // Raised by the transfer once it's complete.
-        done: Flag,
+        pub(super) done: Flag,
     }
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "method")]
-    enum TransferMethod {
+    pub(super) enum TransferMethod {
         #[serde(rename = "org.example.Start")]
         Start,
         #[serde(rename = "org.example.Finish")]
@@ -1106,7 +1121,7 @@ mod tests {
     // Takes over the connection that a `Start` call upgrades, to complete the transfer over it once
     // the `Finish` call lets it.
     #[derive(Debug)]
-    struct Transferred(Rc<Transfer>);
+    pub(super) struct Transferred(Rc<Transfer>);
 
     impl TakeOver<MockSocket> for Transferred {
         async fn take_over(self, _socket: Upgraded<MockSocket>) {
@@ -1118,16 +1133,16 @@ mod tests {
     // How many calls `Stopping` handled, and the flag that it raises once it handled as many as it
     // was told to, and how many upgraded connections it took over.
     #[derive(Debug)]
-    struct Calls {
-        handled: Cell<usize>,
-        counted: Cell<usize>,
-        taken_over: Cell<usize>,
+    pub(super) struct Calls {
+        pub(super) handled: Cell<usize>,
+        pub(super) counted: Cell<usize>,
+        pub(super) taken_over: Cell<usize>,
         stop_after: usize,
-        stop: Flag,
+        pub(super) stop: Flag,
     }
 
     impl Calls {
-        fn stopping_after(stop_after: usize) -> Self {
+        pub(super) fn stopping_after(stop_after: usize) -> Self {
             Self {
                 handled: Cell::new(0),
                 counted: Cell::new(0),
@@ -1141,11 +1156,11 @@ mod tests {
     // Counts the calls that it handles, streams replies that never come, or a single one that
     // raises the stop, and parks the upgraded connections.
     #[derive(Debug)]
-    struct Stopping(Rc<Calls>);
+    pub(super) struct Stopping(pub(super) Rc<Calls>);
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "method")]
-    enum StoppingMethod {
+    pub(super) enum StoppingMethod {
         #[serde(rename = "org.example.Count")]
         Count,
         #[serde(rename = "org.example.Stream")]
@@ -1203,7 +1218,7 @@ mod tests {
     // The replies that a call of `Stopping` streams: a single one, which raises the stop of the
     // calls as it comes, and then none, ever.
     #[derive(Debug)]
-    struct Replies(Option<Rc<Calls>>);
+    pub(super) struct Replies(Option<Rc<Calls>>);
 
     impl futures_util::Stream for Replies {
         type Item = ReplyStreamItem<(), Infallible>;
@@ -1225,7 +1240,7 @@ mod tests {
     // Takes over an upgraded connection, counting it among those of the calls, and keeps it until
     // it's dropped.
     #[derive(Debug)]
-    struct Parked(Rc<Calls>);
+    pub(super) struct Parked(Rc<Calls>);
 
     impl TakeOver<MockSocket> for Parked {
         fn take_over(self, socket: Upgraded<MockSocket>) -> impl Future<Output = ()> {
@@ -1241,20 +1256,20 @@ mod tests {
 
     // A flag that futures can wait to be raised.
     #[derive(Debug, Default)]
-    struct Flag {
-        raised: Cell<bool>,
+    pub(super) struct Flag {
+        pub(super) raised: Cell<bool>,
         waker: RefCell<Option<Waker>>,
     }
 
     impl Flag {
-        fn raise(&self) {
+        pub(super) fn raise(&self) {
             self.raised.set(true);
             if let Some(waker) = self.waker.take() {
                 waker.wake();
             }
         }
 
-        async fn raised(&self) {
+        pub(super) async fn raised(&self) {
             poll_fn(|cx| {
                 if self.raised.get() {
                     return Poll::Ready(());
@@ -1267,12 +1282,13 @@ mod tests {
         }
     }
 
-    // Replies with the name that each call passes, borrowed from the call, and counts the calls.
-    struct Echo(Rc<Cell<usize>>);
+    // Replies with the name that each call passes, borrowed from the call, once it has waited for
+    // a poll with it, checks that the name didn't change meanwhile, and counts the calls.
+    pub(super) struct Echo(pub(super) Rc<Cell<usize>>);
 
     #[derive(Debug, Deserialize)]
     #[serde(tag = "method", content = "parameters")]
-    enum EchoMethod<'a> {
+    pub(super) enum EchoMethod<'a> {
         #[serde(rename = "org.example.Echo")]
         Echo {
             #[serde(borrow)]
@@ -1281,7 +1297,7 @@ mod tests {
     }
 
     #[derive(Debug, serde::Serialize)]
-    struct Echoed<'a> {
+    pub(super) struct Echoed<'a> {
         name: &'a str,
     }
 
@@ -1308,6 +1324,21 @@ mod tests {
         ) -> HandleResult<Echoed<'ser>, Self::ReplyStream, varlink_service::Error<'ser>, ()>
         {
             let EchoMethod::Echo { name } = method.method();
+            let mut before = [0; 8];
+            before.copy_from_slice(name.as_bytes());
+            let mut waited = false;
+            poll_fn(|cx| {
+                if waited {
+                    return Poll::Ready(());
+                }
+                waited = true;
+                cx.waker().wake_by_ref();
+
+                Poll::Pending
+            })
+            .await;
+            // Nothing read into the buffer that the name borrows while the call waited.
+            assert_eq!(name.as_bytes(), before);
             assert!(matches!(*name, "AAAAAAAA" | "ZZZZZZZZ"), "{name}");
             self.0.set(self.0.get() + 1);
             let reply = MethodReply::Single(Some(Echoed { name }));
@@ -1422,7 +1453,7 @@ mod tests {
 
     // Hands out its sockets, one connection after the other, and then reports its closure.
     #[derive(Debug)]
-    struct Sockets(Option<VecDeque<MockSocket>>);
+    pub(super) struct Sockets(pub(super) Option<VecDeque<MockSocket>>);
 
     impl listener::Listener for Sockets {
         type Socket = MockSocket;

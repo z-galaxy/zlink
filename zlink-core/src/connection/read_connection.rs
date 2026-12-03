@@ -184,6 +184,17 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.read_message(|call, _| Ok(call?)).await
     }
 
+    /// Make sure a complete message is buffered, reading from the socket until one is.
+    ///
+    /// Dropping the future loses nothing that was read, which stays buffered for the next receive.
+    pub(crate) async fn fill(&mut self) -> Result<()> {
+        if self.msg_pos == self.msgs_end {
+            self.read_from_socket().await?;
+        }
+
+        Ok(())
+    }
+
     // Receives the next message, reading from the socket first if no complete one is buffered.
     //
     // `f` is passed the result of deserializing the message as `M`, along with the bytes of the
@@ -195,9 +206,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     where
         M: Deserialize<'m> + Debug,
     {
-        if self.msg_pos == self.msgs_end {
-            self.read_from_socket().await?;
-        }
+        self.fill().await?;
 
         let start = self.msg_pos;
         let mut stream =

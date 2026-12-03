@@ -42,6 +42,19 @@ A server that is given connections (`Server::with_connections`) continues them f
 were: it first writes what they still have to write, and then handles the method calls that were
 read but not handled.
 
+A [`MultiServer`](service.html#serving-each-connection-with-a-service-of-its-own) stops in the same
+way, once the calls in progress on all its connections are handled, and gives back each connection
+with its service, which `MultiServer::with_connections` takes back. It handles no other call on any
+connection once it's stopping, so a call in progress that waits for a call on another connection
+never completes, and neither does `run_until`: a method that waits for another client must also
+complete once the service is told to stop. To hand these connections over, as below, the instance
+that stops hands over the connection of each pair, and the next instance pairs each connection that
+it takes over with a service of its own before it gives them to its server. A hand-over carries only
+the connections, not their services, so the services that the next instance makes start afresh. A
+program whose services keep something of their connections that has to survive the restart, such as
+a session, stores it in the state that it hands over, and gives it back to the service that it makes
+for each connection; otherwise, each session starts over.
+
 ## Restarting under systemd
 
 With the `handover` feature, `Connection::hand_over` gives a connection up as a

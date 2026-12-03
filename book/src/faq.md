@@ -37,6 +37,16 @@ is not the D-Bus world where connections are a scarce resource. For many calls t
 service, consider [pipelining](pipelining.html) them over one connection instead: often faster
 than true concurrency, with none of the coordination.
 
+## Why does a slow method hold up the calls of all my clients?
+
+The `Server` handles one method call at a time, which is what lets the methods of a service take
+`&mut self` without any locks ([exterior mutability](design.html#a-server-without-locks)). A
+method that waits for a while therefore holds up the calls on every other connection. Either have
+it reply through a [streaming method](service.html#streaming-methods), whose replies the server
+sends as they come while it goes on serving the other calls, or serve each connection with
+[a service of its own](service.html#serving-each-connection-with-a-service-of-its-own) through a
+`MultiServer`, which handles the calls on different connections concurrently.
+
 ## Why can't I `tokio::spawn(server.run())`?
 
 A [rustc bug][rustc-100013] prevents the future returned by `Server::run` from being `Send`. Until
