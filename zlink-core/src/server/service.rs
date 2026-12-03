@@ -22,8 +22,8 @@ use crate::{
 /// The item type that a [`Service::ReplyStream`] yields.
 ///
 /// Each item is either an [`Ok`] success [`Reply`] or an [`Err`] error reply. Services whose
-/// streaming methods never fail should set [`Service::ReplyStreamError`] to [`Infallible`], in
-/// which case the `Err` arm is statically unreachable.
+/// streaming and deferred methods never fail should set [`Service::ReplyStreamError`] to
+/// [`Infallible`], in which case the `Err` arm is statically unreachable.
 ///
 /// On `std`, the alias additionally pairs the result with the file descriptors to send. On
 /// `no_std`, it is just the result.
@@ -35,8 +35,8 @@ pub type ReplyStreamItem<Params, Error> = (
 /// The item type that a [`Service::ReplyStream`] yields.
 ///
 /// Each item is either an [`Ok`] success [`Reply`] or an [`Err`] error reply. Services whose
-/// streaming methods never fail should set [`Service::ReplyStreamError`] to [`Infallible`], in
-/// which case the `Err` arm is statically unreachable.
+/// streaming and deferred methods never fail should set [`Service::ReplyStreamError`] to
+/// [`Infallible`], in which case the `Err` arm is statically unreachable.
 ///
 /// On `std`, the alias additionally pairs the result with the file descriptors to send. On
 /// `no_std`, it is just the result.
@@ -75,16 +75,18 @@ where
     ///
     /// This should be a type that can serialize itself as the `parameters` field of the reply.
     type ReplyStreamParams: Serialize + Debug;
-    /// The type of an error reply produced by a streaming method.
+    /// The type of an error reply produced by a streaming or deferred method.
     ///
     /// Unlike [`Self::ReplyError`], this type cannot borrow from `&self` (the stream outlives the
-    /// `handle` call). Services whose streaming methods never fail should set this to
+    /// `handle` call). Services whose streaming and deferred methods never fail should set this to
     /// [`Infallible`] — the `Err` arm of [`ReplyStreamItem`] then becomes statically unreachable.
     type ReplyStreamError: Serialize + Debug;
-    /// The type of the multi-reply stream.
+    /// The type of the stream of the replies of a call that streams them
+    /// ([`MethodReply::Multi`]), or of the reply of a call that defers it
+    /// ([`MethodReply::Deferred`]).
     ///
-    /// If the client asks for multiple replies, this stream will be used to send them. Each
-    /// stream item is either a success [`Reply`] or an error of type [`Self::ReplyStreamError`].
+    /// Each stream item is either a success [`Reply`] or an error of type
+    /// [`Self::ReplyStreamError`].
     type ReplyStream: Stream<Item = ReplyStreamItem<Self::ReplyStreamParams, Self::ReplyStreamError>>
         + Unpin;
     /// The type of the error reply.
@@ -156,6 +158,36 @@ pub enum MethodReply<Params, ReplyStream, ReplyError, Upgrade = ()> {
     Error(ReplyError),
     /// A multi-reply stream.
     Multi(ReplyStream),
+    /// A single reply, or error reply, that comes later: the first item of the stream.
+    ///
+    /// The server serves the other connections while the reply comes, which lets a method of a
+    /// [`Server`]'s service, which handles one method call at a time, wait, such as for a timer or
+    /// for I/O, without holding up the method calls on them, as long as what it waits for doesn't
+    /// borrow the service. The stream is polled while the server handles those calls too, so that
+    /// a call may wait for the reply in turn. A [`MultiServer`] serves the other connections while
+    /// a method waits anyway, and serves a deferred reply all the same, so that a service can be
+    /// served by either server. Once the reply comes, the server drops the stream, writes the reply
+    /// as it does a [`MethodReply::Single`] or [`MethodReply::Error`] one, and goes on to the next
+    /// method call on the connection. The file descriptors to send with the reply come with
+    /// the item of the stream: those that come with the `MethodReply` are dropped, as they are for
+    /// [`MethodReply::Multi`]. A one-way call is waited for all the same, but gets no reply. If the
+    /// stream ends without yielding anything, the server goes on with the connection of a one-way
+    /// call, and closes that of any other call, whose client would otherwise wait for the reply
+    /// forever.
+    ///
+    /// The call is in progress until the reply comes, so a server that stops (see
+    /// [`Server::run_until`] and [`MultiServer::run_until`]) waits for it, however long that takes,
+    /// and then writes as much of it as it can without waiting for the client, as it does for the
+    /// other calls in progress. It handles no other call meanwhile, so a reply that waits for a
+    /// call on another connection never comes, and the stop never completes: the future of such a
+    /// reply must also complete once the service is told to stop. If the call asked for an
+    /// upgrade, the reply confirms it as a [`MethodReply::Single`] one does.
+    ///
+    /// [`Server`]: crate::Server
+    /// [`Server::run_until`]: crate::Server::run_until
+    /// [`MultiServer`]: crate::MultiServer
+    /// [`MultiServer::run_until`]: crate::MultiServer::run_until
+    Deferred(ReplyStream),
     /// A single reply confirming the upgrade that the call asked for (see [`Call::upgrade`]).
     ///
     /// After sending the reply, the server hands the socket of the connection over to the state

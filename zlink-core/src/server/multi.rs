@@ -12,7 +12,7 @@ use core::{
 use futures_util::StreamExt;
 
 use super::{
-    NextStep, handle_call, listener,
+    Deferred, NextStep, enqueue_deferred, handle_call, listener,
     service::{self, TakeOver, Upgraded},
 };
 use crate::{Connection, connection::Socket};
@@ -21,18 +21,20 @@ use crate::{Connection, connection::Socket};
 ///
 /// [`Server`] serves all its connections with one service, which handles one method call at a time
 /// so that its methods can take `&mut self` without any locks. A method that takes a while to reply
-/// therefore holds up the method calls of all the other clients as well. This server makes a
-/// service for each connection that it accepts instead, through a [`MakeService`], such as a
-/// closure that it calls with the connection, and serves the connections concurrently: while the
-/// method handling a call on one connection waits, such as for a timer or for I/O, the calls on the
-/// other connections are handled and replied to. The calls on each connection are still handled one
-/// after the other, as Varlink requires, and its methods still take `&mut self` without any locks,
-/// as nothing else reaches the service of a connection. Each service is dropped along with its
-/// connection, once the server finds the connection closed.
+/// therefore holds up the method calls of all the other clients as well, unless it defers its reply
+/// (see [`MethodReply::Deferred`]), which it can only do where it doesn't need the service while it
+/// waits, as the future of the reply can't borrow it. This server makes a service for each
+/// connection that it accepts instead, through a [`MakeService`], such as a closure that it calls
+/// with the connection, and serves the connections concurrently: while the method handling a call
+/// on one connection waits, such as for a timer or for I/O, the calls on the other connections are
+/// handled and replied to. The calls on each connection are still handled one after the other, as
+/// Varlink requires, and its methods still take `&mut self` without any locks, as nothing else
+/// reaches the service of a connection. Each service is dropped along with its connection, once the
+/// server finds the connection closed.
 ///
 /// The connections take turns: in each round, each connection has at most one method call handled,
-/// or one reply of a stream sent, and at most one connection is accepted, so that neither a client
-/// that keeps sending calls nor clients that keep connecting can hold up the others.
+/// or one streamed or deferred reply sent, and at most one connection is accepted, so that neither
+/// a client that keeps sending calls nor clients that keep connecting can hold up the others.
 ///
 /// Like [`Server`], the server spawns no tasks: it serves all its connections from the task that
 /// polls it, so a method that blocks the thread, rather than awaiting, still holds up every other
@@ -46,6 +48,7 @@ use crate::{Connection, connection::Socket};
 /// `RefCell` across one: a call on another connection that borrows it meanwhile would panic.
 ///
 /// [`Server`]: super::Server
+/// [`MethodReply::Deferred`]: service::MethodReply::Deferred
 /// [`Rc`]: alloc::rc::Rc
 /// [`Cell`]: core::cell::Cell
 /// [`RefCell`]: core::cell::RefCell
@@ -142,11 +145,12 @@ where
     ///
     /// The server serves its connections as [`MultiServer::run`] does until `stop` completes. It
     /// then stops accepting connections, and stops serving each connection as [`Server::run_until`]
-    /// does, which handles the method call in progress on it first. Once it has stopped serving all
-    /// of them, the server returns its listener, `make_service` and the connections that it served,
-    /// each with its service (see [`MultiStopped`]). Serving them again continues from where the
-    /// server stopped (see [`MultiServer::with_connections`]), and dropping them shuts it down. As
-    /// with [`Server::run_until`], the connections whose replies still stream, and those that were
+    /// does, which handles the method call in progress on it first, and waits for its reply if the
+    /// call deferred it (see [`MethodReply::Deferred`]). Once it has stopped serving all of them,
+    /// the server returns its listener, `make_service` and the connections that it served, each
+    /// with its service (see [`MultiStopped`]). Serving them again continues from where the server
+    /// stopped (see [`MultiServer::with_connections`]), and dropping them shuts it down. As with
+    /// [`Server::run_until`], the connections whose replies still stream, and those that were
     /// upgraded to another protocol, are closed, and their services dropped. Until then, the server
     /// goes on serving the upgraded connections, as a call in progress may wait for one, but it
     /// doesn't wait for them.
@@ -166,6 +170,7 @@ where
     ///
     /// [`Server::run`]: super::Server::run
     /// [`Server::run_until`]: super::Server::run_until
+    /// [`MethodReply::Deferred`]: service::MethodReply::Deferred
     pub async fn run_until<Stop>(self, stop: Stop) -> crate::Result<MultiStopped<Listener, Make>>
     where
         Stop: Future<Output = ()>,
@@ -436,6 +441,16 @@ where
         service: Service,
         stream: Service::ReplyStream,
     },
+    /// Waiting for the reply that a method call deferred, the first item of the stream (see
+    /// [`MethodReply::Deferred`]).
+    ///
+    /// [`MethodReply::Deferred`]: service::MethodReply::Deferred
+    Deferring {
+        conn: Connection<Sock>,
+        service: Service,
+        stream: Service::ReplyStream,
+        deferred: Deferred,
+    },
     /// Upgraded to another protocol, and served by the future that took the connection over. The
     /// service is dropped once the future completes, as it is with the connection otherwise.
     Upgraded {
@@ -454,8 +469,9 @@ where
     Handling: Future<Output = Handled<Sock, Service>>,
     TakingOver: Future<Output = ()>,
 {
-    /// Serve the connection until a method call on it is handled and its reply written, one reply
-    /// of a stream is sent, or it's closed, and then give the slot back for the next turn.
+    /// Serve the connection until a method call on it is handled and its reply written or deferred,
+    /// one streamed or deferred reply is sent, or it's closed, and then give the slot back for the
+    /// next turn.
     ///
     /// The method call is handled in the future that `handle_next` gives, and an upgraded
     /// connection is served by the one that `take_over` gives. Once the server is `stopped`, only
@@ -546,6 +562,17 @@ where
                                 _service: service,
                             };
                         }
+                        // The call whose reply is deferred is in progress until the reply comes,
+                        // even once the server is stopped.
+                        NextStep::Defer(stream, deferred) => {
+                            trace!("Client {} now waiting for a deferred reply", conn.id());
+                            *self = Slot::Deferring {
+                                conn,
+                                service,
+                                stream,
+                                deferred,
+                            };
+                        }
                         NextStep::Upgrade(_) => debug!(
                             "Stopped before confirming the upgrade of client {}, closing it",
                             conn.id()
@@ -599,6 +626,34 @@ where
                         next: NextStep::Stream(stream),
                     };
                 }
+                Slot::Deferring { stream, .. } => {
+                    let came = stream.next().await;
+                    // Nothing more is taken from the stream once the reply came, so it's dropped
+                    // with the rest of the slot, before the reply is written.
+                    let Slot::Deferring {
+                        mut conn,
+                        service,
+                        deferred,
+                        ..
+                    } = mem::replace(self, Slot::Closed)
+                    else {
+                        unreachable!("the slot was deferring");
+                    };
+                    let next = match enqueue_deferred(&mut conn, came, deferred) {
+                        Ok(true) => NextStep::Receive,
+                        Ok(false) => NextStep::Close,
+                        Err(e) => {
+                            warn!("Error writing to client {}: {:?}", conn.id(), e);
+
+                            return self;
+                        }
+                    };
+                    *self = Slot::Writing {
+                        conn,
+                        service,
+                        next,
+                    };
+                }
                 Slot::Upgraded {
                     id, taking_over, ..
                 } => {
@@ -614,9 +669,12 @@ where
     }
 
     /// Whether the server, once stopped, still has to finish what the connection is at: a method
-    /// call in progress, or writing its reply.
+    /// call in progress, including one waiting for its deferred reply, or writing its reply.
     fn is_busy(&self) -> bool {
-        matches!(self, Slot::Handling(_) | Slot::Writing { .. })
+        matches!(
+            self,
+            Slot::Handling(_) | Slot::Writing { .. } | Slot::Deferring { .. }
+        )
     }
 
     /// Whether the connection was upgraded to another protocol.
@@ -731,12 +789,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        Call,
+        Call, ReadyListener,
         connection::PeerInfo,
         server::{
             listener::Listener as _,
             service::{HandleResult, Infallible, MethodReply, ReplyStreamItem},
-            tests::{Calls, Echo, Flag, Sockets, Stopping, Transfer, Transferring},
+            tests::{
+                Calls, Copying, DeferredTransfer, Deferring, Echo, Flag, ReplyGate, Sockets,
+                Stopping, Transfer, Transferring, stop_waits_for_the_deferred_reply,
+                stop_waits_for_the_deferred_transfer,
+            },
         },
         test_utils::mock_socket::MockSocket,
         varlink_service,
@@ -1354,6 +1416,259 @@ mod tests {
         assert_eq!(gate.passed.get(), 1);
         // The connection of the `Wait` call is given back, and the upgraded one closed.
         assert_eq!(stopped.unwrap().connections.len(), 1);
+    }
+
+    #[test]
+    fn deferred_reply_comes_while_another_call_waits_for_it() {
+        // The call on the second connection opens the gate that the deferred reply to the call on
+        // the first one waits for, and then waits for that reply to come.
+        let sockets = [
+            &b"{\"method\":\"org.example.Defer\"}\0"[..],
+            b"{\"method\":\"org.example.OpenAndWait\"}\0",
+        ]
+        .map(|read| socket(&[read]));
+        let gate = Rc::new(ReplyGate::default());
+        let server = MultiServer::new(Sockets(Some(sockets.into())), |_| Deferring(gate.clone()));
+
+        // The server stops once the reply comes, and gives both connections back with their
+        // replies written, as it kept the one that came meanwhile.
+        let mut run = pin!(server.run_until(gate.replying.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            if let Poll::Ready(stopped) = run.as_mut().poll(&mut cx) {
+                let connections = stopped.unwrap().connections;
+                assert_eq!(connections.len(), 2);
+                for (conn, _) in &connections {
+                    assert_eq!(
+                        conn.write().write_half().written_data(),
+                        b"{\"continues\":false}\0"
+                    );
+                }
+
+                return;
+            }
+        }
+        panic!(
+            "the deferred reply didn't come while the other call waited for it, replied: {}",
+            gate.replied.get()
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_reply_is_written_as_a_single_one() {
+        for (call, written) in [
+            (
+                &b"{\"method\":\"org.example.Defer\"}\0"[..],
+                &b"{\"continues\":false}\0"[..],
+            ),
+            (
+                b"{\"method\":\"org.example.Fail\"}\0",
+                b"{\"error\":\"org.varlink.service.InvalidParameter\",\
+                   \"parameters\":{\"parameter\":\"fail\"}}\0",
+            ),
+            // A one-way call gets no reply.
+            (b"{\"method\":\"org.example.Defer\",\"oneway\":true}\0", b""),
+        ] {
+            let gate = Rc::new(ReplyGate::default());
+            gate.open.raise();
+            let server = MultiServer::new(Sockets(Some([socket(&[call])].into())), |_| {
+                Deferring(gate.clone())
+            });
+            let stopped = server.run_until(gate.replying.raised()).await.unwrap();
+            assert_eq!(gate.replied.get(), 1);
+            let [(conn, _)] = <[_; 1]>::try_from(stopped.connections).unwrap();
+            assert_eq!(
+                conn.write().write_half().written_data(),
+                written,
+                "{:?}",
+                core::str::from_utf8(call)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_without_deferred_reply_is_closed_unless_its_call_is_one_way() {
+        for (call, oneway) in [
+            (&b"{\"method\":\"org.example.Never\"}\0"[..], false),
+            (
+                b"{\"method\":\"org.example.Never\",\"oneway\":true}\0",
+                true,
+            ),
+        ] {
+            let read = [call, b"{\"method\":\"org.example.Open\"}\0"].concat();
+            let gate = Rc::new(ReplyGate::default());
+            MultiServer::new(Sockets(Some([socket(&[&read])].into())), |_| {
+                Deferring(gate.clone())
+            })
+            .run()
+            .await
+            .unwrap();
+            // The client of a one-way call waits for no reply, so the call after it is handled,
+            // while the connection of any other call is closed.
+            assert_eq!(gate.open.raised.get(), oneway);
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_reply_refusing_an_upgrade_keeps_its_connection() {
+        for (call, written) in [
+            // An error reply refuses the upgrade.
+            (
+                &b"{\"method\":\"org.example.Fail\",\"upgrade\":true}\0"[..],
+                &b"{\"error\":\"org.varlink.service.InvalidParameter\",\
+                    \"parameters\":{\"parameter\":\"fail\"}}\0{\"continues\":false}\0"[..],
+            ),
+            // A one-way call gets no reply that could confirm its upgrade.
+            (
+                b"{\"method\":\"org.example.Defer\",\"oneway\":true,\"upgrade\":true}\0",
+                b"{\"continues\":false}\0",
+            ),
+        ] {
+            // The call after it is handled, and gets its reply.
+            let read = [call, b"{\"method\":\"org.example.Defer\"}\0"].concat();
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let socket = Copying::new(socket(&[&read]), log.clone());
+            let gate = Rc::new(ReplyGate::default());
+            gate.open.raise();
+            MultiServer::new(ReadyListener::new(socket), |_| Deferring(gate.clone()))
+                .run()
+                .await
+                .unwrap();
+            assert_eq!(gate.replied.get(), 2, "{:?}", core::str::from_utf8(call));
+            assert_eq!(*log.borrow(), written, "{:?}", core::str::from_utf8(call));
+        }
+    }
+
+    #[test]
+    fn deferred_reply_confirming_an_upgrade_closes_its_connection_on_stop() {
+        // The client reads 4 bytes of the reply, and makes room for more after a while, by which
+        // time the server has stopped. The stop comes as the reply does, or before it.
+        for stop_first in [false, true] {
+            let read: &[u8] = b"{\"method\":\"org.example.Defer\",\"upgrade\":true}\0";
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let socket = Copying::new(socket(&[read]).writing_in_chunks(4), log.clone());
+            let gate = Rc::new(ReplyGate::default());
+            let stop = Flag::default();
+            let server = MultiServer::new(ReadyListener::new(socket), |_| Deferring(gate.clone()));
+            let stopping = async {
+                if stop_first {
+                    stop.raised().await
+                } else {
+                    gate.replying.raised().await
+                }
+            };
+            let mut run = pin!(server.run_until(stopping));
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..10 {
+                assert!(run.as_mut().poll(&mut cx).is_pending());
+            }
+            if stop_first {
+                stop.raise();
+                assert!(run.as_mut().poll(&mut cx).is_pending());
+            }
+            gate.open.raise();
+            let stopped = (0..100)
+                .find_map(|_| match run.as_mut().poll(&mut cx) {
+                    Poll::Ready(stopped) => Some(stopped),
+                    Poll::Pending => None,
+                })
+                .expect("the server didn't stop");
+            // The upgrade was confirmed without any state to take the connection over with, by
+            // the part of the reply that went without waiting for the client.
+            assert!(
+                stopped.unwrap().connections.is_empty(),
+                "stop_first: {stop_first}"
+            );
+            assert_eq!(*log.borrow(), b"{\"co", "stop_first: {stop_first}");
+        }
+    }
+
+    #[test]
+    fn stop_waits_for_deferred_replies() {
+        // The call defers its reply at once, or only once the server has stopped, while it's
+        // handled.
+        for (call, later) in [
+            (&b"{\"method\":\"org.example.Defer\"}\0"[..], false),
+            (b"{\"method\":\"org.example.DeferLater\"}\0", true),
+        ] {
+            let socket =
+                socket(&[call, b"{\"method\":\"org.example.Open\"}\0"]).writing_in_chunks(4);
+            let gate = Rc::new(ReplyGate::default());
+            let stop = Flag::default();
+            let server =
+                MultiServer::new(Sockets(Some([socket].into())), |_| Deferring(gate.clone()));
+            let run = async {
+                let stopped = server.run_until(stop.raised()).await.unwrap();
+                let [(conn, _)] = <[_; 1]>::try_from(stopped.connections).unwrap();
+
+                conn
+            };
+            stop_waits_for_the_deferred_reply(run, &gate, &stop, later);
+        }
+    }
+
+    #[test]
+    fn stop_waits_for_every_deferred_reply() {
+        // The replies all come at once, after the stop. The first one confirms the upgrade that its
+        // call asked for, which closes its connection, and the server goes on waiting for the
+        // others, and goes on after it's done with the connection of one of them.
+        let sockets = [
+            &b"{\"method\":\"org.example.Defer\",\"upgrade\":true}\0"[..],
+            b"{\"method\":\"org.example.Defer\"}\0",
+            b"{\"method\":\"org.example.Defer\"}\0",
+        ]
+        .map(|read| socket(&[read]));
+        let gate = Rc::new(ReplyGate::default());
+        let stop = Flag::default();
+        let server = MultiServer::new(Sockets(Some(sockets.into())), |_| Deferring(gate.clone()));
+        let mut run = pin!(server.run_until(stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..10 {
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+        }
+        stop.raise();
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+
+        gate.open.raise();
+        let Poll::Ready(stopped) = run.as_mut().poll(&mut cx) else {
+            panic!("the server didn't stop once the deferred replies came");
+        };
+        let connections = stopped.unwrap().connections;
+        assert_eq!(connections.len(), 2);
+        for (conn, _) in &connections {
+            assert_eq!(
+                conn.write().write_half().written_data(),
+                b"{\"continues\":false}\0"
+            );
+        }
+    }
+
+    #[test]
+    fn upgraded_connections_are_served_while_stop_waits_for_deferred_replies() {
+        // The deferred reply to the `Finish` call comes once the transfer over the connection that
+        // the `Start` call upgraded completes, which it's only let start after the stop.
+        let start: &[&[u8]] = &[b"{\"method\":\"org.example.Start\",\"upgrade\":true}\0"];
+        let finish: &[&[u8]] = &[b"{\"method\":\"org.example.Finish\"}\0"];
+        let transfer = Rc::new(Transfer::default());
+        let release = Rc::new(Flag::default());
+        let connections = [start, finish].map(|reads| {
+            (
+                Connection::new(socket(reads)),
+                DeferredTransfer(transfer.clone(), release.clone()),
+            )
+        });
+        let make_service = |_: &mut Connection<MockSocket>| -> DeferredTransfer {
+            panic!("the listener accepts no connection")
+        };
+        let server = MultiServer::new(Sockets(None), make_service).with_connections(connections);
+        let stop = Flag::default();
+        stop_waits_for_the_deferred_transfer(
+            server.run_until(stop.raised()),
+            &transfer,
+            &release,
+            &stop,
+            |stopped| stopped.unwrap().connections.len(),
+        );
     }
 
     // A call for three replies, each of which records `A` and its number.

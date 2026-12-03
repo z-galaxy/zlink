@@ -150,7 +150,8 @@ jobs:
           all_futures_pending \
           test_serialize \
           replies_can_borrow_their_calls \
-          reads_in_progress_are_dropped_before_the_connections_move
+          reads_in_progress_are_dropped_before_the_connections_move \
+          reads_in_progress_are_dropped_before_a_deferred_reply_moves_the_connections
 
   doc_build:
     runs-on: ubuntu-latest

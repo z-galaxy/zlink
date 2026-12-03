@@ -62,12 +62,12 @@ where
         State: 'ser;
     /// The type of the item that [`Interface::ReplyStream`] will be expected to yield.
     type ReplyStreamParams: Serialize + Debug;
-    /// The type of an error reply produced by a streaming method. See
+    /// The type of an error reply produced by a streaming or deferred method. See
     /// [`Service::ReplyStreamError`].
     ///
     /// [`Service::ReplyStreamError`]: super::service::Service::ReplyStreamError
     type ReplyStreamError: Serialize + Debug;
-    /// The type of the multi-reply stream. See [`Service::ReplyStream`].
+    /// The type of the stream of replies. See [`Service::ReplyStream`].
     ///
     /// [`Service::ReplyStream`]: super::service::Service::ReplyStream
     type ReplyStream: Stream<Item = ReplyStreamItem<Self::ReplyStreamParams, Self::ReplyStreamError>>
