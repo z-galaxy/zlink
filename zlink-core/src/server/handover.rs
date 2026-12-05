@@ -5,12 +5,15 @@ use alloc::vec::Vec;
 use std::os::unix::net::UnixStream;
 
 use serde::{Serialize, de::DeserializeOwned};
-use zoter::{Restored, Store, Stored};
+use zoter::{Restored, RestoredItem, Store, Stored};
 
-use super::{Server, Stopped, listener};
+use super::{MakeService, MultiServer, MultiStopped, Server, Stopped, listener};
 use crate::{
     Connection,
-    connection::{Handover, socket::IntoStd},
+    connection::{
+        Handover,
+        socket::{IntoStd, Socket},
+    },
 };
 
 /// A service that goes on in the next instance of the program, from the state that it saved as the
@@ -25,6 +28,10 @@ use crate::{
 ///
 /// * [`Stopped::hand_over`] hands the connections of a [`Server`] over, along with the state of its
 ///   service, and [`Server::take_over`] has the service of the next instance resume from it.
+/// * [`MultiStopped::hand_over`] hands each connection of a [`MultiServer`] over along with the
+///   state of its service, and [`MultiServer::take_over`] makes the service of each connection that
+///   it takes over, as it makes that of a connection that it accepts, and has it resume from the
+///   state of the service that served the connection in the previous instance.
 ///
 /// The state goes over as JSON, which the next instance reads as its own `State`, so its format is
 /// yours to evolve: a version of the program reads what the previous one saved as long as its
@@ -68,7 +75,9 @@ pub trait Resume {
 
     /// Go on from `state`, which a service of the previous instance of the program saved.
     ///
-    /// The service of a [`Server`] is the one that the server was made with.
+    /// The service of a [`Server`] is the one that the server was made with. That of a connection
+    /// of a [`MultiServer`] is the one that `make_service` just made for the connection, as for
+    /// one that the listener accepts.
     fn resume(&mut self, state: Self::State);
 }
 
@@ -163,6 +172,136 @@ where
     }
 }
 
+impl<Listener, Make> MultiStopped<Listener, Make>
+where
+    Listener: listener::Listener,
+    Listener::Socket: IntoStd,
+    Make: MakeService<Listener::Socket>,
+    Make::Service: Resume,
+{
+    /// Hand each connection over to the next instance of the program, along with the state of its
+    /// service, through `store`, with `state`, what the services share, and return what was stored.
+    ///
+    /// Each connection is an item of the hand-over, which goes on from where it was (see
+    /// [`Connection::hand_over`]), and which carries the state of its service ([`Resume::save`]),
+    /// so that no ids are needed to pair them. `state` is the state of the hand-over, such as what
+    /// `make_service` and the services hold in common (see [`MultiServer`]). Pass `()` where
+    /// there's none. [`MultiServer::take_over`] takes them over in the next instance. The listener
+    /// and `make_service` are dropped, as systemd keeps the socket of socket activation for the
+    /// next instance.
+    ///
+    /// It fails with [`crate::Error::Json`] if `state`, or the state of a service, can't be
+    /// serialized as JSON, and as [`Connection::hand_over`] fails, for a connection that can't be
+    /// handed over: nothing is stored then, and the connections are closed. It fails with
+    /// [`crate::Error::Handover`] if [`Store::hand_over`] fails, which may leave part of the
+    /// hand-over in the store, with the sockets of some of the connections: their clients aren't
+    /// disconnected until the next instance removes that part, as [`Store::take_over`] does.
+    pub fn hand_over<State>(self, store: Store, state: State) -> crate::Result<Stored>
+    where
+        State: Serialize,
+    {
+        let state = serde_json::to_vec(&state)?;
+        let handovers = self
+            .connections
+            .into_iter()
+            .map(|(conn, service)| {
+                // The state is serialized once, here, rather than each time the record of the
+                // hand-over is.
+                let saved = serde_json::value::to_raw_value(&service.save())?;
+
+                Ok(conn.hand_over()?.with_service(saved))
+            })
+            .collect::<crate::Result<Vec<_>>>()?;
+
+        Ok(store.hand_over(state, (0..).zip(&handovers))?)
+    }
+}
+
+impl<Listener, Make> MultiServer<Listener, Make>
+where
+    Listener: listener::Listener,
+    Listener::Socket: TryFrom<UnixStream, Error = crate::Error>,
+    Make: MakeService<Listener::Socket>,
+    Make::Service: Resume,
+{
+    /// Take over from the previous instance of the program what [`MultiStopped::hand_over`] handed
+    /// over: `resume` gets the state that the services share, and the server serves each
+    /// connection that was handed over too, along with those that the listener accepts, from where
+    /// it was, with a service that resumes from the state of the service that served it in the
+    /// previous instance (see [`MultiServer::with_connections`]).
+    ///
+    /// `restored` is what [`Store::take_over`] gives, which is `None` where nothing was handed
+    /// over: the server is left as it is then. Otherwise, `resume` is called first, with what
+    /// makes the services and the state of the hand-over, as `make_service` and the services may
+    /// depend on that state. Each connection then gets its service from `make_service`, as a
+    /// connection does that the listener accepts, which resumes from the state of the service that
+    /// served the connection ([`Resume::resume`]). A hand-over with an empty state, as a program
+    /// stores that hands its connections over itself, with no state, isn't given to `resume`, and a
+    /// connection that was handed over without the state of its service, as such a program hands
+    /// them over, keeps the service that `make_service` makes for it.
+    ///
+    /// So `make_service` runs for each connection taken over, as for one that the listener accepts,
+    /// after `resume` and before the service resumes. What it counts or registers of the
+    /// connections, in the state that the services share, it counts or registers anew for those
+    /// taken over: leave that out of the state that `resume` restores, lest they count twice.
+    ///
+    /// Taking over doesn't fail, as systemd was told that the service started by then, and a
+    /// program that failed would leave its clients with no service at all. What can't be taken
+    /// over is closed instead, and logged as a warning. If the state of the hand-over can't be
+    /// read as a `State`, as one that a later version of the program saved may not be, `resume`
+    /// isn't called and all the connections are closed, as their services depend on it. If the
+    /// state of the service of a connection can't be read, that connection is closed alone, and
+    /// so is one that can't be taken over (see [`Connection::take_over`]).
+    ///
+    /// The connections become sockets on the runtime of the calling thread, as with
+    /// [`Connection::take_over`]: tokio's panic outside of a runtime.
+    pub fn take_over<State, ResumeFn>(
+        mut self,
+        restored: Option<Restored>,
+        resume: ResumeFn,
+    ) -> Self
+    where
+        State: DeserializeOwned,
+        ResumeFn: FnOnce(&mut Make, State),
+    {
+        let Some(mut restored) = restored else {
+            return self;
+        };
+        match read_state(restored.state()) {
+            Ok(Some(state)) => resume(&mut self.make_service, state),
+            Ok(None) => (),
+            Err(e) => {
+                let closed = restored.take_items().count();
+                warn!(
+                    "Closed the {} connections handed over, as the state that their services share \
+                     can't be read: {:?}",
+                    closed, e
+                );
+
+                return self;
+            }
+        }
+        for item in restored.take_items() {
+            let id = item.id;
+            match taken_over(item) {
+                Ok((mut conn, state)) => {
+                    let mut service = self.make_service.make_service(&mut conn);
+                    if let Some(state) = state {
+                        service.resume(state);
+                    }
+                    self.connections.push((conn, service));
+                }
+                Err(e) => warn!(
+                    "Closing connection {} of the hand-over, which can't be taken over: {:?}",
+                    id, e
+                ),
+            }
+        }
+
+        self
+    }
+}
+
 /// The state of the hand-over, out of its record, or `None` where the record is empty, as it is
 /// where the previous instance handed its connections over itself, with no state.
 fn read_state<State>(record: &[u8]) -> crate::Result<Option<State>>
@@ -174,4 +313,24 @@ where
     }
 
     Ok(Some(serde_json::from_slice(record)?))
+}
+
+/// The connection of `item`, taken over, with the state of its service, if it was handed over
+/// along with its service.
+fn taken_over<Sock, State>(
+    item: RestoredItem<'_>,
+) -> crate::Result<(Connection<Sock>, Option<State>)>
+where
+    Sock: Socket + TryFrom<UnixStream, Error = crate::Error>,
+    State: DeserializeOwned,
+{
+    let mut handover = item.restore::<Handover>()?;
+    // The state is read first, so that a connection whose service can't resume is closed before
+    // it's taken over.
+    let state = handover
+        .take_service()
+        .map(|saved| serde_json::from_str(saved.get()))
+        .transpose()?;
+
+    Ok((Connection::take_over(handover)?, state))
 }
