@@ -45,6 +45,10 @@ use crate::{Connection, connection::Socket};
 /// or a [`RefCell`]. Their calls interleave at every `.await`, so don't hold a borrow of a
 /// `RefCell` across one: a call on another connection that borrows it meanwhile would panic.
 ///
+/// With the `handover` feature, what makes the services hands the state that they share over to
+/// the next instance of the program, along with the connections, where it's a type of your own
+/// that implements `service::Resume` (see `MultiServer::take_over`).
+///
 /// [`Server`]: super::Server
 /// [`Rc`]: alloc::rc::Rc
 /// [`Cell`]: core::cell::Cell
@@ -55,9 +59,9 @@ where
     Make: MakeService<Listener::Socket>,
 {
     listener: Listener,
-    make_service: Make,
+    pub(super) make_service: Make,
     /// The connections to serve along with those that the listener accepts, with their services.
-    connections: Vec<(Connection<Listener::Socket>, Make::Service)>,
+    pub(super) connections: Vec<(Connection<Listener::Socket>, Make::Service)>,
 }
 
 impl<Listener, Make> MultiServer<Listener, Make>
@@ -375,11 +379,16 @@ where
     }
 }
 
-/// What makes the service of each connection that a [`MultiServer`] accepts.
+/// What makes the service of each connection that a [`MultiServer`] accepts, or takes over.
 ///
 /// The server calls [`MakeService::make_service`] with each connection as it accepts it, and serves
 /// the connection with the service that it returns until the connection is closed or the server
-/// stops.
+/// stops. A server that takes over the connections of the previous instance of the program (see
+/// `MultiServer::take_over`) has it resume first, from the state that it saved in the previous
+/// instance (see `service::Resume`), and then calls it with each of those connections too, before
+/// the service resumes from the state that the previous instance saved for it. What it counts or
+/// registers of the connections, in the state that it shares with the services, it counts or
+/// registers anew for those.
 ///
 /// It's implemented for the closures and functions that take the connection and return its service,
 /// which [`MultiServer::new`] takes. A type of your own that implements it, which
@@ -392,7 +401,7 @@ where
     /// The service of a connection.
     type Service: service::Service<Sock>;
 
-    /// Make the service of `conn`, a connection that the server just accepted.
+    /// Make the service of `conn`, a connection that the server just accepted, or took over.
     fn make_service(&mut self, conn: &mut Connection<Sock>) -> Self::Service;
 }
 
