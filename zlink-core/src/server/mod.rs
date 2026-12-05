@@ -1,3 +1,5 @@
+#[cfg(all(feature = "handover", target_os = "linux"))]
+mod handover;
 pub(crate) mod listener;
 mod multi;
 mod select_all;

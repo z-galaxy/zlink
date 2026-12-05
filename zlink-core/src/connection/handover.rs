@@ -10,7 +10,8 @@
 //!     "unreceivedFds": [{ "pos": 3, "count": 1 }],
 //!     "receivedCredentials": { "pid": 4242, "uid": 1000, "gid": 100 },
 //!     "unwritten": "eyJwYXJhbWV0ZXJzIjp7fX0A",
-//!     "unwrittenFds": [{ "offset": 0, "len": 18, "count": 1 }]
+//!     "unwrittenFds": [{ "offset": 0, "len": 18, "count": 1 }],
+//!     "service": { "calls": 3 }
 //! }
 //! ```
 //!
@@ -28,11 +29,20 @@
 //! * `unwrittenFds`: the lists of file descriptors that go with what was enqueued, in the order of
 //!   their messages, each the position of its message in what was enqueued, the length of the
 //!   message and its count of file descriptors.
+//! * `service`: what the service of the connection saved, as JSON, where a server handed the
+//!   connection over along with its service (see `MultiStopped::hand_over`), and absent otherwise.
+//!   A `null` is what the service saved, as for one whose state is `None`, rather than nothing. It
+//!   has no file descriptors.
 //!
 //! The file descriptors of the record are the socket's, then those of the lists of what was read,
 //! and then those of the lists of what was enqueued, each in their order.
 
-use alloc::{borrow::Cow, collections::VecDeque, vec::Vec};
+use alloc::{
+    borrow::{Cow, ToOwned},
+    boxed::Box,
+    collections::VecDeque,
+    vec::Vec,
+};
 use core::{iter, sync::atomic::Ordering};
 use std::{
     io,
@@ -44,7 +54,8 @@ use std::{
 };
 
 use rustix::net::{AddressFamily, SocketType, sockopt};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 use super::{
     Connection, Gid, NEXT_ID, PassedCredentials, Pid, ReadConnection, Uid, WriteConnection,
@@ -86,6 +97,7 @@ where
             received_credentials,
             unwritten,
             unwritten_fds,
+            service: None,
         })
     }
 
@@ -106,6 +118,7 @@ where
             received_credentials,
             unwritten,
             unwritten_fds,
+            service: _,
         } = handover;
         let (read, write) = S::try_from(socket)?.split();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -132,9 +145,10 @@ where
 /// It goes to the other process as a record of bytes and file descriptors, through zoter's
 /// [`Save`](zoter::Save) and [`Restore`](zoter::Restore), as an item of a hand-over that
 /// [`zoter::Store::hand_over`] stores. A server gives its connections back between method calls as
-/// it stops, for that (see `Server::run_until`). The record is a JSON object of zlink's own, which
-/// later versions of zlink read too, and which zlink refuses where its format is of a later
-/// version.
+/// it stops, for that (see `Server::run_until`), or hands them over itself, along with the state
+/// of its services (see `Stopped::hand_over` and `MultiStopped::hand_over`). The record is a JSON
+/// object of zlink's own, which later versions of zlink read too, and which zlink refuses where its
+/// format is of a later version.
 #[derive(Debug)]
 pub struct Handover {
     /// The socket of the connection.
@@ -149,6 +163,26 @@ pub struct Handover {
     unwritten: Vec<u8>,
     /// The file descriptors of the messages of `unwritten`, positioned in it.
     unwritten_fds: VecDeque<MessageFds>,
+    /// What the service of the connection saved, as JSON, where a server hands the connection over
+    /// along with its service.
+    service: Option<Box<RawValue>>,
+}
+
+#[cfg(feature = "server")]
+impl Handover {
+    /// The hand-over, along with `service`, what the service of the connection saved.
+    pub(crate) fn with_service(self, service: Box<RawValue>) -> Self {
+        Self {
+            service: Some(service),
+            ..self
+        }
+    }
+
+    /// What the service of the connection saved, if it was handed over along with its service,
+    /// taken out of the hand-over.
+    pub(crate) fn take_service(&mut self) -> Option<Box<RawValue>> {
+        self.service.take()
+    }
 }
 
 impl Handover {
@@ -179,6 +213,7 @@ impl Handover {
             received_credentials,
             unwritten: Cow::Borrowed(&self.unwritten),
             unwritten_fds: unwritten_fds.collect(),
+            service: self.service.as_deref(),
         }
     }
 }
@@ -254,6 +289,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
         received_credentials,
         unwritten,
         unwritten_fds: unwritten_lists,
+        service,
     } = serde_json::from_slice(record).map_err(|_| malformed())?;
     // No version of the format came before the first.
     if version < VERSION {
@@ -320,6 +356,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
         received_credentials,
         unwritten: unwritten.into_owned(),
         unwritten_fds,
+        service: service.map(ToOwned::to_owned),
     })
 }
 
@@ -335,6 +372,13 @@ struct Record<'h> {
     #[serde(with = "in_base64")]
     unwritten: Cow<'h, [u8]>,
     unwritten_fds: Vec<UnwrittenFds>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    service: Option<&'h RawValue>,
 }
 
 /// The version of the format of a record, which is read before the rest of the record.
@@ -390,6 +434,16 @@ impl Credentials {
 
         Ok(Arc::new(creds))
     }
+}
+
+/// A field of a record that's present, whatever its JSON: `null` included, which a service saves
+/// whose state is `None` or `()`, and which `Option` would take for none. A field that's absent is
+/// none, through `#[serde(default)]`.
+fn present<'de, D>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    <&RawValue>::deserialize(deserializer).map(Some)
 }
 
 /// Bytes of a record, which needn't be text, as a JSON string of their base64.

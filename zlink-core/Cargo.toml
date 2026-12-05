@@ -20,8 +20,9 @@ idl = ["dep:zlink-idl"]
 idl-parse = ["idl", "zlink-idl/parse", "zlink-macros/idl-parse"]
 introspection = ["idl", "zlink-macros/introspection"]
 # The hand-over of a connection to another process, through zoter, on Linux: elsewhere, it builds
-# nothing. Its record is JSON, which it writes through serde_json's `std` feature.
-handover = ["std", "dep:zoter", "dep:base64", "serde_json/std"]
+# nothing. Its record is JSON, which it writes through serde_json's `std` feature, and which keeps
+# what the service of the connection saved as raw JSON.
+handover = ["std", "dep:zoter", "dep:base64", "serde_json/std", "serde_json/raw_value"]
 
 [dependencies]
 serde = { version = "1.0.218", default-features = false, features = ["derive", "alloc"] }

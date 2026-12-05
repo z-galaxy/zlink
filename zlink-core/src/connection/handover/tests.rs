@@ -56,6 +56,7 @@ fn record_round_trip() {
             len: 3,
         }]
         .into(),
+        service: None,
     };
 
     let mut restored = round_trip(&handover).unwrap();
@@ -113,6 +114,7 @@ fn record_is_json() {
             len: 18,
         }]
         .into(),
+        service: None,
     };
 
     let record: Value = serde_json::from_slice(&record(&handover)).unwrap();
@@ -140,6 +142,7 @@ fn record_of_nothing_left() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        service: None,
     };
     let record: Value = serde_json::from_slice(&record(&handover)).unwrap();
     assert_eq!(
@@ -175,6 +178,7 @@ fn record_of_credentials_without_a_process() {
         ))),
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        service: None,
     };
     let record: Value = serde_json::from_slice(&record(&handover)).unwrap();
     assert_eq!(
@@ -186,6 +190,48 @@ fn record_of_credentials_without_a_process() {
     let creds = restored.received_credentials.unwrap();
     assert_eq!(creds.process_id(), None);
     assert_eq!(creds.unix_user_id().as_raw(), 1000);
+}
+
+/// What the service of the connection saved goes in the record as JSON, and comes back as it was,
+/// with no file descriptors of its own. So does a `null`, which a service saves whose state is
+/// `None`: only a record without it has none.
+#[test]
+fn record_of_the_state_of_a_service() {
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let state = json!({ "calls": 3, "name": "a" });
+    let handover = Handover {
+        socket,
+        unreceived: Vec::new(),
+        unreceived_fds: VecDeque::new(),
+        received_credentials: None,
+        unwritten: Vec::new(),
+        unwritten_fds: VecDeque::new(),
+        service: Some(serde_json::value::to_raw_value(&state).unwrap()),
+    };
+    let record = record(&handover);
+    let json: Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(json["service"], state);
+    assert_eq!(handover.fds().len(), 1);
+
+    let restored = round_trip(&handover).unwrap();
+    let service: Value = serde_json::from_str(restored.service.unwrap().get()).unwrap();
+    assert_eq!(service, state);
+
+    let null = edited(&record, |json| json["service"] = Value::Null);
+    let restored = round_trip_of(&null, &handover).unwrap();
+    assert_eq!(restored.service.unwrap().get(), "null");
+    let without = edited(&record, |json| {
+        json.as_object_mut().unwrap().remove("service");
+    });
+    let restored = round_trip_of(&without, &handover).unwrap();
+    assert!(restored.service.is_none());
+
+    let handover = Handover {
+        service: Some(serde_json::value::to_raw_value(&None::<u64>).unwrap()),
+        ..handover
+    };
+    let restored = round_trip(&handover).unwrap();
+    assert_eq!(restored.service.unwrap().get(), "null");
 }
 
 /// A record that isn't of a hand-over, or whose file descriptors don't match it, is refused, as is
@@ -204,6 +250,7 @@ fn refused_records() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        service: None,
     };
     let record = record(&handover);
     let fds = || -> Vec<OwnedFd> {
@@ -297,6 +344,7 @@ fn record_saved_into_memory_of_its_length() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        service: None,
     };
     let len = handover.saved_len().unwrap();
     for len in [len - 1, len + 1] {
@@ -422,6 +470,7 @@ async fn unwritten_messages_with_no_fds_go() {
             },
         ]
         .into(),
+        service: None,
     };
     let restored = round_trip(&handover).unwrap();
 
@@ -448,13 +497,18 @@ enum Method {
 
 /// `handover`, out of its record and duplicates of its file descriptors.
 fn round_trip(handover: &Handover) -> crate::Result<Handover> {
+    round_trip_of(&record(handover), handover)
+}
+
+/// The hand-over out of `record` and duplicates of the file descriptors of `handover`.
+fn round_trip_of(record: &[u8], handover: &Handover) -> crate::Result<Handover> {
     let fds = handover
         .fds()
         .iter()
         .map(|fd| fd.try_clone_to_owned().unwrap())
         .collect();
 
-    Handover::restore(&record(handover), fds)
+    Handover::restore(record, fds)
 }
 
 /// The record of `handover`.

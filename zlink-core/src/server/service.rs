@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "service")]
 #[doc(hidden)]
 pub use super::dispatch;
+#[cfg(all(feature = "handover", target_os = "linux"))]
+pub use super::handover::Resume;
 #[cfg(feature = "idl")]
 pub use super::interface::Interface;
 pub use super::{
