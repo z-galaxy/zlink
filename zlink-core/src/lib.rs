@@ -39,7 +39,7 @@ pub use error::{Error, Result};
 mod server;
 #[cfg(feature = "server")]
 pub use server::{
-    MakeService, MultiServer, MultiStopped, Server, Stopped,
+    MakeService, MultiServer, MultiStopped, Server, Stopped, Unsaved,
     listener::{Listener, ReadyListener},
     service::{self, Service},
 };

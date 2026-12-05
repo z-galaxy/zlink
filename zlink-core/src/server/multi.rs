@@ -393,7 +393,8 @@ where
 /// It's implemented for the closures and functions that take the connection and return its service,
 /// which [`MultiServer::new`] takes. A type of your own that implements it, which
 /// [`MultiServer::from_make_service`] takes, can hold what the services are made from, and gives
-/// the server a type that can be named.
+/// the server a type that can be named. A closure that has nothing to hand over goes through
+/// [`Unsaved`].
 pub trait MakeService<Sock>
 where
     Sock: Socket,
@@ -415,6 +416,42 @@ where
 
     fn make_service(&mut self, conn: &mut Connection<Sock>) -> Svc {
         self(conn)
+    }
+}
+
+/// What makes the services of a [`MultiServer`], such as a closure, with no state of its own to
+/// hand over to the next instance of the program.
+///
+/// With the `handover` feature, on Linux, a `MultiServer` hands its connections over along with
+/// the state of what makes their services, which holds what they share (see
+/// `MultiServer::take_over`), and which a closure can't give. That of what's wrapped in this is
+/// `()`: the next instance makes the services with whatever it holds anew, such as what a closure
+/// captures, while each still goes on from the state of the service that served its connection.
+/// [`MultiServer::from_make_service`] takes it, with a closure that has the type of its argument,
+/// as in `Unsaved(|_conn: &mut _| ...)`.
+///
+/// `()` is `null` in JSON, which is all that it reads. Where what makes the services changes
+/// between versions of the program, from `Unsaved` to a type of your own or the other way around,
+/// the next instance closes all the connections handed over if what makes its services can't read
+/// the state that the previous one handed over. A type of your own that replaces `Unsaved` reads
+/// that `null` with an `Option` as its `State`, as `None`.
+pub struct Unsaved<Make>(pub Make);
+
+impl<Sock, Make> MakeService<Sock> for Unsaved<Make>
+where
+    Sock: Socket,
+    Make: MakeService<Sock>,
+{
+    type Service = Make::Service;
+
+    fn make_service(&mut self, conn: &mut Connection<Sock>) -> Self::Service {
+        self.0.make_service(conn)
+    }
+}
+
+impl<Make> fmt::Debug for Unsaved<Make> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Unsaved").finish_non_exhaustive()
     }
 }
 

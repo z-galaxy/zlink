@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use serde::{Serialize, de::DeserializeOwned};
 use zoter::{Restored, RestoredItem, Store, Stored};
 
-use super::{MakeService, MultiServer, MultiStopped, Server, Stopped, listener};
+use super::{MakeService, MultiServer, MultiStopped, Server, Stopped, Unsaved, listener};
 use crate::{
     Connection,
     connection::{
@@ -33,7 +33,9 @@ use crate::{
 ///   what they share, as the state of the hand-over. [`MultiServer::take_over`] has what makes the
 ///   services of the next instance resume from it first, and then makes the service of each
 ///   connection that it takes over, as it makes that of a connection that it accepts, and has it
-///   resume from the state of the service that served the connection in the previous instance.
+///   resume from the state of the service that served the connection in the previous instance. What
+///   makes the services, if it has nothing of its own to hand over, such as a closure, goes through
+///   [`Unsaved`].
 ///
 /// The state goes over as JSON, which the next instance reads as its own `State`, so its format is
 /// yours to evolve: a version of the program reads what the previous one saved as long as its
@@ -298,6 +300,15 @@ where
 
         self
     }
+}
+
+/// What's wrapped in `Unsaved` hands nothing over: its state is `()`, which is `null` in JSON.
+impl<Make> Resume for Unsaved<Make> {
+    type State = ();
+
+    fn save(self) {}
+
+    fn resume(&mut self, (): ()) {}
 }
 
 /// The state of the hand-over, out of its record, or `None` where the record is empty, as it is
