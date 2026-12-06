@@ -93,8 +93,9 @@ This is a Rust workspace implementing an asynchronous Varlink IPC library. The a
 - `defmt`:  Enable `defmt`-based logging. If both `tracing` and `defmt` is enabled, `tracing` is
   used.
 - `handover`: Enable handing connections over to other processes, such as the next instance of a
-  service that restarts under systemd, through zoter (`connection::Handover`). Linux only: it
-  builds nothing elsewhere.
+  service that restarts under systemd, through zoter (`connection::Handover`). The servers hand
+  their connections over themselves, along with the state of their services, and of what makes
+  those of a `MultiServer` (`service::Resume`). Linux only: it builds nothing elsewhere.
 
 Each runtime module has a `block_on`, which drives its runtime on the calling thread.
 

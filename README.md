@@ -444,7 +444,9 @@ enum ProcessError {
 - `handover`: Enable handing connections over to other processes, such as the next instance of a
   service that restarts under systemd, through [zoter](https://github.com/z-galaxy/zoter). It
   builds nothing on platforms other than Linux. zoter errors convert to `Error::Handover`, so `?`
-  works in functions returning `zlink::Result`.
+  works in functions returning `zlink::Result`. With `server`, the servers hand their connections
+  over themselves, along with the state of their services, and of what makes those of a
+  `MultiServer`, which implement `service::Resume`.
 
 The runtime features are additive: several can be enabled at the same time, with the
 runtime-specific API (currently `block_on` and the `unix`, `byte_stream` and `notified` modules) of

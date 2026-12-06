@@ -1,3 +1,5 @@
+#[cfg(all(feature = "handover", target_os = "linux"))]
+mod handover;
 pub(crate) mod listener;
 mod multi;
 mod select_all;
@@ -18,7 +20,7 @@ use core::{
     task::Poll,
 };
 use futures_util::{FutureExt, StreamExt};
-pub use multi::{MakeService, MultiServer, MultiStopped};
+pub use multi::{MakeService, MultiServer, MultiStopped, Unsaved};
 use select_all::SelectAll;
 use service::{MethodReply, TakeOver, Upgraded};
 
