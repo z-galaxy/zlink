@@ -63,6 +63,7 @@ use super::{
     socket::{IntoStd, Socket},
     write_connection::MessageFds,
 };
+use crate::Fd;
 
 impl<S> Connection<S>
 where
@@ -255,7 +256,8 @@ impl zoter::Save for Handover {
         let unwritten = self.unwritten_fds.iter().flat_map(|msg| &msg.fds);
 
         iter::once(self.socket.as_fd())
-            .chain(unreceived.chain(unwritten).map(AsFd::as_fd))
+            .chain(unreceived.map(AsFd::as_fd))
+            .chain(unwritten.map(AsFd::as_fd))
             .collect()
     }
 }
@@ -340,7 +342,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
             return Err(malformed());
         }
         unwritten_fds.push_back(MessageFds {
-            fds: take_fds(count)?,
+            fds: take_fds(count)?.into_iter().map(Fd::from).collect(),
             offset,
             len,
         });

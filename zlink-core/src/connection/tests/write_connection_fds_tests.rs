@@ -3,17 +3,25 @@
 #![cfg(test)]
 
 use crate::{
-    Call, Reply,
+    Call, Fd, Reply,
     connection::write_connection::WriteConnection,
     test_utils::mock_socket::{MockWriteHalf, TestWriteHalf},
 };
+use alloc::sync::Arc;
 use core::{
     future::Future,
     pin::pin,
     task::{Context, Waker},
 };
 use serde::{Deserialize, Serialize};
-use std::os::unix::net::UnixStream;
+use std::{
+    fs::File,
+    io::{Read, Write},
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "parameters")]
@@ -71,7 +79,7 @@ async fn send_call_with_no_fds() {
 
     let call = Call::new(TestMethod::Test { value: 42 });
 
-    write_conn.send_call(&call, vec![]).await.unwrap();
+    write_conn.send_call(&call, []).await.unwrap();
 
     assert_eq!(write_conn.write_half().fd_write_count(), 0);
 }
@@ -371,4 +379,138 @@ async fn dropped_flush_sends_fds_once() {
     let write = write_conn.write_half();
     assert_eq!(write.written_data(), enqueued);
     assert_eq!(write.fd_positions(), [0]);
+}
+
+/// An owned file descriptor, a file and a socket are sent as they are, with no copy made of them.
+#[tokio::test]
+async fn owned_fds_are_sent_as_is() {
+    let (owned, _w1) = UnixStream::pair().unwrap();
+    let file = File::open("/dev/null").unwrap();
+    let (socket, _w2) = UnixStream::pair().unwrap();
+    let raw_fds = [owned.as_raw_fd(), file.as_raw_fd(), socket.as_raw_fd()];
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
+    let call = Call::new(TestMethod::Test { value: 42 });
+
+    write_conn
+        .send_call(
+            &call,
+            vec![OwnedFd::from(owned).into(), file.into(), socket.into()],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(write_conn.write_half().raw_fds_written(), [raw_fds]);
+}
+
+/// A shared file descriptor is sent as it is, with no copy made of it, and the connection lets go
+/// of it once it's written.
+#[tokio::test]
+async fn shared_fd_is_sent_as_is() {
+    let (r_fd, _w_fd) = UnixStream::pair().unwrap();
+    let shared = Arc::new(r_fd);
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
+    let call = Call::new(TestMethod::Test { value: 42 });
+
+    write_conn
+        .send_call(&call, vec![Arc::clone(&shared).into()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        write_conn.write_half().raw_fds_written(),
+        [[shared.as_raw_fd()]]
+    );
+    // On macOS, the connection keeps the file descriptors that it sent until it receives a message.
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(Arc::strong_count(&shared), 1);
+}
+
+/// A borrowed file descriptor is duplicated when its message is queued, so the borrow can end
+/// before the message is written.
+#[tokio::test]
+async fn borrowed_fd_is_duplicated_when_queued() {
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
+    let call = Call::new(TestMethod::Test { value: 42 });
+
+    let (raw_fd, mut w_fd) = {
+        let (r_fd, w_fd) = UnixStream::pair().unwrap();
+        write_conn
+            .enqueue_call(&call, vec![r_fd.as_fd().into()])
+            .unwrap();
+
+        // The socket that the call borrows is closed here, before the call is written.
+        (r_fd.as_raw_fd(), w_fd)
+    };
+    write_conn.flush().await.unwrap();
+
+    let write = write_conn.write_half();
+    let [written] = write.raw_fds_written() else {
+        panic!("{:?}", write.raw_fds_written());
+    };
+    assert_ne!(written[..], [raw_fd]);
+    // The duplicate is of the same socket.
+    let fds = write.fds_written();
+    let mut r_fd = UnixStream::from(fds[0][0].try_clone().unwrap());
+    w_fd.write_all(b"x").unwrap();
+    let mut byte = [0];
+    r_fd.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"x");
+}
+
+/// File descriptors of all kinds can go along with the same message, in the order given.
+#[tokio::test]
+async fn fds_of_all_kinds_go_together() {
+    let (owned, _w1) = UnixStream::pair().unwrap();
+    let (shared, _w2) = UnixStream::pair().unwrap();
+    let (borrowed, _w3) = UnixStream::pair().unwrap();
+    let raw_fds = [owned.as_raw_fd(), shared.as_raw_fd(), borrowed.as_raw_fd()];
+    let shared = Arc::new(shared);
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
+    let call = Call::new(TestMethod::Test { value: 42 });
+
+    write_conn
+        .send_call(
+            &call,
+            vec![
+                owned.into(),
+                Arc::clone(&shared).into(),
+                borrowed.as_fd().into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let write = write_conn.write_half();
+    let [written] = write.raw_fds_written() else {
+        panic!("{:?}", write.raw_fds_written());
+    };
+    assert_eq!(written[..2], raw_fds[..2]);
+    assert_ne!(written[2], raw_fds[2]);
+}
+
+/// The file descriptors of a message can come in any collection, with no type annotation needed.
+#[tokio::test]
+async fn fds_come_in_any_collection() {
+    let (socket, _w1) = UnixStream::pair().unwrap();
+    let (r1, _w2) = UnixStream::pair().unwrap();
+    let (r2, _w3) = UnixStream::pair().unwrap();
+    let raw_fds = [socket.as_raw_fd(), r1.as_raw_fd(), r2.as_raw_fd()];
+    let owned_fds = Vec::from([OwnedFd::from(r1), OwnedFd::from(r2)]);
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
+    let call = Call::new(TestMethod::Test { value: 42 });
+
+    write_conn.send_call(&call, None).await.unwrap();
+    write_conn
+        .send_call(&call, Some(socket.into()))
+        .await
+        .unwrap();
+    write_conn
+        .send_call(&call, owned_fds.into_iter().map(Fd::from))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        write_conn.write_half().raw_fds_written(),
+        [Vec::from(&raw_fds[..1]), Vec::from(&raw_fds[1..])]
+    );
 }

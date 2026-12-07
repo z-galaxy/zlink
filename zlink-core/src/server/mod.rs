@@ -980,7 +980,8 @@ mod tests {
             method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Recording> {
+        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, Recording>
+        {
             self.0.borrow_mut().handled += 1;
             let reply = match method.method() {
                 Method::Upgrade => MethodReply::Upgrade(
@@ -1044,7 +1045,7 @@ mod tests {
             _method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>> {
+        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>> {
             self.state.borrow_mut().handled += 1;
             let reply = if self.single {
                 MethodReply::Single(None)
@@ -1101,7 +1102,7 @@ mod tests {
             method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Transferred>
+        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, Transferred>
         {
             let reply = match method.method() {
                 TransferMethod::Start => MethodReply::Upgrade(None, Transferred(self.0.clone())),
@@ -1193,7 +1194,8 @@ mod tests {
             method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Parked> {
+        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, Parked>
+        {
             let calls = &self.0;
             calls.handled.set(calls.handled.get() + 1);
             if calls.handled.get() == calls.stop_after {
@@ -1323,7 +1325,7 @@ mod tests {
             method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<Echoed<'ser>, Self::ReplyStream, varlink_service::Error<'ser>, ()>
+        ) -> HandleResult<'ser, Echoed<'ser>, Self::ReplyStream, varlink_service::Error<'ser>, ()>
         {
             let EchoMethod::Echo { name } = method.method();
             let mut before = [0; 8];
@@ -1398,7 +1400,7 @@ mod tests {
             _method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, Idle>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, ()> {
+        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, ()> {
             unreachable!("no connection sends a call");
         }
     }

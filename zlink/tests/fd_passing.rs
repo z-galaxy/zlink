@@ -27,16 +27,16 @@ async fn fds_arrive_with_their_call() {
     // several of them in one read, including calls sent along with FDs, the way it does when the
     // receiver falls behind.
     client.send_call(&call(0), vec![]).await.unwrap();
-    client.send_call(&call(1), vec![fd()]).await.unwrap();
+    client.send_call(&call(1), vec![fd().into()]).await.unwrap();
     client.send_call(&call(2), vec![]).await.unwrap();
     client
         .chain_call(&call(3), vec![])
         .unwrap()
-        .append(&call(4), vec![fd(), fd()])
+        .append(&call(4), vec![fd().into(), fd().into()])
         .unwrap()
         .append(&call(5), vec![])
         .unwrap()
-        .append(&call(6), vec![fd()])
+        .append(&call(6), vec![fd().into()])
         .unwrap()
         .send_ignore_replies()
         .await

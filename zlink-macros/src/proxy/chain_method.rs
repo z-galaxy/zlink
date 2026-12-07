@@ -5,10 +5,13 @@ use syn::{Error, FnArg, Pat};
 use super::{
     types::{ArgInfo, MethodAttrs},
     utils::{
-        ParamAttrs, convert_to_single_lifetime, parse_return_type, resolve_serialized_name,
-        snake_case_to_pascal_case, type_contains_lifetime,
+        ParamAttrs, convert_to_single_lifetime, parse_return_type,
+        predicate_without_removed_lifetimes, removed_lifetimes, resolve_serialized_name,
+        snake_case_to_pascal_case, type_contains_lifetime, without_removed_lifetimes,
     },
 };
+#[cfg(feature = "std")]
+use crate::utils::convert_fds;
 
 #[cfg(feature = "std")]
 type MethodCallResult = (TokenStream, TokenStream);
@@ -116,7 +119,6 @@ pub(super) fn generate_chain_method(
         method_path,
         &method_generic_params,
         &method_where_clause,
-        has_any_lifetime,
         has_explicit_lifetimes,
         method_attrs.is_oneway,
         method_attrs.is_streaming,
@@ -217,7 +219,6 @@ fn generate_method_call_creation(
     method_path: &str,
     method_generic_params: &syn::punctuated::Punctuated<syn::GenericParam, syn::Token![,]>,
     method_where_clause: &Option<syn::WhereClause>,
-    has_any_lifetime: bool,
     has_explicit_lifetimes: bool,
     is_oneway: bool,
     is_streaming: bool,
@@ -242,7 +243,7 @@ fn generate_method_call_creation(
     #[cfg(feature = "std")]
     let fds_init = if let Some(fd_param) = fds_params.first() {
         let fd_name = fd_param.name;
-        quote! { #fd_name }
+        convert_fds(quote! { #fd_name }, crate_path)
     } else {
         quote! { ::std::vec::Vec::new() }
     };
@@ -265,22 +266,33 @@ fn generate_method_call_creation(
             })
             .collect();
 
+        // The structs hold the regular parameters alone, so they have only the lifetimes that those
+        // use, and not the ones that only the FD parameter does.
+        let removed_lifetimes = removed_lifetimes(method_generic_params, arg_infos);
+        let struct_generic_params =
+            without_removed_lifetimes(method_generic_params, &removed_lifetimes);
+        let has_any_lifetime = regular_params.iter().any(|info| info.has_lifetime);
+
         // Build generics for the structs - combine method generics and lifetime params
         let struct_generics = build_struct_generics(
-            method_generic_params,
+            &struct_generic_params,
             has_any_lifetime,
             has_explicit_lifetimes,
         );
 
         // Build generics without bounds for usage in type paths
         let struct_generics_without_bounds = build_struct_generics_without_bounds(
-            method_generic_params,
+            &struct_generic_params,
             has_any_lifetime,
             has_explicit_lifetimes,
         );
 
         // Build struct where clause adding Serialize and Debug bounds for generic parameters
-        let struct_where = build_struct_where_clause(method_generic_params, method_where_clause);
+        let struct_where = build_struct_where_clause(
+            &struct_generic_params,
+            method_where_clause,
+            &removed_lifetimes,
+        );
 
         // Create unique struct names for this method to avoid conflicts
         let params_struct_name = syn::Ident::new(
@@ -423,6 +435,7 @@ fn build_struct_generics_without_bounds(
 fn build_struct_where_clause(
     method_generic_params: &syn::punctuated::Punctuated<syn::GenericParam, syn::Token![,]>,
     method_where_clause: &Option<syn::WhereClause>,
+    removed_lifetimes: &std::collections::HashSet<String>,
 ) -> Option<syn::WhereClause> {
     let mut predicates = syn::punctuated::Punctuated::<syn::WherePredicate, syn::Token![,]>::new();
 
@@ -435,10 +448,15 @@ fn build_struct_where_clause(
         }
     }
 
-    // Add existing method where clause predicates
+    // Add existing method where clause predicates, without what names lifetimes that the structs
+    // don't have.
     if let Some(method_where) = method_where_clause {
         for predicate in &method_where.predicates {
-            predicates.push(predicate.clone());
+            if let Some(predicate) =
+                predicate_without_removed_lifetimes(predicate, removed_lifetimes)
+            {
+                predicates.push(predicate);
+            }
         }
     }
 

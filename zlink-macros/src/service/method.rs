@@ -221,43 +221,37 @@ impl MethodInfo {
             stream_uses_impl_trait,
         ) = if is_streaming && return_fds {
             // For streaming methods with FD passing, the stream yields:
-            //   `(Reply<T>, Vec<OwnedFd>)`              — no error path
-            //   `(Result<Reply<T>, E>, Vec<OwnedFd>)`   — with error path
+            //   `(Reply<T>, FDs)`              — no error path
+            //   `(Result<Reply<T>, E>, FDs)`   — with error path
             match &method.sig.output {
                 ReturnType::Default => {
-                    return Err(Error::new_spanned(
-                        &method.sig,
-                        "streaming methods with return_fds must return a Stream<Item = \
-                         (Reply<T>, Vec<OwnedFd>)> or Stream<Item = (Result<Reply<T>, E>, \
-                         Vec<OwnedFd>)>",
-                    ));
+                    return Err(Error::new_spanned(&method.sig, STREAMING_RETURN_FDS_TYPES));
                 }
                 ReturnType::Type(_, ty) => {
                     let stream_item = extract_stream_item_type(ty).ok_or_else(|| {
                         Error::new_spanned(
                             ty,
-                            "streaming methods with return_fds must return a Stream<Item = \
-                             (Reply<T>, Vec<OwnedFd>)> or Stream<Item = (Result<Reply<T>, E>, \
-                             Vec<OwnedFd>)> (could not extract Stream's Item type)",
+                            format!(
+                                "{STREAMING_RETURN_FDS_TYPES} (could not extract Stream's Item \
+                                 type)"
+                            ),
                         )
                     })?;
-                    // Extract first element from (X, Vec<OwnedFd>).
+                    // Extract first element from (X, FDs).
                     let first = extract_first_tuple_element(&stream_item).ok_or_else(|| {
                         Error::new_spanned(
                             ty,
-                            "streaming methods with return_fds must return a Stream<Item = \
-                             (Reply<T>, Vec<OwnedFd>)> or Stream<Item = (Result<Reply<T>, E>, \
-                             Vec<OwnedFd>)> (stream item must be a tuple)",
+                            format!("{STREAMING_RETURN_FDS_TYPES} (stream item must be a tuple)"),
                         )
                     })?;
                     let (inner_type, err_type) =
                         extract_reply_or_result_reply(&first).ok_or_else(|| {
                             Error::new_spanned(
                                 ty,
-                                "streaming methods with return_fds must return a Stream<Item = \
-                                 (Reply<T>, Vec<OwnedFd>)> or Stream<Item = (Result<Reply<T>, \
-                                 E>, Vec<OwnedFd>)> (first tuple element must be Reply<T> or \
-                                 Result<Reply<T>, E>)",
+                                format!(
+                                    "{STREAMING_RETURN_FDS_TYPES} (first tuple element must be \
+                                     Reply<T> or Result<Reply<T>, E>)"
+                                ),
                             )
                         })?;
                     // Check if return type uses `impl Trait`.
@@ -319,9 +313,9 @@ impl MethodInfo {
             }
         } else if return_fds {
             // For return_fds methods, the return type is a tuple whose second element
-            // is `Vec<OwnedFd>`. The first element is either:
-            // - `Result<T, E>` → `(Result<T, E>, Vec<OwnedFd>)` — extract T and E
-            // - `T` → `(T, Vec<OwnedFd>)` — extract T, no error type
+            // is the FDs. The first element is either:
+            // - `Result<T, E>` → `(Result<T, E>, FDs)` — extract T and E
+            // - `T` → `(T, FDs)` — extract T, no error type
             match &method.sig.output {
                 ReturnType::Default => {
                     return Err(Error::new_spanned(
@@ -334,16 +328,17 @@ impl MethodInfo {
                     let first = extract_first_tuple_element(ty).ok_or_else(|| {
                         Error::new_spanned(
                             ty,
-                            "`return_fds` methods must return \
-                             `(T, Vec<OwnedFd>)` or `(Result<T, E>, Vec<OwnedFd>)`",
+                            "`return_fds` methods must return `(T, FDs)` or \
+                             `(Result<T, E>, FDs)`, where `FDs` is a collection of file \
+                             descriptors, such as `Vec<OwnedFd>`",
                         )
                     })?;
 
                     if let Some((inner_ty, err_ty)) = extract_result_types(&first) {
-                        // (Result<T, E>, Vec<OwnedFd>).
+                        // (Result<T, E>, FDs).
                         (inner_ty, true, Some(err_ty), None, None, None, false)
                     } else {
-                        // (T, Vec<OwnedFd>).
+                        // (T, FDs).
                         let data_ty = if is_unit_type(&first) {
                             None
                         } else {
@@ -438,6 +433,11 @@ impl MethodInfo {
         self.params.iter().find(|p| p.is_state)
     }
 }
+
+/// The error message about the return type of a streaming method with `return_fds`.
+const STREAMING_RETURN_FDS_TYPES: &str = "streaming methods with return_fds must return a \
+    Stream<Item = (Reply<T>, FDs)> or Stream<Item = (Result<Reply<T>, E>, FDs)>, where FDs is a \
+    collection of file descriptors, such as Vec<OwnedFd>";
 
 /// Attributes extracted from method-level `#[zlink(...)]`.
 #[derive(Default)]

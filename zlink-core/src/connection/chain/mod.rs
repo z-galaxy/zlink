@@ -2,6 +2,8 @@
 
 mod reply_stream;
 
+#[cfg(feature = "std")]
+use crate::Fd;
 use crate::{Call, Connection, Result, connection::Socket};
 use core::fmt::Debug;
 use futures_util::stream::Stream;
@@ -30,10 +32,10 @@ where
     S: Socket,
 {
     /// Create a new chain with the first call.
-    pub(super) fn new<Method>(
+    pub(super) fn new<'f, Method>(
         connection: &'c mut Connection<S>,
         call: &Call<Method>,
-        #[cfg(feature = "std")] fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
     ) -> Result<Self>
     where
         Method: Serialize + Debug,
@@ -59,11 +61,18 @@ where
     /// Calls with `more == Some(true)` will stream multiple replies until a reply with
     /// `continues != Some(true)` is received.
     ///
-    /// In std mode, the `fds` parameter contains file descriptors to send along with the call.
-    pub fn append<Method>(
+    /// In std mode, the `fds` parameter contains file descriptors to send along with the call (see
+    /// [`Fd`]).
+    ///
+    /// # Errors
+    ///
+    /// In std mode, fails if a borrowed file descriptor can't be duplicated. The calls appended to
+    /// the chain before stay queued then: the connection sends them before the next message that it
+    /// sends, and their replies come before the reply to that message.
+    pub fn append<'f, Method>(
         mut self,
         call: &Call<Method>,
-        #[cfg(feature = "std")] fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
     ) -> Result<Self>
     where
         Method: Serialize + Debug,
@@ -870,13 +879,13 @@ mod tests {
             write: tracking_write,
         });
 
-        let calls_with_fds: Vec<(GetUser, Vec<std::os::fd::OwnedFd>)> = vec![
+        let calls_with_fds: Vec<(GetUser, Vec<Fd<'_>>)> = vec![
             (GetUser { id: 1 }, vec![send1_r.into()]),
             (GetUser { id: 2 }, vec![send2_r.into()]),
         ];
 
         let replies = conn
-            .chain_from_iter_with_fds::<GetUser, _, _>(calls_with_fds)?
+            .chain_from_iter_with_fds::<GetUser, _, _, _>(calls_with_fds)?
             .send::<User, ApiError>()
             .await?;
 

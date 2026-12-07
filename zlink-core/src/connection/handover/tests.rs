@@ -51,7 +51,7 @@ fn record_round_trip() {
         ))),
         unwritten: b"{\"parameters\":{}}\0{}\0".to_vec(),
         unwritten_fds: [MessageFds {
-            fds: vec![write_d],
+            fds: vec![write_d.into()],
             offset: 18,
             len: 3,
         }]
@@ -79,7 +79,8 @@ fn record_round_trip() {
         .unreceived_fds
         .iter()
         .flat_map(|pending| &pending.fds)
-        .chain(&msg.fds);
+        .map(AsFd::as_fd)
+        .chain(msg.fds.iter().map(AsFd::as_fd));
     for (fd, read) in restored_fds.zip([read_a, read_b, read_c, read_d]) {
         check_pipe(fd, read);
     }
@@ -109,7 +110,7 @@ fn record_is_json() {
         ))),
         unwritten: b"{\"parameters\":{}}\0".to_vec(),
         unwritten_fds: [MessageFds {
-            fds: vec![pipe().1],
+            fds: vec![pipe().1.into()],
             offset: 0,
             len: 18,
         }]
@@ -377,7 +378,7 @@ async fn unreceived_messages_come_first() {
     let (call, fds) = conn.receive_call::<Method>().await.unwrap();
     assert_eq!(call.method(), &Method::C);
     let [fd] = <[_; 1]>::try_from(fds).unwrap();
-    check_pipe(&fd, read_end);
+    check_pipe(fd.as_fd(), read_end);
 }
 
 /// What a connection enqueued but didn't write goes first in the connection that goes on from it,
@@ -387,7 +388,7 @@ async fn unwritten_messages_go_first() {
     let (_, write) = MockSocket::with_responses(&[]).split();
     let mut conn = WriteConnection::new(write, 0);
     let (read_end, write_end) = pipe();
-    conn.enqueue(&Method::A, vec![write_end]).unwrap();
+    conn.enqueue(&Method::A, vec![write_end.into()]).unwrap();
     conn.enqueue(&Method::B, Vec::new()).unwrap();
 
     let (_, unwritten, fds) = conn.into_unwritten();
@@ -406,7 +407,7 @@ async fn unwritten_messages_go_first() {
     let [fd] = fds.as_slice() else {
         panic!("{fds:?}");
     };
-    check_pipe(fd, read_end);
+    check_pipe(fd.as_fd(), read_end);
 }
 
 /// What a flush wrote before it was dropped doesn't go again: the connection that goes on from it
@@ -416,8 +417,8 @@ async fn partly_written_messages_go_on_from_where_they_stopped() {
     let mut conn = WriteConnection::new(MockWriteHalf::new().writing_in_chunks(4), 0);
     let (read_a, write_a) = pipe();
     let (read_b, write_b) = pipe();
-    conn.enqueue(&Method::A, vec![write_a]).unwrap();
-    conn.enqueue(&Method::B, vec![write_b]).unwrap();
+    conn.enqueue(&Method::A, vec![write_a.into()]).unwrap();
+    conn.enqueue(&Method::B, vec![write_b.into()]).unwrap();
     // The first write takes 4 bytes of the first message, with its file descriptor, and the flush
     // is dropped as the second waits for room.
     let mut cx = Context::from_waker(Waker::noop());
@@ -464,7 +465,7 @@ async fn unwritten_messages_with_no_fds_go() {
                 len: 27,
             },
             MessageFds {
-                fds: vec![write_b],
+                fds: vec![write_b.into()],
                 offset: 27,
                 len: 27,
             },
@@ -581,12 +582,12 @@ fn check_written_fd(write: &MockWriteHalf, read: PipeReader) {
     let [fd] = fds.as_slice() else {
         panic!("{fds:?}");
     };
-    check_pipe(fd, read);
+    check_pipe(fd.as_fd(), read);
 }
 
 /// Check that `fd` is of the write end of the pipe that `read` is the read end of.
-fn check_pipe(fd: &OwnedFd, mut read: PipeReader) {
-    let mut write = std::fs::File::from(fd.try_clone().unwrap());
+fn check_pipe(fd: BorrowedFd<'_>, mut read: PipeReader) {
+    let mut write = std::fs::File::from(fd.try_clone_to_owned().unwrap());
     write.write_all(b"x").unwrap();
     drop(write);
     let mut byte = [0];

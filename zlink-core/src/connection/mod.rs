@@ -46,7 +46,8 @@
 //! of band, as `SCM_RIGHTS` ancillary data alongside the bytes of the message. Sockets declare
 //! whether they support this through [`Socket::CAN_TRANSFER_FDS`]. The methods sending messages
 //! take the file descriptors to pass along, and the ones receiving messages return the file
-//! descriptors that came with them.
+//! descriptors that came with them. The file descriptors to send can be owned, shared or borrowed
+//! (see [`Fd`]).
 //!
 //! The Varlink specification doesn't cover file descriptor passing, so zlink follows the convention
 //! systemd's `sd-varlink` established, and interoperates with it. The convention is the model D-Bus
@@ -69,6 +70,7 @@
 //! [`interface`]: macro@crate::interface
 //! [`Interface`]: crate::service::Interface
 //! [`Service`]: crate::service::Service
+//! [`Fd`]: crate::Fd
 //! [`Socket::CAN_TRANSFER_FDS`]: socket::Socket::CAN_TRANSFER_FDS
 
 #[cfg(feature = "std")]
@@ -98,6 +100,8 @@ pub mod socket;
 #[cfg(test)]
 mod tests;
 mod write_connection;
+#[cfg(feature = "std")]
+use crate::Fd;
 use crate::{
     Call, Result,
     reply::{self, Reply},
@@ -220,7 +224,7 @@ where
     pub async fn send_call<Method>(
         &mut self,
         call: &Call<Method>,
-        #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> Result<()>
     where
         Method: Serialize + Debug,
@@ -255,7 +259,7 @@ where
     pub async fn call_method<'r, Method, ReplyParams, ReplyError>(
         &'r mut self,
         call: &Call<Method>,
-        #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> Result<RecvResult<reply::Result<ReplyParams, ReplyError>>>
     where
         Method: Serialize + Debug,
@@ -286,7 +290,7 @@ where
     pub async fn send_reply<ReplyParams>(
         &mut self,
         reply: &Reply<ReplyParams>,
-        #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> Result<()>
     where
         ReplyParams: Serialize + Debug,
@@ -309,7 +313,7 @@ where
     pub async fn send_error<ReplyError>(
         &mut self,
         error: &ReplyError,
-        #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> Result<()>
     where
         ReplyError: Serialize + Debug,
@@ -398,8 +402,8 @@ where
     /// // Chain calls and send them in a batch
     /// # #[cfg(feature = "std")]
     /// let replies = conn
-    ///     .chain_call::<Methods>(&get_user, vec![])?
-    ///     .append(&get_project, vec![])?
+    ///     .chain_call::<Methods>(&get_user, [])?
+    ///     .append(&get_project, [])?
     ///     .send::<User, ApiError>().await?;
     /// # #[cfg(not(feature = "std"))]
     /// # let replies = conn
@@ -464,12 +468,12 @@ where
     ///
     /// // Chain many calls (no upper limit)
     /// # #[cfg(feature = "std")]
-    /// let mut chain = conn.chain_call::<Methods>(&get_user, vec![])?;
+    /// let mut chain = conn.chain_call::<Methods>(&get_user, [])?;
     /// # #[cfg(not(feature = "std"))]
     /// # let mut chain = conn.chain_call::<Methods>(&get_user)?;
     /// # #[cfg(feature = "std")]
     /// for i in 2..100 {
-    ///     chain = chain.append(&Call::new(Methods::GetUser { id: i }), vec![])?;
+    ///     chain = chain.append(&Call::new(Methods::GetUser { id: i }), [])?;
     /// }
     /// # #[cfg(not(feature = "std"))]
     /// # for i in 2..100 {
@@ -506,10 +510,10 @@ where
     ///
     /// Instead of multiple write operations, the chain sends all calls in a single
     /// write operation, reducing context switching and therefore minimizing latency.
-    pub fn chain_call<'c, Method>(
+    pub fn chain_call<'c, 'f, Method>(
         &'c mut self,
         call: &Call<Method>,
-        #[cfg(feature = "std")] fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
     ) -> Result<Chain<'c, S>>
     where
         Method: Serialize + Debug,
@@ -592,7 +596,7 @@ where
         let first: Call<Method> = iter.next().ok_or(crate::Error::EmptyChain)?.into();
 
         #[cfg(feature = "std")]
-        let mut chain = Chain::new(self, &first, alloc::vec::Vec::new())?;
+        let mut chain = Chain::new(self, &first, [])?;
         #[cfg(not(feature = "std"))]
         let mut chain = Chain::new(self, &first)?;
 
@@ -600,7 +604,7 @@ where
             let call: Call<Method> = call.into();
             #[cfg(feature = "std")]
             {
-                chain = chain.append(&call, alloc::vec::Vec::new())?;
+                chain = chain.append(&call, [])?;
             }
             #[cfg(not(feature = "std"))]
             {
@@ -615,11 +619,12 @@ where
     ///
     /// Similar to [`Connection::chain_from_iter`], but allows passing file descriptors with each
     /// call. Each item in the iterator is a tuple of a method type (or [`Call`]) and its
-    /// associated file descriptors.
+    /// associated file descriptors (see [`Fd`]).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyChain`] if the iterator is empty.
+    /// Returns [`Error::EmptyChain`] if the iterator is empty, and fails like
+    /// [`Chain::append`] if a borrowed file descriptor can't be duplicated.
     ///
     /// # Examples
     ///
@@ -627,7 +632,7 @@ where
     /// use zlink_core::Connection;
     /// use serde::{Serialize, Deserialize};
     /// use serde_prefix_all::prefix_all;
-    /// use std::os::fd::OwnedFd;
+    /// use zlink_core::Fd;
     ///
     /// # async fn example() -> zlink_core::Result<()> {
     /// # let mut conn: Connection<zlink_core::connection::socket::impl_for_doc::Socket> = todo!();
@@ -648,13 +653,13 @@ where
     ///     SendFailed { reason: String },
     /// }
     ///
-    /// let calls_with_fds: Vec<(Methods, Vec<OwnedFd>)> = vec![
+    /// let calls_with_fds: Vec<(Methods, Vec<Fd<'_>>)> = vec![
     ///     (Methods::SendFile { name: "file1.txt".into() }, vec![/* fd1 */]),
     ///     (Methods::SendFile { name: "file2.txt".into() }, vec![/* fd2 */]),
     /// ];
     ///
     /// let replies = conn
-    ///     .chain_from_iter_with_fds::<Methods, _, _>(calls_with_fds)?
+    ///     .chain_from_iter_with_fds::<Methods, _, _, _>(calls_with_fds)?
     ///     .send::<FileResult, ApiError>()
     ///     .await?;
     /// # Ok(())
@@ -663,14 +668,15 @@ where
     ///
     /// [`Error::EmptyChain`]: crate::Error::EmptyChain
     #[cfg(feature = "std")]
-    pub fn chain_from_iter_with_fds<'c, Method, MethodCall, MethodCalls>(
+    pub fn chain_from_iter_with_fds<'c, 'f, Method, MethodCall, MethodCalls, Fds>(
         &'c mut self,
         calls: MethodCalls,
     ) -> Result<Chain<'c, S>>
     where
         Method: Serialize + Debug,
         MethodCall: Into<Call<Method>>,
-        MethodCalls: IntoIterator<Item = (MethodCall, alloc::vec::Vec<std::os::fd::OwnedFd>)>,
+        MethodCalls: IntoIterator<Item = (MethodCall, Fds)>,
+        Fds: IntoIterator<Item = Fd<'f>>,
     {
         let mut iter = calls.into_iter();
         let (first, first_fds) = iter.next().ok_or(crate::Error::EmptyChain)?;
@@ -746,7 +752,7 @@ where
     pub(crate) fn enqueue<T>(
         &mut self,
         value: &T,
-        #[cfg(feature = "std")] fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
+        #[cfg(feature = "std")] fds: alloc::vec::Vec<Fd<'_>>,
     ) -> Result<()>
     where
         T: Serialize + ?Sized + Debug,

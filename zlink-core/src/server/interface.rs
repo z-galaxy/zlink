@@ -99,6 +99,7 @@ where
         #[cfg(feature = "std")] fds: alloc::vec::Vec<std::os::fd::OwnedFd>,
     ) -> impl Future<
         Output = HandleResult<
+            'ser,
             Self::ReplyParams<'ser>,
             Self::ReplyStream,
             Self::ReplyError<'ser>,

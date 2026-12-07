@@ -51,6 +51,10 @@ pub use call::Call;
 pub use call::OptionalParams;
 pub mod reply;
 pub use reply::Reply;
+#[cfg(feature = "std")]
+mod fd;
+#[cfg(feature = "std")]
+pub use fd::Fd;
 pub mod names {
     //! Varlink name types and validation.
     //!

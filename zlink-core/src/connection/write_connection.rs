@@ -11,7 +11,7 @@ use super::{BUFFER_SIZE, Call, Reply, socket::WriteHalf};
 use crate::log::debug2format;
 
 #[cfg(feature = "std")]
-use std::os::fd::OwnedFd;
+use crate::Fd;
 
 /// A connection.
 ///
@@ -39,7 +39,7 @@ pub struct WriteConnection<Write: WriteHalf> {
     // receiver ends up with a stale FD. We work around this by keeping sent FDs alive until the
     // read half confirms it has called `recvmsg` for them via `drain_held_fds`.
     #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) held_fds: VecDeque<Vec<OwnedFd>>,
+    pub(super) held_fds: VecDeque<Vec<Fd<'static>>>,
 }
 
 impl<Write: WriteHalf> WriteConnection<Write> {
@@ -92,7 +92,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     pub async fn send_call<Method>(
         &mut self,
         call: &Call<Method>,
-        #[cfg(feature = "std")] fds: Vec<OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> crate::Result<()>
     where
         Method: Serialize + Debug,
@@ -121,7 +121,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     pub async fn send_reply<Params>(
         &mut self,
         reply: &Reply<Params>,
-        #[cfg(feature = "std")] fds: Vec<OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> crate::Result<()>
     where
         Params: Serialize + Debug,
@@ -152,7 +152,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     pub async fn send_error<ReplyError>(
         &mut self,
         error: &ReplyError,
-        #[cfg(feature = "std")] fds: Vec<OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> crate::Result<()>
     where
         ReplyError: Serialize + Debug,
@@ -179,10 +179,10 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     /// batch.
     ///
     /// The `fds` parameter contains file descriptors to send along with the call.
-    pub fn enqueue_call<Method>(
+    pub fn enqueue_call<'f, Method>(
         &mut self,
         call: &Call<Method>,
-        #[cfg(feature = "std")] fds: Vec<OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
     ) -> crate::Result<()>
     where
         Method: Serialize + Debug,
@@ -282,7 +282,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     pub(super) async fn write<T>(
         &mut self,
         value: &T,
-        #[cfg(feature = "std")] fds: Vec<OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'_>>,
     ) -> crate::Result<()>
     where
         T: Serialize + ?Sized + Debug,
@@ -298,14 +298,22 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.flush().await
     }
 
-    pub(super) fn enqueue<T>(
+    pub(super) fn enqueue<'f, T>(
         &mut self,
         value: &T,
-        #[cfg(feature = "std")] fds: Vec<OwnedFd>,
+        #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
     ) -> crate::Result<()>
     where
         T: Serialize + ?Sized + Debug,
     {
+        // The queue owns the file descriptors of its messages, as it can write them after the
+        // borrows of the caller end, such as when a send is cancelled. The borrowed ones are
+        // duplicated before anything of the message is queued, so that a failure queues nothing.
+        #[cfg(feature = "std")]
+        let fds = fds
+            .into_iter()
+            .map(Fd::into_static)
+            .collect::<std::io::Result<Vec<_>>>()?;
         #[cfg(feature = "std")]
         let start_pos = self.pos;
 
@@ -421,7 +429,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
 #[derive(Debug)]
 pub(super) struct MessageFds {
     /// File descriptors to send with this message.
-    pub(super) fds: Vec<OwnedFd>,
+    pub(super) fds: Vec<Fd<'static>>,
     /// Buffer offset where the message starts.
     pub(super) offset: usize,
     /// Length of the message including the null terminator.

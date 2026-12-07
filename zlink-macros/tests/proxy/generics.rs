@@ -84,3 +84,42 @@ async fn where_clause_test() {
     let result = conn.get2(true).await.unwrap().unwrap();
     assert_eq!(result.value, "true");
 }
+
+/// The bounds of a where clause apply to the parameters even if they have lifetimes of their own,
+/// which aren't those of the method.
+#[tokio::test]
+async fn where_clause_with_higher_ranked_bound_test() {
+    use futures_util::{pin_mut, stream::StreamExt};
+    use serde_json::json;
+    use std::{borrow::Cow, fmt::Debug};
+    use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
+
+    #[proxy("org.example.Bounds")]
+    trait BoundsProxy {
+        async fn store<'a, T>(&mut self, value: Cow<'a, T>) -> zlink::Result<Result<(), Error>>
+        where
+            T: Clone + Serialize + for<'de> Deserialize<'de> + Debug;
+    }
+
+    let response = json!({}).to_string();
+    let socket = MockSocket::with_responses(&[&response, &response, &response]);
+    let mut conn = Connection::new(socket);
+
+    conn.store(Cow::<u32>::Owned(42)).await.unwrap().unwrap();
+    let replies = conn
+        .chain_store(Cow::<u32>::Owned(43))
+        .unwrap()
+        .store(Cow::<u32>::Owned(44))
+        .unwrap()
+        .send::<(), Error>()
+        .await
+        .unwrap();
+    pin_mut!(replies);
+    let mut count = 0;
+    while let Some(reply) = replies.next().await {
+        let (reply, _) = reply.unwrap();
+        reply.unwrap();
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}

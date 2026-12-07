@@ -27,12 +27,15 @@ use crate::{
 /// streaming methods never fail should set [`Service::ReplyStreamError`] to [`Infallible`], in
 /// which case the `Err` arm is statically unreachable.
 ///
-/// On `std`, the alias additionally pairs the result with the file descriptors to send. On
-/// `no_std`, it is just the result.
+/// On `std`, the alias additionally pairs the result with the file descriptors to send. Since the
+/// stream outlives the [`Service::handle`] call that returned it, they can't be borrowed from the
+/// service, but they can be shared with it (see [`Fd`]). On `no_std`, it is just the result.
+///
+/// [`Fd`]: crate::Fd
 #[cfg(feature = "std")]
 pub type ReplyStreamItem<Params, Error> = (
     core::result::Result<Reply<Params>, Error>,
-    Vec<std::os::fd::OwnedFd>,
+    Vec<crate::Fd<'static>>,
 );
 /// The item type that a [`Service::ReplyStream`] yields.
 ///
@@ -40,8 +43,9 @@ pub type ReplyStreamItem<Params, Error> = (
 /// streaming methods never fail should set [`Service::ReplyStreamError`] to [`Infallible`], in
 /// which case the `Err` arm is statically unreachable.
 ///
-/// On `std`, the alias additionally pairs the result with the file descriptors to send. On
-/// `no_std`, it is just the result.
+/// On `std`, the alias additionally pairs the result with the file descriptors to send. Since the
+/// stream outlives the [`Service::handle`] call that returned it, they can't be borrowed from the
+/// service, but they can be shared with it. On `no_std`, it is just the result.
 #[cfg(not(feature = "std"))]
 pub type ReplyStreamItem<Params, Error> = core::result::Result<Reply<Params>, Error>;
 
@@ -119,6 +123,7 @@ where
         #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
     ) -> impl Future<
         Output = HandleResult<
+            'ser,
             Self::ReplyParams<'ser>,
             Self::ReplyStream,
             Self::ReplyError<'ser>,
@@ -129,19 +134,21 @@ where
 
 /// The result of a [`Service::handle`] call.
 ///
-/// On `std`, this is a tuple of the method reply and the file descriptors to send with it. On
-/// `no_std`, this is just the method reply.
+/// On `std`, this is a tuple of the method reply and the file descriptors to send with it, which
+/// can borrow from the service for `'f` (see [`Fd`]). On `no_std`, this is just the method reply.
+///
+/// [`Fd`]: crate::Fd
 #[cfg(feature = "std")]
-pub type HandleResult<Params, ReplyStream, ReplyError, Upgrade = ()> = (
+pub type HandleResult<'f, Params, ReplyStream, ReplyError, Upgrade = ()> = (
     MethodReply<Params, ReplyStream, ReplyError, Upgrade>,
-    Vec<std::os::fd::OwnedFd>,
+    Vec<crate::Fd<'f>>,
 );
 /// The result of a [`Service::handle`] call.
 ///
-/// On `std`, this is a tuple of the method reply and the file descriptors to send with it. On
-/// `no_std`, this is just the method reply.
+/// On `std`, this is a tuple of the method reply and the file descriptors to send with it, which
+/// can borrow from the service for `'f`. On `no_std`, this is just the method reply.
 #[cfg(not(feature = "std"))]
-pub type HandleResult<Params, ReplyStream, ReplyError, Upgrade = ()> =
+pub type HandleResult<'f, Params, ReplyStream, ReplyError, Upgrade = ()> =
     MethodReply<Params, ReplyStream, ReplyError, Upgrade>;
 
 /// A service method call reply.

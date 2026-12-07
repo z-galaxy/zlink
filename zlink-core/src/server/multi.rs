@@ -1522,7 +1522,7 @@ mod tests {
             method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>> {
+        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>> {
             let reply = match method.method() {
                 RecordMethod::Record { name } => {
                     self.0.borrow_mut().push(name.clone());
@@ -1619,7 +1619,7 @@ mod tests {
             method: &'ser Call<Self::MethodCall<'_>>,
             _peer_info: PeerInfo<'_, MockSocket>,
             #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<(), Self::ReplyStream, varlink_service::Error<'ser>, Kept> {
+        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, Kept> {
             let gate = &self.0;
             let reply = match method.method() {
                 GateMethod::Wait => {

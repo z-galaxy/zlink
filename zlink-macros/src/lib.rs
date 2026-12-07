@@ -1040,8 +1040,11 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 ///
 /// ## Sending File Descriptors
 ///
-/// Use `#[zlink(fds)]` on a parameter of type `Vec<OwnedFd>` to send file descriptors with the
-/// method call. Only one FD parameter is allowed per method.
+/// Use `#[zlink(fds)]` on a parameter to send file descriptors with the method call. Its type can
+/// be any collection (`IntoIterator`) of things that convert into `zlink::Fd`: owned
+/// file descriptors (`Vec<OwnedFd>`), shared ones (`Vec<Arc<File>>`), borrowed ones
+/// (`[BorrowedFd<'_>; 2]`), or a mix of them (`Vec<Fd<'_>>`). Only one FD parameter is allowed per
+/// method.
 ///
 /// ## Receiving File Descriptors
 ///
@@ -1060,18 +1063,18 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// use zlink::proxy;
 /// use serde::{Deserialize, Serialize};
-/// use std::os::fd::OwnedFd;
+/// use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 ///
 /// #[proxy("org.example.FileService")]
 /// trait FileServiceProxy {
-///     // Send file descriptors to the service
-///     // The stdin/stdout parameters are indexes into the FDs vector
+///     // Send file descriptors to the service, borrowed, so the caller keeps them
+///     // The stdin/stdout parameters are indexes into the FDs array
 ///     async fn spawn_process(
 ///         &mut self,
 ///         command: String,
 ///         stdin_fd: u32,
 ///         stdout_fd: u32,
-///         #[zlink(fds)] fds: Vec<OwnedFd>,
+///         #[zlink(fds)] fds: [BorrowedFd<'_>; 2],
 ///     ) -> zlink::Result<Result<ProcessInfo, FileError>>;
 ///
 ///     // Receive file descriptors from the service
@@ -1121,7 +1124,7 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// # let send_response = r#"{"parameters":{"pid":1234}}"#;
 /// # let send_socket = MockSocket::with_responses(&[send_response]);
 /// # let mut send_conn = zlink::Connection::new(send_socket);
-/// let fds = vec![stdin_pipe.into(), stdout_pipe.into()];
+/// let fds = [stdin_pipe.as_fd(), stdout_pipe.as_fd()];
 /// // Parameters reference FD indexes: stdin_fd=0, stdout_fd=1
 /// let result = send_conn.spawn_process("/bin/cat".to_string(), 0, 1, fds).await?;
 /// let process_info = result?;
@@ -1663,11 +1666,17 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// A method receives the file descriptors that a call comes with through a parameter marked with
 /// `#[zlink(fds)]`, of type `Vec<OwnedFd>`, which isn't a parameter of the method on the wire. A
 /// method marked with `#[zlink(return_fds)]` returns the file descriptors to send along with its
-/// reply, as `(Reply, Vec<OwnedFd>)`, where `Reply` can also be a `Result`:
+/// reply, as `(Reply, FDs)`, where `Reply` can also be a `Result`, and `FDs` any collection
+/// (`IntoIterator`) of things that convert into `zlink::Fd`. So the file descriptors
+/// can be owned (`Vec<OwnedFd>`), shared (`Vec<Arc<File>>`), or borrowed (`[BorrowedFd<'_>; 1]`)
+/// from the interface or the [state](#shared-state) of the service, which keeps them open:
 ///
 /// ```rust
 /// use serde::Serialize;
-/// use std::{fs::File, os::fd::OwnedFd};
+/// use std::{
+///     fs::File,
+///     os::fd::{AsFd, BorrowedFd, OwnedFd},
+/// };
 /// use zlink::{interface, introspect};
 ///
 /// #[derive(Debug, Serialize, introspect::Type)]
@@ -1675,10 +1684,18 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///     count: u32,
 /// }
 ///
-/// struct Files;
+/// struct Files {
+///     log: File,
+/// }
 ///
 /// #[interface("org.example.files")]
 /// impl Files {
+///     /// The log, which stays open.
+///     #[zlink(return_fds)]
+///     async fn log(&self) -> (Opened, [BorrowedFd<'_>; 1]) {
+///         (Opened { count: 1 }, [self.log.as_fd()])
+///     }
+///
 ///     /// Opens a file for each of the paths, in their order.
 ///     #[zlink(return_fds)]
 ///     async fn open(&self, paths: Vec<String>) -> (Opened, Vec<OwnedFd>) {
@@ -1705,8 +1722,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// - Take `more: bool` as the first parameter after `self`. This receives the value of the call's
 ///   `more` flag, allowing the method to behave differently when the client only wants a single
 ///   reply.
-/// - Return `impl Stream<Item = Reply<T>>` (or `impl Stream<Item = (Reply<T>, Vec<OwnedFd>)>` when
-///   combined with `#[zlink(return_fds)]`). A concrete stream type is also accepted; in that case
+/// - Return `impl Stream<Item = Reply<T>>` (or `impl Stream<Item = (Reply<T>, FDs)>` when combined
+///   with `#[zlink(return_fds)]`, where the file descriptors can't be borrowed, since the stream
+///   outlives `&self`, but can be shared). A concrete stream type is also accepted; in that case
 ///   the macro infers `Reply<T>` from the type's first generic parameter.
 /// - Set `Reply::set_continues(Some(true))` on every intermediate item and `Some(false)` on the
 ///   final one so that the client knows when the stream ends.
@@ -1717,8 +1735,8 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// ## Returning Method Errors From Streams
 ///
 /// Streaming methods can also opt in to emitting Varlink error replies as stream items. To do so,
-/// return a stream whose item is `Result<Reply<T>, E>` (or `(Result<Reply<T>, E>, Vec<OwnedFd>)`
-/// for `#[zlink(return_fds)]`). When the stream yields `Err(e)`, the server sends an error reply
+/// return a stream whose item is `Result<Reply<T>, E>` (or `(Result<Reply<T>, E>, FDs)` for
+/// `#[zlink(return_fds)]`). When the stream yields `Err(e)`, the server sends an error reply
 /// to the client. The error type `E` must implement `serde::Serialize` and `Debug`, just like for
 /// non-streaming methods, and (because the stream outlives `&self`) cannot borrow from the
 /// interface. Different streaming methods may use different error types; the macro combines them

@@ -20,6 +20,8 @@ mod fd_passing;
 mod handle;
 #[path = "interface/introspection.rs"]
 mod introspection;
+#[path = "interface/kept_fds.rs"]
+mod kept_fds;
 #[path = "interface/metadata.rs"]
 mod metadata;
 #[path = "interface/multiple_interfaces.rs"]
