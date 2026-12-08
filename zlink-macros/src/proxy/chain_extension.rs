@@ -5,10 +5,13 @@ use syn::{Error, FnArg, Pat};
 use super::{
     types::{ArgInfo, MethodAttrs},
     utils::{
-        ParamAttrs, convert_to_single_lifetime, parse_return_type, resolve_serialized_name,
-        snake_case_to_pascal_case, type_contains_lifetime,
+        ParamAttrs, convert_to_single_lifetime, parse_return_type,
+        predicate_without_removed_lifetimes, removed_lifetimes, resolve_serialized_name,
+        snake_case_to_pascal_case, type_contains_lifetime, without_removed_lifetimes,
     },
 };
+#[cfg(feature = "std")]
+use crate::utils::convert_fds;
 
 pub(super) fn generate_chain_extension_method(
     method: &mut syn::TraitItemFn,
@@ -66,7 +69,7 @@ pub(super) fn generate_chain_extension_method(
     #[cfg(feature = "std")]
     let fds_init = if let Some(fd_param) = fds_params.first() {
         let fd_name = fd_param.name;
-        quote! { #fd_name }
+        convert_fds(quote! { #fd_name }, crate_path)
     } else {
         quote! { ::std::vec::Vec::new() }
     };
@@ -75,6 +78,17 @@ pub(super) fn generate_chain_extension_method(
     let generics = build_method_generics(
         &method_generic_params,
         has_any_lifetime,
+        has_explicit_lifetimes,
+    );
+    // The struct of the regular parameters, which the FD parameter isn't part of, has only the
+    // lifetimes that they use.
+    let removed_lifetimes = removed_lifetimes(&method_generic_params, &arg_infos);
+    let struct_generic_params =
+        without_removed_lifetimes(&method_generic_params, &removed_lifetimes);
+    let struct_has_lifetime = regular_params.iter().any(|info| info.has_lifetime);
+    let struct_generics = build_method_generics(
+        &struct_generic_params,
+        struct_has_lifetime,
         has_explicit_lifetimes,
     );
 
@@ -127,9 +141,13 @@ pub(super) fn generate_chain_extension_method(
             all_param_fields,
             regular_param_fields,
             arg_names,
-            &method_generic_params,
+            StructGenerics {
+                generics: struct_generics,
+                params: &struct_generic_params,
+                has_lifetime: struct_has_lifetime,
+                removed_lifetimes: &removed_lifetimes,
+            },
             &method_where_clause,
-            has_any_lifetime,
             has_explicit_lifetimes,
             method_attrs.is_oneway,
             #[cfg(feature = "std")]
@@ -287,9 +305,8 @@ fn generate_with_params_method(
     all_param_fields: Vec<TokenStream>,
     regular_param_fields: Vec<TokenStream>,
     arg_names: Vec<&syn::Ident>,
-    method_generic_params: &syn::punctuated::Punctuated<syn::GenericParam, syn::Token![,]>,
+    struct_generics: StructGenerics<'_>,
     method_where_clause: &Option<syn::WhereClause>,
-    has_any_lifetime: bool,
     has_explicit_lifetimes: bool,
     is_oneway: bool,
     #[cfg(feature = "std")] fds_init: TokenStream,
@@ -324,13 +341,18 @@ fn generate_with_params_method(
 
     // Build generics without bounds for usage in type paths
     let struct_generics_without_bounds = build_struct_generics_without_bounds(
-        method_generic_params,
-        has_any_lifetime,
+        struct_generics.params,
+        struct_generics.has_lifetime,
         has_explicit_lifetimes,
     );
 
     // Build struct where clause adding Serialize and Debug bounds for generic parameters
-    let struct_where = build_struct_where_clause(method_generic_params, method_where_clause);
+    let struct_where = build_struct_where_clause(
+        struct_generics.params,
+        method_where_clause,
+        struct_generics.removed_lifetimes,
+    );
+    let params_struct_generics = struct_generics.generics;
 
     #[cfg(feature = "std")]
     let append_args = quote! { &call, #fds_init };
@@ -340,7 +362,7 @@ fn generate_with_params_method(
     let method_call_expr = quote! {
         {
             #[derive(::serde::Serialize, ::core::fmt::Debug)]
-            struct #params_struct_name #generics
+            struct #params_struct_name #params_struct_generics
             #struct_where
             {
                 #(#regular_param_fields,)*
@@ -423,6 +445,7 @@ fn build_struct_generics_without_bounds(
 fn build_struct_where_clause(
     method_generic_params: &syn::punctuated::Punctuated<syn::GenericParam, syn::Token![,]>,
     method_where_clause: &Option<syn::WhereClause>,
+    removed_lifetimes: &std::collections::HashSet<String>,
 ) -> Option<syn::WhereClause> {
     let mut predicates = syn::punctuated::Punctuated::<syn::WherePredicate, syn::Token![,]>::new();
 
@@ -435,10 +458,15 @@ fn build_struct_where_clause(
         }
     }
 
-    // Add existing method where clause predicates
+    // Add existing method where clause predicates, without what names lifetimes that the struct
+    // doesn't have.
     if let Some(method_where) = method_where_clause {
         for predicate in &method_where.predicates {
-            predicates.push(predicate.clone());
+            if let Some(predicate) =
+                predicate_without_removed_lifetimes(predicate, removed_lifetimes)
+            {
+                predicates.push(predicate);
+            }
         }
     }
 
@@ -450,4 +478,16 @@ fn build_struct_where_clause(
             predicates,
         })
     }
+}
+
+/// The generics of the struct that holds the regular parameters of a method.
+struct StructGenerics<'a> {
+    /// The generics to declare the struct with.
+    generics: TokenStream,
+    /// The generic parameters of the method that the struct has.
+    params: &'a syn::punctuated::Punctuated<syn::GenericParam, syn::Token![,]>,
+    /// Whether the regular parameters have lifetimes.
+    has_lifetime: bool,
+    /// The names of the lifetimes of the method that the struct doesn't have.
+    removed_lifetimes: &'a std::collections::HashSet<String>,
 }

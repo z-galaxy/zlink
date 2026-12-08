@@ -441,6 +441,51 @@ A client can monitor the drive condition with:
 varlinkctl call --more /run/org.example.ftl org.example.ftl.GetDriveCondition '{}'
 ```
 
+## Passing file descriptors
+
+Over Unix domain sockets, messages can carry file descriptors alongside their JSON. A method
+receives those of the call through a parameter marked with `#[zlink(fds)]`, a `Vec<OwnedFd>`, and a
+method marked with `#[zlink(return_fds)]` returns the ones to send along with its reply, next to the
+reply in a tuple. Since the Varlink IDL has no type for file descriptors, the convention is for the
+parameters to refer to them by their index in the list.
+
+A method can return file descriptors that it owns, such as a `Vec<OwnedFd>`, which zlink closes once
+it has sent them, or ones that the service keeps, borrowed from the interface or from the service's
+state:
+
+```rust,noplayground
+use std::{
+    fs::File,
+    os::fd::{AsFd, BorrowedFd},
+};
+use zlink::interface;
+# #[derive(Debug, serde::Serialize, serde::Deserialize, zlink::introspect::Type)]
+# struct Region { fd: u32 }
+
+struct Memory {
+    /// The memory that the service shares with its clients.
+    region: File,
+}
+
+#[interface("org.zlink.Memory")]
+impl Memory {
+    /// The memory to map, as the file descriptor at the index `fd`.
+    #[zlink(return_fds)]
+    async fn map(&self) -> (Region, [BorrowedFd<'_>; 1]) {
+        (Region { fd: 0 }, [self.region.as_fd()])
+    }
+}
+# #[derive(zlink::Service)]
+# struct MemoryService(Memory);
+```
+
+zlink sends a duplicate of a borrowed file descriptor, which it makes as it queues the reply. To
+send one without duplicating it, share it instead: keep the file in an `Arc`, and return clones of
+the `Arc`, such as a `Vec<Arc<File>>`, which zlink holds until it has sent them. That's also how
+the replies of a [streaming method](#streaming-methods) send file descriptors that the service
+keeps, since the stream can't borrow from the interface. [`Fd`] describes the kinds of file
+descriptors that can be sent.
+
 ## Upgrading connections
 
 Some calls are better served by a protocol other than JSON messages, for example to stream large
@@ -671,3 +716,4 @@ and answering the calls of `org.varlink.service` itself.
 [rustc-100013]: https://github.com/rust-lang/rust/issues/100013
 [`LocalSet`]: https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html
 [`LocalRuntime`]: https://docs.rs/tokio/latest/tokio/runtime/struct.LocalRuntime.html
+[`Fd`]: https://docs.rs/zlink/latest/zlink/struct.Fd.html

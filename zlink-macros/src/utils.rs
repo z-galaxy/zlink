@@ -1,6 +1,6 @@
-#[cfg(feature = "introspection")]
+#[cfg(any(feature = "introspection", feature = "proxy"))]
 use proc_macro2::TokenStream as TokenStream2;
-#[cfg(feature = "introspection")]
+#[cfg(any(feature = "introspection", feature = "proxy"))]
 use quote::quote;
 use syn::{Attribute, Type};
 #[cfg(feature = "introspection")]
@@ -42,6 +42,27 @@ pub(crate) fn parse_crate_path(attrs: &[Attribute]) -> Result<TokenStream2, Erro
     }
     // Default to ::zlink
     Ok(quote! { ::zlink })
+}
+
+/// The expression that collects the file descriptors in `fds`, any collection of anything that
+/// converts into `Fd`, into the `Vec<Fd>` that a `HandleResult` or a `ReplyStreamItem` carries.
+#[cfg(feature = "service")]
+pub(crate) fn collect_fds(fds: TokenStream2, crate_path: &TokenStream2) -> TokenStream2 {
+    let fds = convert_fds(fds, crate_path);
+
+    quote! { ::core::iter::Iterator::collect::<::std::vec::Vec<_>>(#fds) }
+}
+
+/// The expression that converts the file descriptors in `fds`, any collection of anything that
+/// converts into `Fd`, into the iterator of `Fd`s that the methods that send file descriptors take.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn convert_fds(fds: TokenStream2, crate_path: &TokenStream2) -> TokenStream2 {
+    quote! {
+        ::core::iter::Iterator::map(
+            ::core::iter::IntoIterator::into_iter(#fds),
+            #crate_path::Fd::from,
+        )
+    }
 }
 
 /// Consume an unknown `#[zlink(..)]` key's payload so the surrounding walk can continue.

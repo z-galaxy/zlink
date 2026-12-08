@@ -7,10 +7,11 @@ use super::{
     types::{ArgInfo, MethodAttrs},
     utils::{
         ParamAttrs, collect_used_type_params, convert_to_single_lifetime, parse_return_type,
-        resolve_serialized_name, type_contains_lifetime,
+        predicate_without_removed_lifetimes, removed_lifetimes, resolve_serialized_name,
+        type_contains_lifetime, without_removed_lifetimes,
     },
 };
-use crate::utils::is_option_type;
+use crate::utils::{convert_fds, is_option_type};
 
 pub(super) fn generate_method_impl(
     method: &mut syn::TraitItemFn,
@@ -32,8 +33,11 @@ pub(super) fn generate_method_impl(
     let arg_infos =
         parse_method_arguments(method, has_explicit_lifetimes, param_attrs_map, rename_all)?;
 
-    // Extract the data we need from the processed arguments
-    let has_any_lifetime = arg_infos.iter().any(|info| info.has_lifetime);
+    // Whether the regular parameters have lifetimes: the struct that holds them, which the FD
+    // parameter isn't part of, needs those alone.
+    let has_any_lifetime = arg_infos
+        .iter()
+        .any(|info| !info.is_fds && info.has_lifetime);
 
     // Check for incompatible attributes
     if method_attrs.is_streaming && method_attrs.is_oneway {
@@ -114,6 +118,7 @@ pub(super) fn generate_method_impl(
         trait_generics,
         has_any_lifetime,
         has_explicit_lifetimes,
+        crate_path,
     );
     #[cfg(not(feature = "std"))]
     let (params_struct_def, params_init, _fds_init) = generate_method_params(
@@ -122,6 +127,7 @@ pub(super) fn generate_method_impl(
         trait_generics,
         has_any_lifetime,
         has_explicit_lifetimes,
+        crate_path,
     );
 
     // Common method call setup
@@ -268,6 +274,7 @@ fn generate_method_params(
     trait_generics: &syn::Generics,
     has_any_lifetime: bool,
     has_explicit_lifetimes: bool,
+    crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream, TokenStream) {
     // Find FD parameters
     let fds_params: Vec<_> = arg_infos.iter().filter(|info| info.is_fds).collect();
@@ -275,7 +282,7 @@ fn generate_method_params(
     // Generate FD initialization
     let fds_init = if let Some(fd_param) = fds_params.first() {
         let fd_name = fd_param.name;
-        quote! { #fd_name }
+        convert_fds(quote! { #fd_name }, crate_path)
     } else {
         quote! { ::std::vec::Vec::new() }
     };
@@ -289,13 +296,19 @@ fn generate_method_params(
         for info in arg_infos.iter().filter(|info| !info.is_fds) {
             collect_used_type_params(&info.ty_for_params, &mut used_type_params);
         }
+        // And which lifetimes of the trait and the method they don't use, which the struct can't
+        // have.
+        let removed_lifetimes = removed_lifetimes(
+            trait_generics.params.iter().chain(&method_generics.params),
+            arg_infos,
+        );
 
         // Include only used trait generics and method generics for Params struct (without bounds)
         let mut combined_generics: Punctuated<syn::GenericParam, syn::Token![,]> =
             Punctuated::new();
 
         // Add trait generics that are actually used (without bounds)
-        for param in &trait_generics.params {
+        for param in &without_removed_lifetimes(&trait_generics.params, &removed_lifetimes) {
             match param {
                 syn::GenericParam::Type(type_param) => {
                     if used_type_params.contains(&type_param.ident.to_string()) {
@@ -309,7 +322,7 @@ fn generate_method_params(
         }
 
         // Add method generics that are actually used (without bounds)
-        for param in &method_generics.params {
+        for param in &without_removed_lifetimes(&method_generics.params, &removed_lifetimes) {
             match param {
                 syn::GenericParam::Type(type_param) => {
                     if used_type_params.contains(&type_param.ident.to_string()) {
@@ -365,7 +378,8 @@ fn generate_method_params(
             .collect();
 
         // Add where clause with bounds from method's where clause for used type parameters
-        let params_where_clause = build_params_where_clause(method_generics, &used_type_params);
+        let params_where_clause =
+            build_params_where_clause(method_generics, &used_type_params, &removed_lifetimes);
 
         let struct_def = quote! {
             #[derive(::serde::Serialize, ::core::fmt::Debug)]
@@ -405,6 +419,7 @@ fn generate_method_params(
 fn build_params_where_clause(
     method_generics: &syn::Generics,
     used_type_params: &HashSet<String>,
+    removed_lifetimes: &HashSet<String>,
 ) -> Option<syn::WhereClause> {
     match &method_generics.where_clause {
         None => None,
@@ -422,8 +437,11 @@ fn build_params_where_clause(
                     continue;
                 }
                 let type_name = &type_path.path.segments[0].ident;
-                if used_type_params.contains(&type_name.to_string()) {
-                    where_predicates.push(predicate.clone());
+                if used_type_params.contains(&type_name.to_string())
+                    && let Some(predicate) =
+                        predicate_without_removed_lifetimes(predicate, removed_lifetimes)
+                {
+                    where_predicates.push(predicate);
                 }
             }
 

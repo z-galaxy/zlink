@@ -158,7 +158,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let call = Call::new(ResolveMethods::ResolveHostname { name: "systemd.io" });
     let (reply, _fds): (reply::Result<ResolveHostnameReply, ResolveError>, _) =
-        conn.call_method(&call, vec![]).await?;
+        conn.call_method(&call, []).await?;
 
     match reply {
         Ok(reply) => println!("resolved: {:?}", reply.parameters()),
@@ -175,9 +175,10 @@ A few things to note here:
   type. The result is a nested `Result`: the outer `zlink::Result` covers connection-level problems
   (I/O errors, protocol violations, etc. — anything that isn't an answer from the service) while
   the inner `reply::Result<Params, Error>` distinguishes a successful reply from a method error.
-* The second argument to `send_call`/`call_method` is a `Vec<OwnedFd>` of file descriptors to pass
-  along with the call — an empty vector in the common case. Similarly, received messages come back
-  paired with any file descriptors that accompanied them; hence the `(reply, _fds)` tuple.
+* The second argument to `send_call`/`call_method` is the file descriptors to pass along with the
+  call, in any collection, such as an array or a `Vec` — an empty array in the common case. They
+  can be owned, borrowed or shared (see [`Fd`]). Similarly, received messages come back paired
+  with any file descriptors that accompanied them; hence the `(reply, _fds)` tuple.
 * The reply types can *borrow* from the connection's internal read buffer (note the lifetime
   relationship in `receive_reply<'r, ...>`) — deserialization can be zero-copy. Using `&str` fields
   instead of `String` in your reply types avoids allocations entirely.
@@ -229,3 +230,4 @@ convenient, type-safe client proxies.
 [`serde_prefix_all`]: https://crates.io/crates/serde_prefix_all
 [zruntime]: https://github.com/z-galaxy/zruntime
 [`zlink::zruntime::block_on`]: https://docs.rs/zlink/latest/zlink/zruntime/fn.block_on.html
+[`Fd`]: https://docs.rs/zlink/latest/zlink/struct.Fd.html

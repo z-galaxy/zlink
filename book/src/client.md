@@ -195,10 +195,14 @@ request/response traffic. Connections are cheap — this is the Varlink way. ✨
 - `#[zlink(oneway)]`: fire-and-forget; the method must return `zlink::Result<()>` since there is no
   reply at all.
 - `#[zlink(rename = "...")]` on a parameter: customize the wire name of that parameter.
-- `#[zlink(fds)]` on a `Vec<OwnedFd>` parameter: pass file descriptors along with the call.
-  `#[zlink(return_fds)]` on the method makes it also return the descriptors that came with the
-  reply. As on D-Bus, the convention is for the JSON parameters to carry *indexes* into the
-  descriptor array.
+- `#[zlink(fds)]` on a parameter: pass file descriptors along with the call. They can be owned,
+  borrowed or shared, so the caller can keep them: the parameter can be any collection of
+  [`Fd`]s, or of what converts into one, such as `Vec<OwnedFd>`, `[BorrowedFd<'_>; _]` or
+  `Vec<Arc<File>>`. `#[zlink(return_fds)]` on the method makes it also return the descriptors
+  that came with the reply, as a `Vec<OwnedFd>`: whether the service sent them owned, borrowed
+  or shared, the caller receives file descriptors of its own, which it closes by dropping them.
+  As on D-Bus, the convention is for the JSON parameters to carry *indexes* into the descriptor
+  array.
 - `#[zlink(upgrade)]`: ask for the connection to be upgraded to another protocol. See
   [Upgrading connections](service.html#upgrading-connections).
 - Methods can be generic over their parameter types, with the usual `Serialize` bounds.
@@ -218,3 +222,4 @@ can generate the trait, types, and error enums for you.
 [`varlinkctl`]: https://www.freedesktop.org/software/systemd/man/latest/varlinkctl.html
 [`StreamExt::boxed`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed
 [`StreamExt::boxed_local`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed_local
+[`Fd`]: https://docs.rs/zlink/latest/zlink/struct.Fd.html

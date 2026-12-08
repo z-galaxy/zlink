@@ -5,6 +5,8 @@
 
 #[path = "proxy/basic.rs"]
 mod basic;
+#[path = "proxy/borrowed_fds.rs"]
+mod borrowed_fds;
 #[path = "proxy/complex_lifetimes.rs"]
 mod complex_lifetimes;
 #[path = "proxy/fd_passing.rs"]

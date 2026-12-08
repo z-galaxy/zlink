@@ -11,7 +11,10 @@ use super::{
     method::MethodInfo,
     types::ParamInfo,
 };
-use crate::{naming, utils::convert_type_lifetimes};
+use crate::{
+    naming,
+    utils::{collect_fds, convert_type_lifetimes},
+};
 
 /// Context for generating the `handle` method body.
 struct HandleBodyContext<'a> {
@@ -324,6 +327,7 @@ pub(super) fn generate_trait_impls(
                     __zlink_peer_info: #crate_path::connection::PeerInfo<'_, #socket_ty>,
                     #handle_fds_param
                 ) -> #crate_path::service::HandleResult<
+                    '__zlink_ser,
                     Self::ReplyParams<'__zlink_ser>,
                     Self::ReplyStream,
                     Self::ReplyError<'__zlink_ser>,
@@ -358,6 +362,7 @@ pub(super) fn generate_trait_impls(
                     __zlink_peer_info: #crate_path::connection::PeerInfo<'_, #socket_ty>,
                     #handle_fds_param
                 ) -> #crate_path::service::HandleResult<
+                    '__zlink_ser,
                     Self::ReplyParams<'__zlink_ser>,
                     Self::ReplyStream,
                     Self::ReplyError<'__zlink_ser>,
@@ -872,15 +877,19 @@ fn build_stream_map_body(
 /// item shape (`ReplyStreamItem<P, E>`).
 ///
 /// On `std`:
-///   * `return_fds` → `|(__r, __fds)| (#map_body, __fds)`
+///   * `return_fds` → `|(__r, __fds)| (#map_body, __fds)`, with `__fds` collected into `Fd`s
 ///   * otherwise    → `|__r| (#map_body, Vec::new())`
 ///
 /// On `no_std`: `|__r| #map_body` (no FDs).
-fn build_stream_item_map_closure(map_body: &TokenStream, return_fds: bool) -> TokenStream {
+fn build_stream_item_map_closure(
+    map_body: &TokenStream,
+    return_fds: bool,
+    crate_path: &TokenStream,
+) -> TokenStream {
     #[cfg(feature = "std")]
     {
         let fds_expr = if return_fds {
-            quote! { __fds }
+            collect_fds(quote! { __fds }, crate_path)
         } else {
             quote! { ::std::vec::Vec::new() }
         };
@@ -898,7 +907,7 @@ fn build_stream_item_map_closure(map_body: &TokenStream, return_fds: bool) -> To
     }
     #[cfg(not(feature = "std"))]
     {
-        let _ = return_fds;
+        let _ = (return_fds, crate_path);
         quote! { |__r| { #map_body } }
     }
 }
@@ -939,8 +948,8 @@ fn generate_reply_stream_enum(
     // Generate poll_next match arms. The user method's stream might yield:
     //   * `Reply<T>`                                       — wrap in `Ok(...)`
     //   * `Result<Reply<T>, E>`                             — convert error via `Into`
-    //   * `(Reply<T>, Vec<OwnedFd>)`        (return_fds)    — wrap in `Ok(...)` (with FDs)
-    //   * `(Result<Reply<T>, E>, Vec<OwnedFd>)` (return_fds + error)
+    //   * `(Reply<T>, FDs)`                 (return_fds)    — wrap in `Ok(...)` (with FDs)
+    //   * `(Result<Reply<T>, E>, FDs)`      (return_fds + error)
     //
     // The trait's stream item shape is built by `build_stream_map_body` /
     // `build_stream_item_map_closure`.
@@ -961,7 +970,7 @@ fn generate_reply_stream_enum(
                 reply_stream_error_ty,
                 crate_path,
             );
-            let item_map = build_stream_item_map_closure(&map_body, method.return_fds);
+            let item_map = build_stream_item_map_closure(&map_body, method.return_fds, crate_path);
             quote! {
                 #projection_name::#variant_name { stream } => {
                     stream.poll_next(cx).map(|__opt| __opt.map(#item_map))
@@ -1565,6 +1574,9 @@ fn generate_user_methods_match(
             }
         };
 
+        // The file descriptors that the method returns, if any, as a `HandleResult` carries them.
+        let out_fds = collect_fds(quote! { __out_fds }, crate_path);
+
         // Build the return expression based on method type.
         // Each branch must produce a `HandleResult`, not a raw `MethodReply`.
         let return_expr = if method.is_streaming {
@@ -1594,7 +1606,8 @@ fn generate_user_methods_match(
                     reply_stream_error_ty,
                     crate_path,
                 );
-                let item_map = build_stream_item_map_closure(&map_body, method.return_fds);
+                let item_map =
+                    build_stream_item_map_closure(&map_body, method.return_fds, crate_path);
 
                 quote! {
                     let __stream = #method_call;
@@ -1621,7 +1634,7 @@ fn generate_user_methods_match(
             };
             wrap_handle_result_no_fds(streaming_reply)
         } else if method.return_fds && method.returns_result {
-            // return_fds + (Result<T, E>, Vec<OwnedFd>).
+            // return_fds + (Result<T, E>, FDs).
             // FDs are available on both Ok and Err arms.
             let error_variant = method.error_type.as_ref().map(|err_ty| {
                 let type_str = err_ty.to_token_stream().to_string();
@@ -1636,7 +1649,7 @@ fn generate_user_methods_match(
             let err_reply = quote! {
                 #crate_path::service::MethodReply::Error(#error_convert)
             };
-            let err_arm = wrap_handle_result_with_fds(err_reply, quote! { __out_fds });
+            let err_arm = wrap_handle_result_with_fds(err_reply, out_fds.clone());
 
             if let Some(ref return_type) = method.return_type {
                 let type_str = return_type.to_token_stream().to_string();
@@ -1648,7 +1661,7 @@ fn generate_user_methods_match(
                         #reply_params_name::#reply_variant_name(__ok)
                     ))
                 };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, quote! { __out_fds });
+                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
                 quote! {
                     let (__result, __out_fds) = #method_call;
                     match __result {
@@ -1661,11 +1674,11 @@ fn generate_user_methods_match(
                     }
                 }
             } else {
-                // (Result<(), E>, Vec<OwnedFd>).
+                // (Result<(), E>, FDs).
                 let ok_reply = quote! {
                     #crate_path::service::MethodReply::Single(None)
                 };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, quote! { __out_fds });
+                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
                 quote! {
                     let (__result, __out_fds) = #method_call;
                     match __result {
@@ -1679,7 +1692,7 @@ fn generate_user_methods_match(
                 }
             }
         } else if method.return_fds {
-            // return_fds without Result: (T, Vec<OwnedFd>).
+            // return_fds without Result: (T, FDs).
             if let Some(ref return_type) = method.return_type {
                 let type_str = return_type.to_token_stream().to_string();
                 let variant_idx = type_to_variant.get(&type_str).copied().unwrap_or(0);
@@ -1690,17 +1703,17 @@ fn generate_user_methods_match(
                         #reply_params_name::#reply_variant_name(__ok)
                     ))
                 };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, quote! { __out_fds });
+                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
                 quote! {
                     let (__ok, __out_fds) = #method_call;
                     #ok_arm
                 }
             } else {
-                // ((), Vec<OwnedFd>).
+                // ((), FDs).
                 let ok_reply = quote! {
                     #crate_path::service::MethodReply::Single(None)
                 };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, quote! { __out_fds });
+                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
                 quote! {
                     let ((), __out_fds) = #method_call;
                     #ok_arm

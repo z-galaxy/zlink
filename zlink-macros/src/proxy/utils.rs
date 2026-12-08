@@ -1,11 +1,14 @@
+use super::types::ArgInfo;
 use crate::{
     naming::{self, Grammar, NameSource, RenameAll},
     utils::*,
 };
+use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use std::collections::HashSet;
 use syn::{
-    Attribute, Error, Expr, GenericArgument, Ident, Lit, LitStr, Meta, PathArguments, ReturnType,
-    Type, punctuated::Punctuated,
+    Attribute, Error, Expr, GenericArgument, GenericParam, Ident, Lit, LitStr, Meta, PathArguments,
+    ReturnType, Type, WherePredicate, punctuated::Punctuated,
 };
 
 /// Convert snake_case to PascalCase.
@@ -96,6 +99,159 @@ pub(super) fn collect_used_type_params(ty: &Type, used: &mut HashSet<String>) {
         Type::Paren(type_paren) => collect_used_type_params(&type_paren.elem, used),
         Type::Group(type_group) => collect_used_type_params(&type_group.elem, used),
         _ => {} // Other types don't contain type parameters we care about
+    }
+}
+
+/// The names of the lifetimes of `params`, such as `a` for `'a`, that the regular parameters in
+/// `arg_infos` don't use.
+///
+/// The struct that a method serializes its parameters with holds the regular parameters alone, and
+/// not the FD one, so it can't have these lifetimes, as Rust rejects lifetime parameters that a
+/// struct doesn't use. Nor can it have the bounds that name them.
+pub(super) fn removed_lifetimes<'p, P>(params: P, arg_infos: &[ArgInfo<'_>]) -> HashSet<String>
+where
+    P: IntoIterator<Item = &'p GenericParam>,
+{
+    let mut used = HashSet::new();
+    for info in arg_infos.iter().filter(|info| !info.is_fds) {
+        collect_lifetimes(info.ty_for_params.to_token_stream(), &mut used);
+    }
+
+    params
+        .into_iter()
+        .filter_map(|param| match param {
+            GenericParam::Lifetime(lifetime_param) => {
+                Some(lifetime_param.lifetime.ident.to_string())
+            }
+            _ => None,
+        })
+        .filter(|lifetime| !used.contains(lifetime))
+        .collect()
+}
+
+/// `params`, without the lifetimes in `removed`, and without the bounds that name them.
+pub(super) fn without_removed_lifetimes(
+    params: &Punctuated<GenericParam, syn::Token![,]>,
+    removed: &HashSet<String>,
+) -> Punctuated<GenericParam, syn::Token![,]> {
+    params
+        .iter()
+        .filter_map(|param| {
+            let mut param = param.clone();
+            match &mut param {
+                GenericParam::Lifetime(lifetime_param) => {
+                    if removed.contains(&lifetime_param.lifetime.ident.to_string()) {
+                        return None;
+                    }
+                    if names_any(&lifetime_param.bounds, removed) {
+                        lifetime_param.bounds =
+                            without_bounds_naming(&lifetime_param.bounds, removed);
+                        if lifetime_param.bounds.is_empty() {
+                            lifetime_param.colon_token = None;
+                        }
+                    }
+                }
+                GenericParam::Type(type_param) => {
+                    if names_any(&type_param.bounds, removed) {
+                        type_param.bounds = without_bounds_naming(&type_param.bounds, removed);
+                        if type_param.bounds.is_empty() {
+                            type_param.colon_token = None;
+                        }
+                    }
+                }
+                GenericParam::Const(_) => {}
+            }
+
+            Some(param)
+        })
+        .collect()
+}
+
+/// `predicate`, without its bounds that name a lifetime in `removed`, or nothing if what it bounds
+/// names one, or no bound is left.
+///
+/// The lifetimes that a predicate declares itself, such as `'de` in `for<'de> Deserialize<'de>`,
+/// are never in `removed`, as they can't have the name of a lifetime of the method.
+pub(super) fn predicate_without_removed_lifetimes(
+    predicate: &WherePredicate,
+    removed: &HashSet<String>,
+) -> Option<WherePredicate> {
+    if !names_any(predicate, removed) {
+        return Some(predicate.clone());
+    }
+
+    let predicate = match predicate {
+        WherePredicate::Lifetime(lifetime_predicate) => {
+            if removed.contains(&lifetime_predicate.lifetime.ident.to_string()) {
+                return None;
+            }
+            let mut lifetime_predicate = lifetime_predicate.clone();
+            lifetime_predicate.bounds = without_bounds_naming(&lifetime_predicate.bounds, removed);
+            if lifetime_predicate.bounds.is_empty() {
+                return None;
+            }
+
+            WherePredicate::Lifetime(lifetime_predicate)
+        }
+        WherePredicate::Type(type_predicate) => {
+            if names_any(&type_predicate.bounded_ty, removed) {
+                return None;
+            }
+            let mut type_predicate = type_predicate.clone();
+            type_predicate.bounds = without_bounds_naming(&type_predicate.bounds, removed);
+            if type_predicate.bounds.is_empty() {
+                return None;
+            }
+
+            WherePredicate::Type(type_predicate)
+        }
+        // A kind of predicate that syn may add, which names a removed lifetime, as checked above.
+        _ => return None,
+    };
+
+    Some(predicate)
+}
+
+/// `bounds`, without those that name a lifetime in `removed`.
+fn without_bounds_naming<T, P>(
+    bounds: &Punctuated<T, P>,
+    removed: &HashSet<String>,
+) -> Punctuated<T, P>
+where
+    T: ToTokens + Clone,
+    P: Default,
+{
+    bounds
+        .iter()
+        .filter(|bound| !names_any(*bound, removed))
+        .cloned()
+        .collect()
+}
+
+/// Whether `tokens` name any of `lifetimes`.
+fn names_any<T>(tokens: &T, lifetimes: &HashSet<String>) -> bool
+where
+    T: ToTokens + ?Sized,
+{
+    let mut named = HashSet::new();
+    collect_lifetimes(tokens.to_token_stream(), &mut named);
+
+    !named.is_disjoint(lifetimes)
+}
+
+/// Collect the names of the lifetimes in `tokens`.
+fn collect_lifetimes(tokens: TokenStream, lifetimes: &mut HashSet<String>) {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Punct(punct) if punct.as_char() == '\'' => {
+                if let Some(TokenTree::Ident(ident)) = tokens.peek() {
+                    lifetimes.insert(ident.to_string());
+                }
+            }
+            TokenTree::Group(group) => collect_lifetimes(group.stream(), lifetimes),
+            _ => {}
+        }
     }
 }
 
@@ -885,5 +1041,56 @@ mod tests {
             resolve_serialized_name(&ident, Some(&attrs), Some(RenameAll::Kebab)).unwrap(),
             None
         );
+    }
+
+    /// A removed lifetime goes, along with the bounds that name it, and nothing else does.
+    #[test]
+    fn removed_lifetimes_go_with_the_bounds_that_name_them() {
+        let generics: syn::Generics =
+            parse_quote!(<'a: 'b + 'c, 'b: 'a, 'c, T: Clone + 'b, U: 'b, const N: usize>);
+        let removed = HashSet::from([String::from("b")]);
+
+        let params = without_removed_lifetimes(&generics.params, &removed);
+
+        assert_eq!(
+            params.to_token_stream().to_string(),
+            quote::quote!('a: 'c, 'c, T: Clone, U, const N: usize).to_string()
+        );
+    }
+
+    /// A predicate keeps what names no removed lifetime, such as the lifetimes that it declares
+    /// itself, and loses the rest, or goes whole if what it bounds names one or no bound is left.
+    #[test]
+    fn predicates_lose_what_names_removed_lifetimes() {
+        let removed = HashSet::from([String::from("b")]);
+        let cases: [(WherePredicate, Option<WherePredicate>); 8] = [
+            (
+                parse_quote!(T: Clone + for<'de> Deserialize<'de> + 'static),
+                Some(parse_quote!(T: Clone + for<'de> Deserialize<'de> + 'static)),
+            ),
+            (
+                parse_quote!(for<'x> T: Trait<'x>),
+                Some(parse_quote!(for<'x> T: Trait<'x>)),
+            ),
+            (
+                parse_quote!(T: Clone + Trait<'b> + 'b),
+                Some(parse_quote!(T: Clone)),
+            ),
+            (parse_quote!(T: 'b), None),
+            (parse_quote!(&'b T: Debug), None),
+            (parse_quote!('a: 'b + 'c), Some(parse_quote!('a: 'c))),
+            (parse_quote!('a: 'b), None),
+            (parse_quote!('b: 'a), None),
+        ];
+
+        for (predicate, expected) in cases {
+            assert_eq!(
+                predicate_without_removed_lifetimes(&predicate, &removed)
+                    .map(|predicate| predicate.to_token_stream().to_string()),
+                expected.map(|predicate| predicate.to_token_stream().to_string()),
+                "{}",
+                predicate.to_token_stream(),
+            );
+        }
     }
 }

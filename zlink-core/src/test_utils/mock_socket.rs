@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::cell::RefCell;
 #[cfg(feature = "std")]
-use rustix::fd::{BorrowedFd, OwnedFd};
+use rustix::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 /// Mock socket implementation for testing.
 ///
@@ -243,6 +243,9 @@ pub struct MockWriteHalf {
     stalls: bool,
     #[cfg(feature = "std")]
     fds_written: RefCell<Vec<Vec<OwnedFd>>>,
+    /// The numbers of the file descriptors of each list of `fds_written`, as they were written.
+    #[cfg(feature = "std")]
+    raw_fds_written: Vec<Vec<RawFd>>,
     /// Where each list of `fds_written` went, in `written`.
     #[cfg(feature = "std")]
     fd_positions: Vec<usize>,
@@ -260,6 +263,8 @@ impl MockWriteHalf {
             stalls: false,
             #[cfg(feature = "std")]
             fds_written: RefCell::new(Vec::new()),
+            #[cfg(feature = "std")]
+            raw_fds_written: Vec::new(),
             #[cfg(feature = "std")]
             fd_positions: Vec::new(),
             #[cfg(all(feature = "std", target_os = "linux"))]
@@ -302,6 +307,13 @@ impl MockWriteHalf {
     #[cfg(feature = "std")]
     pub fn fd_write_count(&self) -> usize {
         self.fds_written.borrow().len()
+    }
+
+    /// The numbers of the file descriptors that were written, as they were written: those of
+    /// [`MockWriteHalf::fds_written`] are of duplicates (std only).
+    #[cfg(feature = "std")]
+    pub fn raw_fds_written(&self) -> &[Vec<RawFd>] {
+        &self.raw_fds_written
     }
 
     /// Where each list of [`MockWriteHalf::fds_written`] went: the position of the byte that it
@@ -365,6 +377,8 @@ impl WriteHalf for MockWriteHalf {
                     })
                     .collect::<crate::Result<Vec<_>>>()?;
                 self.fds_written.borrow_mut().push(owned_fds);
+                self.raw_fds_written
+                    .push(borrowed_fds.iter().map(AsRawFd::as_raw_fd).collect());
                 self.fd_positions.push(self.written.len());
             }
 

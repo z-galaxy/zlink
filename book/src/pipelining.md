@@ -117,8 +117,8 @@ The same machinery is available on `Connection` directly, no macros involved:
 use futures_util::{pin_mut, stream::StreamExt};
 
 let replies = conn
-    .chain_call(&get_user, vec![])?
-    .append(&get_project, vec![])?
+    .chain_call(&get_user, [])?
+    .append(&get_project, [])?
     .send::<User, ApiError>()
     .await?;
 pin_mut!(replies);

@@ -292,6 +292,7 @@ impl<'a> Codegen<'a> {
                     __zlink_peer_info: #krate::connection::PeerInfo<'_, #sock>,
                     #fds_param
                 ) -> #krate::service::HandleResult<
+                    '__zlink_ser,
                     Self::ReplyParams<'__zlink_ser>,
                     Self::ReplyStream,
                     Self::ReplyError<'__zlink_ser>,

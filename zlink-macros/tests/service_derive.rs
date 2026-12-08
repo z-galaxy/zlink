@@ -523,6 +523,7 @@ where
         _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
+        'ser,
         <Self as Interface<Sock, u64>>::ReplyParams<'ser>,
         Ticks,
         <Self as Interface<Sock, u64>>::ReplyError<'ser>,
@@ -630,6 +631,7 @@ where
         _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
+        'ser,
         <Self as Interface<Sock, State>>::ReplyParams<'ser>,
         Empty<ReplyStreamItem<(), Infallible>>,
         <Self as Interface<Sock, State>>::ReplyError<'ser>,
@@ -693,6 +695,7 @@ where
         _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
+        'ser,
         <Self as Interface<Sock, u64>>::ReplyParams<'ser>,
         Empty<ReplyStreamItem<(), Infallible>>,
         <Self as Interface<Sock, u64>>::ReplyError<'ser>,
@@ -749,6 +752,7 @@ where
         _peer_info: PeerInfo<'_, Sock>,
         _fds: Vec<OwnedFd>,
     ) -> HandleResult<
+        'ser,
         <Self as Interface<Sock, State>>::ReplyParams<'ser>,
         Empty<ReplyStreamItem<(), Infallible>>,
         <Self as Interface<Sock, State>>::ReplyError<'ser>,
