@@ -1,16 +1,28 @@
-//! Helper functions for Unix sockets: FD passing, peer credentials and Varlink xattr tagging.
+//! Helper functions for Unix sockets: FD passing, peer credentials, Varlink xattr tagging and the
+//! type of a socket.
 //!
 //! These are public but hidden from documentation as they're implementation details shared between
 //! runtime-specific socket implementations.
 
 #[cfg(target_os = "linux")]
-use std::path::Path;
+use core::ffi::CStr;
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::CString,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
+};
 use std::{
     io::{self, IoSlice},
     os::fd::{AsFd, BorrowedFd},
 };
 
 use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
+#[cfg(target_os = "linux")]
+use crate::log::debug2format;
 
 /// Receive a message from a Unix socket, including any file descriptors.
 ///
@@ -85,28 +97,19 @@ impl SocketRole {
 /// Tag a socket with its Varlink role by setting its `user.varlink` extended attribute.
 ///
 /// This is best effort: unsupported kernels and other failures are logged at debug level and
-/// otherwise ignored, since tagging is purely informational. Errors are logged by number because
-/// `defmt` can only format values implementing its `Format` trait.
+/// otherwise ignored, since tagging is purely informational.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn tag_socket(fd: impl AsFd, role: SocketRole) {
-    use rustix::fs::{XattrFlags, fsetxattr};
-
     if !socket_xattr_supported() {
         return;
     }
 
-    if let Err(e) = fsetxattr(
-        fd.as_fd(),
-        VARLINK_XATTR,
-        role.as_str().as_bytes(),
-        XattrFlags::empty(),
-    ) {
+    if let Err(e) = fsetxattr(fd.as_fd(), VARLINK_XATTR, role.as_str().as_bytes()) {
         debug!(
-            "Failed to set {} to {} (errno {})",
-            VARLINK_XATTR,
+            "Failed to set user.varlink to {}: {:?}",
             role.as_str(),
-            e.raw_os_error()
+            debug2format(&e)
         );
     }
 }
@@ -127,8 +130,6 @@ pub fn tag_socket(fd: impl AsFd, role: SocketRole) {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn tag_listener(fd: impl AsFd, path: Option<&Path>) {
-    use rustix::fs::{XattrFlags, lsetxattr};
-
     if !socket_xattr_supported() {
         return;
     }
@@ -138,11 +139,10 @@ pub fn tag_listener(fd: impl AsFd, path: Option<&Path>) {
         return;
     };
 
-    if let Err(e) = lsetxattr(path, VARLINK_XATTR, b"entrypoint", XattrFlags::empty()) {
+    if let Err(e) = lsetxattr(path, VARLINK_XATTR, b"entrypoint") {
         debug!(
-            "Failed to set {} to entrypoint (errno {})",
-            VARLINK_XATTR,
-            e.raw_os_error()
+            "Failed to set user.varlink to entrypoint: {:?}",
+            debug2format(&e)
         );
     }
 }
@@ -157,8 +157,6 @@ pub fn tag_listener(fd: impl AsFd, path: Option<&Path>) {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn set_entrypoint_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
-    use rustix::fs::{XattrFlags, lsetxattr};
-
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -172,7 +170,7 @@ pub fn set_entrypoint_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result
         ));
     }
 
-    lsetxattr(path, name, value, XattrFlags::empty()).map_err(io::Error::from)
+    lsetxattr(path, &CString::new(name)?, value)
 }
 
 /// The value of the extended attribute `name` of the open file descriptor `fd`.
@@ -180,9 +178,22 @@ pub fn set_entrypoint_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result
 /// Meant for tests to read tags back; the buffer suffices for the values zlink writes.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn read_fxattr(fd: impl AsFd, name: &str) -> io::Result<Vec<u8>> {
+pub fn read_fxattr(fd: impl AsFd, name: &CStr) -> io::Result<Vec<u8>> {
     let mut buf = [0u8; 32];
-    let len = rustix::fs::fgetxattr(fd.as_fd(), name, &mut buf).map_err(io::Error::from)?;
+    // SAFETY: `name` is a C string, `buf` has room for the `buf.len()` bytes that the call writes
+    // at most, and `fd` stays open for as long as the call lasts.
+    let len = unsafe {
+        libc::fgetxattr(
+            fd.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    // The call returns -1 if it fails.
+    let Ok(len) = usize::try_from(len) else {
+        return Err(io::Error::last_os_error());
+    };
 
     Ok(buf[..len].to_vec())
 }
@@ -192,9 +203,23 @@ pub fn read_fxattr(fd: impl AsFd, name: &str) -> io::Result<Vec<u8>> {
 /// Meant for tests to read tags back; the buffer suffices for the values zlink writes.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn read_lxattr(path: impl AsRef<Path>, name: &str) -> io::Result<Vec<u8>> {
+pub fn read_lxattr(path: impl AsRef<Path>, name: &CStr) -> io::Result<Vec<u8>> {
+    let path = CString::new(path.as_ref().as_os_str().as_bytes())?;
     let mut buf = [0u8; 32];
-    let len = rustix::fs::lgetxattr(path.as_ref(), name, &mut buf).map_err(io::Error::from)?;
+    // SAFETY: `path` and `name` are C strings, and `buf` has room for the `buf.len()` bytes that
+    // the call writes at most.
+    let len = unsafe {
+        libc::lgetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    // The call returns -1 if it fails.
+    let Ok(len) = usize::try_from(len) else {
+        return Err(io::Error::last_os_error());
+    };
 
     Ok(buf[..len].to_vec())
 }
@@ -209,7 +234,6 @@ pub fn read_lxattr(path: impl AsRef<Path>, name: &str) -> io::Result<Vec<u8>> {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn socket_xattr_supported() -> bool {
-    use rustix::io::Errno;
     use std::sync::OnceLock;
 
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
@@ -222,18 +246,23 @@ pub fn socket_xattr_supported() -> bool {
         Ok(supported) => supported,
         // Linux keeps the attributes of all sockets in one hash table, and setting one can fail
         // with `EBUSY` while that table is being resized.
-        Err(e @ (Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM | Errno::BUSY)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::EBUSY)
+            ) =>
+        {
             debug!(
-                "Failed to probe socket xattr support (errno {}), will retry",
-                e.raw_os_error()
+                "Failed to probe socket xattr support ({:?}), will retry",
+                debug2format(&e)
             );
 
             return false;
         }
         Err(e) => {
             debug!(
-                "Failed to probe socket xattr support (errno {}), assuming none",
-                e.raw_os_error()
+                "Failed to probe socket xattr support ({:?}), assuming none",
+                debug2format(&e)
             );
 
             false
@@ -287,6 +316,15 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
     Ok(credentials)
 }
 
+/// Whether `fd` is a Unix domain stream socket.
+#[cfg(all(feature = "handover", target_os = "linux"))]
+pub(crate) fn is_unix_stream(fd: impl AsFd) -> bool {
+    let fd = fd.as_fd();
+
+    socket_option(fd, libc::SO_TYPE).is_ok_and(|kind| kind == libc::SOCK_STREAM)
+        && socket_option(fd, libc::SO_DOMAIN).is_ok_and(|domain| domain == libc::AF_UNIX)
+}
+
 /// The credentials of a process that came along with a message.
 #[cfg(target_os = "linux")]
 fn passed_credentials(credentials: zocket::Credentials) -> PassedCredentials {
@@ -303,30 +341,99 @@ fn passed_credentials(credentials: zocket::Credentials) -> PassedCredentials {
 /// to use Varlink sockets is then usually allowed to create the probe too, and setting the
 /// attribute on it succeeds or fails as tagging them would.
 #[cfg(target_os = "linux")]
-fn probe_socket_xattr() -> rustix::io::Result<bool> {
-    use rustix::{
-        fs::{XattrFlags, fsetxattr},
-        io::Errno,
-        net::{AddressFamily, SocketFlags, SocketType, socket_with},
-    };
+fn probe_socket_xattr() -> io::Result<bool> {
+    // SAFETY: The call takes no pointers.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The call opened `fd` for this process, and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
 
-    let fd = socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )?;
-
-    match fsetxattr(&fd, "user.zlink.probe", b"1", XattrFlags::empty()) {
+    match fsetxattr(fd.as_fd(), c"user.zlink.probe", b"1") {
         Ok(()) => Ok(true),
-        Err(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(false),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS)
+            ) =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(e),
     }
 }
 
+/// Set the extended attribute `name` of the file that `fd` is open on to `value`.
+#[cfg(target_os = "linux")]
+fn fsetxattr(fd: BorrowedFd<'_>, name: &CStr, value: &[u8]) -> io::Result<()> {
+    // SAFETY: `name` is a C string, `value` has the `value.len()` bytes that the call reads, and
+    // `fd` stays open for as long as the call lasts.
+    let ret = unsafe {
+        libc::fsetxattr(
+            fd.as_raw_fd(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// Set the extended attribute `name` of the inode at `path`, without following symlinks, to
+/// `value`.
+#[cfg(target_os = "linux")]
+fn lsetxattr(path: &Path, name: &CStr, value: &[u8]) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `path` and `name` are C strings, and `value` has the `value.len()` bytes that the
+    // call reads.
+    let ret = unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// The value of the socket option `name` of `fd`, at the `SOL_SOCKET` level, which is an `int`.
+#[cfg(all(feature = "handover", target_os = "linux"))]
+fn socket_option(fd: BorrowedFd<'_>, name: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` has room for the `len` bytes that the call writes at most, and `fd` stays
+    // open for as long as the call lasts.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            name,
+            (&raw mut value).cast(),
+            &mut len,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(value)
+}
+
 /// The extended attribute holding a Varlink socket's role or entrypoint marker.
 #[cfg(target_os = "linux")]
-const VARLINK_XATTR: &str = "user.varlink";
+const VARLINK_XATTR: &CStr = c"user.varlink";
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -550,10 +657,42 @@ mod tests {
 
         if socket_xattr_supported() {
             result.unwrap();
-            assert_eq!(read_lxattr(&path, "user.zlink.test").unwrap(), b"1");
+            assert_eq!(read_lxattr(&path, c"user.zlink.test").unwrap(), b"1");
+            // A name can't hold a NUL.
+            let err = set_entrypoint_xattr(&path, "user.zlink\0nul", b"1").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         } else {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
         }
+    }
+
+    /// The extended attributes of a file come back as they were set, through a file descriptor of
+    /// the file or through its path, whichever they were set through.
+    ///
+    /// A regular file has them on any kernel, which socket inodes don't.
+    #[test]
+    fn xattrs_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = std::fs::File::create(&path).unwrap();
+
+        match fsetxattr(file.as_fd(), c"user.zlink.fd", b"by fd") {
+            Ok(()) => (),
+            // The file system of the directory keeps no extended attributes.
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return,
+            Err(e) => panic!("{e}"),
+        }
+        lsetxattr(&path, c"user.zlink.path", b"by path").unwrap();
+
+        assert_eq!(read_lxattr(&path, c"user.zlink.fd").unwrap(), b"by fd");
+        assert_eq!(read_fxattr(&file, c"user.zlink.path").unwrap(), b"by path");
+        let err = read_fxattr(&file, c"user.zlink.unset").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENODATA), "{err}");
+        // A path can't hold a NUL.
+        let err = lsetxattr(Path::new("/zlink\0nul"), c"user.zlink.path", b"1").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = read_lxattr("/zlink\0nul", c"user.zlink.path").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     /// The set of signals that holds `signal` alone.

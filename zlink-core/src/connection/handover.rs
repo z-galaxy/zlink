@@ -53,7 +53,6 @@ use std::{
     sync::Arc,
 };
 
-use rustix::net::{AddressFamily, SocketType, sockopt};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
@@ -63,7 +62,7 @@ use super::{
     socket::{IntoStd, Socket},
     write_connection::MessageFds,
 };
-use crate::Fd;
+use crate::{Fd, unix_utils};
 
 impl<S> Connection<S>
 where
@@ -301,9 +300,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
 
     let mut fds = fds.into_iter();
     let socket = fds.next().ok_or_else(malformed)?;
-    let unix_stream = sockopt::socket_type(&socket).is_ok_and(|kind| kind == SocketType::STREAM)
-        && sockopt::socket_domain(&socket).is_ok_and(|domain| domain == AddressFamily::UNIX);
-    if !unix_stream {
+    if !unix_utils::is_unix_stream(&socket) {
         return Err(malformed());
     }
     let mut take_fds = |count: usize| -> io::Result<Vec<OwnedFd>> {

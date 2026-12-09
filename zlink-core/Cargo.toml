@@ -10,7 +10,7 @@ authors.workspace = true
 
 [features]
 default = ["std", "server", "proxy", "tracing"]
-std = ["dep:rustix", "dep:zocket", "zlink-macros/std"]
+std = ["dep:libc", "dep:zocket", "zlink-macros/std"]
 server = []
 proxy = ["zlink-macros/proxy"]
 # The `Service` derive macro reads the parameters of some method calls as raw JSON.
@@ -50,12 +50,8 @@ time = { version = "0.3", optional = true, default-features = false }
 url = { version = "2.5", optional = true, default-features = false }
 bytes = { version = "1.5", optional = true, default-features = false }
 indexmap = { version = "2.2", optional = true }
-rustix = { version = "1.1.2", default-features = false, features = [
-    "net",
-    "process",
-    "std",
-    "fs",
-], optional = true }
+# The system calls that zocket doesn't make, such as those of the extended attributes of sockets.
+libc = { version = "0.2.191", optional = true }
 # The reads and writes of unix sockets, with the file descriptors and credentials that go along
 # with the bytes, and the credentials of the peer of a socket. `connection` re-exports the types
 # of their IDs.
@@ -86,10 +82,8 @@ tokio = { version = "1.44.0", features = [
 ] }
 criterion = { version = "4.0.4", package = "codspeed-criterion-compat", features = ["async_tokio"] }
 tempfile = "3.14"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# The signals and the errors of the calls that the tests of the socket helpers check.
-libc = "0.2.191"
+# The system calls that the tests make.
+rustix = { version = "1.1.2", features = ["net", "process"] }
 
 # Each bench target is measured on CodSpeed by one of the two jobs of
 # `.github/workflows/bench.yml`, which lists it: by CPU simulation, or by the clock.

@@ -1,12 +1,14 @@
 use core::{
     future::Future,
     mem,
+    net::Ipv4Addr,
     pin::pin,
     task::{Context, Waker},
 };
 use std::{
     io::{PipeReader, Read, Write},
-    os::unix::net::UnixStream,
+    net::TcpListener,
+    os::unix::net::{UnixDatagram, UnixStream},
 };
 
 use serde::Deserialize;
@@ -312,11 +314,16 @@ fn refused_records() {
         kind(Handover::restore(&record, more)),
         io::ErrorKind::InvalidData
     );
-    // A first file descriptor that isn't a Unix domain stream socket.
-    let mut not_a_socket = fds();
-    not_a_socket[0] = pipe().1;
-    let refused = Handover::restore(&record, not_a_socket);
-    assert_eq!(kind(refused), io::ErrorKind::InvalidData);
+    // A first file descriptor that isn't a Unix domain stream socket: no socket, one of
+    // datagrams, or a stream socket of another domain.
+    let datagrams = UnixDatagram::unbound().unwrap();
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    for other in [pipe().1, datagrams.into(), tcp.into()] {
+        let mut with_other = fds();
+        with_other[0] = other;
+        let refused = Handover::restore(&record, with_other);
+        assert_eq!(kind(refused), io::ErrorKind::InvalidData);
+    }
 
     // One of a later version.
     let later = edited(&record, |json| json["version"] = (VERSION + 1).into());
