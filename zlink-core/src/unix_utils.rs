@@ -367,6 +367,11 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 
         // Get SO_PEERCRED (uid, gid, pid).
         let ucred = peer_ucred(fd)?;
+        // Where the socket holds no credentials of a peer, the kernel tells a user ID of -1, which
+        // no process has, rather than fail.
+        if ucred.uid == libc::uid_t::MAX {
+            return Err(no_peer(fd));
+        }
         let uid = rustix::process::Uid::from_raw(ucred.uid);
         // Linux returns a PID of 0 when the peer is invisible in the caller's PID namespace.
         let pid = rustix::process::Pid::from_raw(ucred.pid);
@@ -408,12 +413,11 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
             } else {
                 let err = io::Error::last_os_error();
                 // Leave the FD out where the kernel has none to give: Linux before 6.5 lacks the
-                // option (ENOPROTOOPT), the socket may have no peer process (ENODATA), and Linux
-                // before 6.16 has none for a process that has exited and been reaped (EINVAL or
-                // ESRCH).
+                // option (ENOPROTOOPT), and Linux before 6.16 has none for a process that has
+                // exited and been reaped (EINVAL or ESRCH).
                 if !matches!(
                     err.raw_os_error(),
-                    Some(libc::ENOPROTOOPT | libc::ENODATA | libc::EINVAL | libc::ESRCH)
+                    Some(libc::ENOPROTOOPT | libc::EINVAL | libc::ESRCH)
                 ) {
                     return Err(err);
                 }
@@ -607,6 +611,20 @@ fn peer_ucred(fd: BorrowedFd<'_>) -> io::Result<libc::ucred> {
     }
 
     Ok(ucred)
+}
+
+/// The error of the credentials of the peer of `fd`, which holds none: `ENOTCONN` for a socket of
+/// a connection, as the BSDs fail `getpeereid(3)` with, and `EINVAL` for a socket of datagrams.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn no_peer(fd: BorrowedFd<'_>) -> io::Error {
+    use rustix::net::{SocketType, sockopt::socket_type};
+
+    let errno = match socket_type(fd) {
+        Ok(SocketType::STREAM | SocketType::SEQPACKET) => libc::ENOTCONN,
+        _ => libc::EINVAL,
+    };
+
+    io::Error::from_raw_os_error(errno)
 }
 
 /// The supplementary groups that the process of the peer of the socket `fd` had as it connected,
@@ -925,6 +943,35 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(recvmsg(&ours, &mut buf).unwrap().bytes_read(), 0);
         }
+    }
+
+    /// A socket that holds no credentials of a peer has none to tell: one that isn't connected, or
+    /// a socket of datagrams that `connect(2)` connected, which keeps none of its peer.
+    #[test]
+    fn a_socket_with_no_peer_has_no_credentials() {
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with};
+        use std::os::unix::net::UnixDatagram;
+
+        let unconnected = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let err = get_peer_credentials(&unconnected).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
+
+        let name = format!(
+            "zlink-{}-a_socket_with_no_peer_has_no_credentials",
+            std::process::id()
+        );
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let _server = UnixDatagram::bind_addr(&addr).unwrap();
+        let client = UnixDatagram::unbound().unwrap();
+        client.connect_addr(&addr).unwrap();
+        let err = get_peer_credentials(&client).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
     }
 
     /// The supplementary groups of a peer are those of its process, read into the buffer on the
