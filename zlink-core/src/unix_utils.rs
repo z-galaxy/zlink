@@ -15,10 +15,11 @@ use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
 
 /// Receive a message from a Unix socket, including any file descriptors.
 ///
-/// This is a low-level helper that performs the `recvmsg` syscall.
+/// This is a low-level helper that performs the `recvmsg` syscall. The file descriptors are
+/// close-on-exec, so that no program that the process executes inherits them.
 #[doc(hidden)]
 pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, recvmsg};
     use std::io::IoSliceMut;
 
     #[cfg(target_os = "linux")]
@@ -29,7 +30,7 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
     let mut control = RecvAncillaryBuffer::new(&mut cmsg_buf);
 
     let mut iov = [IoSliceMut::new(buf)];
-    recvmsg(fd.as_fd(), &mut iov, &mut control, RecvFlags::empty())
+    recvmsg(fd.as_fd(), &mut iov, &mut control, RECV_FLAGS)
         .map(|msg| {
             // Extract file descriptors and credentials from ancillary data.
             let mut fds = alloc::vec::Vec::new();
@@ -48,6 +49,14 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
                     }
                     // Ignore the rest (currently non on Linux).
                     _ => (),
+                }
+            }
+            // Where the read can't make them close-on-exec, they are made so right after it: a
+            // program that another thread executes in between still inherits them.
+            if RECV_FLAGS.is_empty() {
+                for fd in &fds {
+                    // This fails only for a descriptor that isn't open, and these are.
+                    let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
                 }
             }
             let result = ReadResult::new(msg.bytes);
@@ -685,6 +694,27 @@ const VARLINK_XATTR: &str = "user.varlink";
 ///
 /// The value is based on what is used in `zbus`, which comes from sdbus.
 const MAX_FDS: usize = 1024;
+
+/// The flags of each [`recvmsg`]: the file descriptors that come along with the bytes are
+/// close-on-exec where the platform can receive them so.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const RECV_FLAGS: rustix::net::RecvFlags = rustix::net::RecvFlags::CMSG_CLOEXEC;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+const RECV_FLAGS: rustix::net::RecvFlags = rustix::net::RecvFlags::empty();
 
 /// The capacity of the buffer on the stack that [`peer_groups`] reads the supplementary groups of a
 /// peer into.
