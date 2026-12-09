@@ -262,15 +262,14 @@ pub fn sendmsg(
 /// Get the peer credentials from a Unix socket.
 ///
 /// This is a low-level helper that fetches the credentials that [`zocket::peer_credentials`]
-/// tells, but for the process ID on FreeBSD.
+/// tells.
 pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
     let peer = zocket::peer_credentials(fd)?;
-    // FIXME: Tell the process ID, which FreeBSD tells from 13 on.
-    #[cfg(target_os = "freebsd")]
-    let pid: Option<Pid> = None;
-    #[cfg(not(target_os = "freebsd"))]
-    let pid = peer.pid.and_then(pid);
-    let basic = PassedCredentials::new(Uid::from_raw(peer.uid), Gid::from_raw(peer.gid), pid);
+    let basic = PassedCredentials::new(
+        Uid::from_raw(peer.uid),
+        Gid::from_raw(peer.gid),
+        peer.pid.and_then(pid),
+    );
 
     #[cfg(target_os = "linux")]
     let credentials = Credentials::new(
@@ -299,7 +298,6 @@ fn passed_credentials(credentials: zocket::Credentials) -> PassedCredentials {
 }
 
 /// The [`Pid`] of the process ID `pid`, unless a `pid_t` can't hold it.
-#[cfg(not(target_os = "freebsd"))]
 fn pid(pid: u32) -> Option<Pid> {
     i32::try_from(pid).ok().and_then(Pid::from_raw)
 }
