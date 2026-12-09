@@ -17,6 +17,11 @@ use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
 ///
 /// This is a low-level helper that performs the `recvmsg` syscall. The file descriptors are
 /// close-on-exec, so that no program that the process executes inherits them.
+///
+/// On a stream socket, 0 bytes, with room for some in `buf`, is the end of the input: the peer
+/// closed its end, and all that it sent was read. On Linux and Android, a peer that closes its end
+/// without reading all that it was sent makes a read of a stream socket fail with `ECONNRESET` once
+/// all that it sent was read, which this returns as 0 bytes too.
 #[doc(hidden)]
 pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, recvmsg};
@@ -30,44 +35,57 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
     let mut control = RecvAncillaryBuffer::new(&mut cmsg_buf);
 
     let mut iov = [IoSliceMut::new(buf)];
-    recvmsg(fd.as_fd(), &mut iov, &mut control, RECV_FLAGS)
-        .map(|msg| {
-            // Extract file descriptors and credentials from ancillary data.
-            let mut fds = alloc::vec::Vec::new();
-            #[cfg(target_os = "linux")]
-            let mut creds = None;
-            for m in control.drain() {
-                match m {
-                    RecvAncillaryMessage::ScmRights(rights) => fds.extend(rights),
-                    #[cfg(target_os = "linux")]
-                    RecvAncillaryMessage::ScmCredentials(ucreds) => {
-                        creds = Some(PassedCredentials::new(
-                            ucreds.uid,
-                            ucreds.gid,
-                            Some(ucreds.pid),
-                        ));
-                    }
-                    // Ignore the rest (currently non on Linux).
-                    _ => (),
-                }
-            }
-            // Where the read can't make them close-on-exec, they are made so right after it: a
-            // program that another thread executes in between still inherits them.
-            if RECV_FLAGS.is_empty() {
-                for fd in &fds {
-                    // This fails only for a descriptor that isn't open, and these are.
-                    let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
-                }
-            }
-            let result = ReadResult::new(msg.bytes);
-            #[cfg(feature = "std")]
-            let result = result.set_fds(fds);
-            #[cfg(all(feature = "std", target_os = "linux"))]
-            let result = result.set_credentials(creds);
+    let msg = match recvmsg(fd.as_fd(), &mut iov, &mut control, RECV_FLAGS) {
+        Ok(msg) => msg,
+        // On Linux, a peer that closes its socket while bytes that it was sent are still unread in
+        // it makes a read fail with `ECONNRESET`, but on a stream socket only once the reads before
+        // it took all that the peer sent, and the reads after it read nothing: that is the end of
+        // the input, with nothing lost. A socket of datagrams fails so before its datagrams are
+        // read, which the reads after it take.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Err(rustix::io::Errno::CONNRESET)
+            if rustix::net::sockopt::socket_type(fd.as_fd())
+                == Ok(rustix::net::SocketType::STREAM) =>
+        {
+            return Ok(ReadResult::new(0));
+        }
+        Err(e) => return Err(e.into()),
+    };
 
-            result
-        })
-        .map_err(io::Error::from)
+    // Extract file descriptors and credentials from ancillary data.
+    let mut fds = alloc::vec::Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut creds = None;
+    for m in control.drain() {
+        match m {
+            RecvAncillaryMessage::ScmRights(rights) => fds.extend(rights),
+            #[cfg(target_os = "linux")]
+            RecvAncillaryMessage::ScmCredentials(ucreds) => {
+                creds = Some(PassedCredentials::new(
+                    ucreds.uid,
+                    ucreds.gid,
+                    Some(ucreds.pid),
+                ));
+            }
+            // Ignore the rest (currently non on Linux).
+            _ => (),
+        }
+    }
+    // Where the read can't make them close-on-exec, they are made so right after it: a program that
+    // another thread executes in between still inherits them.
+    if RECV_FLAGS.is_empty() {
+        for fd in &fds {
+            // This fails only for a descriptor that isn't open, and these are.
+            let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
+        }
+    }
+    let result = ReadResult::new(msg.bytes);
+    #[cfg(feature = "std")]
+    let result = result.set_fds(fds);
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    let result = result.set_credentials(creds);
+
+    Ok(result)
 }
 
 /// Enable receiving of peer credentials (`SO_PASSCRED`) on the given unix socket.
@@ -876,6 +894,28 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// A read of a stream socket whose peer closed its end with bytes that it was sent unread is
+    /// the end of the input once all that the peer sent was read, as it is for a peer that read
+    /// them all: Linux fails that read with `ECONNRESET`.
+    #[test]
+    fn a_peer_that_closed_with_bytes_unread_is_the_end_of_the_input() {
+        let ours = {
+            let (ours, peer) = UnixStream::pair().unwrap();
+            sendmsg(&ours, b"unread", &[], None).unwrap();
+            sendmsg(&peer, b"last", &[], None).unwrap();
+
+            ours
+        };
+
+        let mut buf = [0; 16];
+        let result = recvmsg(&ours, &mut buf).unwrap();
+        assert_eq!(&buf[..result.bytes_read()], b"last");
+        // The read that Linux fails with `ECONNRESET`, and the one after it.
+        for _ in 0..2 {
+            assert_eq!(recvmsg(&ours, &mut buf).unwrap().bytes_read(), 0);
+        }
     }
 
     /// The supplementary groups of a peer are those of its process, read into the buffer on the
