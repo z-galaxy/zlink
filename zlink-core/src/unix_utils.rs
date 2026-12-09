@@ -3,15 +3,14 @@
 //! These are public but hidden from documentation as they're implementation details shared between
 //! runtime-specific socket implementations.
 
-use core::mem::MaybeUninit;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::{
-    io,
+    io::{self, IoSlice},
     os::fd::{AsFd, BorrowedFd},
 };
-#[cfg(target_os = "linux")]
-use std::{os::fd::OwnedFd, path::Path};
 
-use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
+use crate::connection::{Credentials, Gid, PassedCredentials, Pid, Uid, socket::ReadResult};
 
 /// Receive a message from a Unix socket, including any file descriptors.
 ///
@@ -24,66 +23,10 @@ use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
 /// all that it sent was read, which this returns as 0 bytes too.
 #[doc(hidden)]
 pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, recvmsg};
-    use std::io::IoSliceMut;
-
+    let received = zocket::recvmsg(fd, buf)?;
+    let result = ReadResult::new(received.len).set_fds(received.fds);
     #[cfg(target_os = "linux")]
-    let mut cmsg_buf =
-        [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS), ScmCredentials(1))];
-    #[cfg(not(target_os = "linux"))]
-    let mut cmsg_buf = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
-    let mut control = RecvAncillaryBuffer::new(&mut cmsg_buf);
-
-    let mut iov = [IoSliceMut::new(buf)];
-    let msg = match recvmsg(fd.as_fd(), &mut iov, &mut control, RECV_FLAGS) {
-        Ok(msg) => msg,
-        // On Linux, a peer that closes its socket while bytes that it was sent are still unread in
-        // it makes a read fail with `ECONNRESET`, but on a stream socket only once the reads before
-        // it took all that the peer sent, and the reads after it read nothing: that is the end of
-        // the input, with nothing lost. A socket of datagrams fails so before its datagrams are
-        // read, which the reads after it take.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        Err(rustix::io::Errno::CONNRESET)
-            if rustix::net::sockopt::socket_type(fd.as_fd())
-                == Ok(rustix::net::SocketType::STREAM) =>
-        {
-            return Ok(ReadResult::new(0));
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    // Extract file descriptors and credentials from ancillary data.
-    let mut fds = alloc::vec::Vec::new();
-    #[cfg(target_os = "linux")]
-    let mut creds = None;
-    for m in control.drain() {
-        match m {
-            RecvAncillaryMessage::ScmRights(rights) => fds.extend(rights),
-            #[cfg(target_os = "linux")]
-            RecvAncillaryMessage::ScmCredentials(ucreds) => {
-                creds = Some(PassedCredentials::new(
-                    ucreds.uid,
-                    ucreds.gid,
-                    Some(ucreds.pid),
-                ));
-            }
-            // Ignore the rest (currently non on Linux).
-            _ => (),
-        }
-    }
-    // Where the read can't make them close-on-exec, they are made so right after it: a program that
-    // another thread executes in between still inherits them.
-    if RECV_FLAGS.is_empty() {
-        for fd in &fds {
-            // This fails only for a descriptor that isn't open, and these are.
-            let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
-        }
-    }
-    let result = ReadResult::new(msg.bytes);
-    #[cfg(feature = "std")]
-    let result = result.set_fds(fds);
-    #[cfg(all(feature = "std", target_os = "linux"))]
-    let result = result.set_credentials(creds);
+    let result = result.set_credentials(received.credentials.map(passed_credentials));
 
     Ok(result)
 }
@@ -94,7 +37,7 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn enable_passcred(fd: impl AsFd) -> io::Result<()> {
-    rustix::net::sockopt::set_socket_passcred(fd.as_fd(), true).map_err(io::Error::from)
+    zocket::set_pass_credentials(fd, true)
 }
 
 /// The role a Unix socket plays in Varlink IPC.
@@ -299,405 +242,66 @@ pub fn sendmsg(
     fds: &[BorrowedFd<'_>],
     #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
 ) -> io::Result<usize> {
-    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, sendmsg};
-    use std::io::IoSlice;
-
-    #[cfg(target_os = "linux")]
-    let mut cmsg_buf =
-        [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS), ScmCredentials(1))];
-    #[cfg(not(target_os = "linux"))]
-    let mut cmsg_buf = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
-    let mut control = SendAncillaryBuffer::new(&mut cmsg_buf);
-
-    if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "too many file descriptors to send",
-        ));
-    }
-
+    let buffers = [IoSlice::new(buf)];
     #[cfg(target_os = "linux")]
     if let Some(creds) = creds {
-        // The kernel only passes credentials with a process ID on.
-        let Some(pid) = creds.process_id() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "credentials without a process ID can't be passed",
-            ));
+        let credentials = zocket::Credentials {
+            pid: creds
+                .process_id()
+                .and_then(|pid| u32::try_from(pid.as_raw_pid()).ok()),
+            uid: creds.unix_user_id().as_raw(),
+            gid: creds.unix_primary_group_id().as_raw(),
         };
-        let ucred = rustix::net::UCred {
-            pid,
-            uid: creds.unix_user_id(),
-            gid: creds.unix_primary_group_id(),
-        };
-        if !control.push(SendAncillaryMessage::ScmCredentials(ucred)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "failed to push credentials",
-            ));
-        }
+
+        return zocket::sendmsg_with_credentials(fd, &buffers, fds, &credentials);
     }
 
-    let iov = [IoSlice::new(buf)];
-    sendmsg(fd.as_fd(), &iov, &mut control, SEND_FLAGS).map_err(io::Error::from)
+    zocket::sendmsg(fd, &buffers, fds)
 }
 
 /// Get the peer credentials from a Unix socket.
 ///
-/// This is a low-level helper that fetches credentials using platform-specific APIs.
-///
-/// # Platform Support
-///
-/// - **Linux/Android**: Uses `SO_PEERCRED` to get uid and pid. The pid is missing when the peer is
-///   invisible in the caller's PID namespace. On Linux, also gets `SO_PEERPIDFD` for process FD,
-///   and `SO_PEERGROUPS` for the supplementary groups, from Linux 4.13 on.
-/// - **macOS/iOS**: Uses `getpeereid()` for uid and `LOCAL_PEERPID` for pid. The pid is missing
-///   once the peer closed its end.
-/// - **OpenBSD**: Uses `getpeereid()` for uid and `SO_PEERCRED` for pid.
-/// - **NetBSD**: Uses `getpeereid()` for uid and `LOCAL_PEEREID` for pid.
-/// - **FreeBSD/DragonFly**: Uses `getpeereid()` for uid. No PID (FIXME: use `LOCAL_PEERCRED`).
+/// This is a low-level helper that fetches the credentials that [`zocket::peer_credentials`]
+/// tells, but for the process ID on FreeBSD.
 pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
-    use std::os::fd::AsRawFd;
+    let peer = zocket::peer_credentials(fd)?;
+    // FIXME: Tell the process ID, which FreeBSD tells from 13 on.
+    #[cfg(target_os = "freebsd")]
+    let pid: Option<Pid> = None;
+    #[cfg(not(target_os = "freebsd"))]
+    let pid = peer.pid.and_then(pid);
+    let basic = PassedCredentials::new(Uid::from_raw(peer.uid), Gid::from_raw(peer.gid), pid);
 
-    let fd = fd.as_fd();
+    #[cfg(target_os = "linux")]
+    let credentials = Credentials::new(
+        basic,
+        peer.groups
+            .unwrap_or_default()
+            .into_iter()
+            .map(Gid::from_raw)
+            .collect(),
+        peer.pidfd,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let credentials = Credentials::new(basic);
 
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    {
-        use std::os::fd::FromRawFd;
-
-        // Get SO_PEERCRED (uid, gid, pid).
-        let ucred = peer_ucred(fd)?;
-        // Where the socket holds no credentials of a peer, the kernel tells a user ID of -1, which
-        // no process has, rather than fail.
-        if ucred.uid == libc::uid_t::MAX {
-            return Err(no_peer(fd));
-        }
-        let uid = rustix::process::Uid::from_raw(ucred.uid);
-        // Linux returns a PID of 0 when the peer is invisible in the caller's PID namespace.
-        let pid = rustix::process::Pid::from_raw(ucred.pid);
-        let primary_gid = rustix::process::Gid::from_raw(ucred.gid);
-
-        // Get SO_PEERGROUPS if available (Linux-only).
-        #[cfg(target_os = "linux")]
-        let supplementary_gids = peer_groups(fd)?;
-
-        // Get SO_PEERPIDFD if available (Linux-only).
-        #[cfg(target_os = "linux")]
-        let process_fd = {
-            // FIXME: Replace `libc` usage with `rustix` API when it provides SO_PEERPIDFD
-            // sockopt: https://github.com/bytecodealliance/rustix/pull/1474
-            use core::mem::{MaybeUninit, size_of};
-
-            let mut pidfd = MaybeUninit::<libc::c_int>::zeroed();
-            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-
-            let ret = unsafe {
-                libc::getsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERPIDFD,
-                    pidfd.as_mut_ptr().cast(),
-                    &mut len,
-                )
-            };
-
-            // `getsockopt` returns `0` on success or `-1` on error.
-            if ret == 0 {
-                assert_eq!(
-                    len as usize,
-                    size_of::<libc::c_int>(),
-                    "unexpected getsockopt size"
-                );
-                let pidfd = unsafe { pidfd.assume_init() };
-                Some(unsafe { OwnedFd::from_raw_fd(pidfd) })
-            } else {
-                let err = io::Error::last_os_error();
-                // Leave the FD out where the kernel has none to give: Linux before 6.5 lacks the
-                // option (ENOPROTOOPT), and Linux before 6.16 has none for a process that has
-                // exited and been reaped (EINVAL or ESRCH).
-                if !matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOPROTOOPT | libc::EINVAL | libc::ESRCH)
-                ) {
-                    return Err(err);
-                }
-
-                None
-            }
-        };
-
-        #[cfg(target_os = "android")]
-        let creds = Credentials::new(PassedCredentials::new(uid, primary_gid, pid));
-        #[cfg(target_os = "linux")]
-        let creds = Credentials::new(
-            PassedCredentials::new(uid, primary_gid, pid),
-            supplementary_gids,
-            process_fd,
-        );
-
-        Ok(creds)
-    }
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        // FIXME: Replace with rustix API when it provides the required API:
-        // https://github.com/bytecodealliance/rustix/issues/1533
-        let mut uid: libc::uid_t = 0;
-        let mut gid: libc::gid_t = 0;
-
-        let ret = unsafe { libc::getpeereid(fd.as_raw_fd(), &mut uid, &mut gid) };
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let uid = rustix::process::Uid::from_raw(uid);
-        let gid = rustix::process::Gid::from_raw(gid);
-
-        // Platform-specific PID fetching.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let pid = {
-            let mut pid: libc::pid_t = 0;
-            let mut len = core::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-
-            let ret = unsafe {
-                libc::getsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_LOCAL,
-                    libc::LOCAL_PEERPID,
-                    (&raw mut pid).cast(),
-                    &mut len,
-                )
-            };
-
-            if ret == 0 {
-                rustix::process::Pid::from_raw(pid)
-            } else {
-                let err = io::Error::last_os_error();
-                // The socket tells the process of its peer only while it is connected to it,
-                // whereas `getpeereid()` tells the user and the group from what the socket kept of
-                // them.
-                if err.raw_os_error() != Some(libc::ENOTCONN) {
-                    return Err(err);
-                }
-
-                None
-            }
-        };
-
-        #[cfg(target_os = "openbsd")]
-        let pid = {
-            // OpenBSD's SO_PEERCRED returns struct sockpeercred { uid, gid, pid }.
-            #[repr(C)]
-            struct sockpeercred {
-                uid: libc::uid_t,
-                gid: libc::gid_t,
-                pid: libc::pid_t,
-            }
-
-            let mut creds = core::mem::MaybeUninit::<sockpeercred>::zeroed();
-            let mut len = core::mem::size_of::<sockpeercred>() as libc::socklen_t;
-
-            let ret = unsafe {
-                libc::getsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_PEERCRED,
-                    creds.as_mut_ptr().cast(),
-                    &mut len,
-                )
-            };
-
-            if ret != 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let creds = unsafe { creds.assume_init() };
-            rustix::process::Pid::from_raw(creds.pid)
-        };
-
-        #[cfg(target_os = "netbsd")]
-        let pid = {
-            // NetBSD's LOCAL_PEEREID returns struct unpcbid { pid, euid, egid }.
-            #[repr(C)]
-            struct unpcbid {
-                unp_pid: libc::pid_t,
-                unp_euid: libc::uid_t,
-                unp_egid: libc::gid_t,
-            }
-
-            const LOCAL_PEEREID: libc::c_int = 3;
-
-            let mut creds = core::mem::MaybeUninit::<unpcbid>::zeroed();
-            let mut len = core::mem::size_of::<unpcbid>() as libc::socklen_t;
-
-            let ret = unsafe {
-                libc::getsockopt(
-                    fd.as_raw_fd(),
-                    0, // SOL_LOCAL
-                    LOCAL_PEEREID,
-                    creds.as_mut_ptr().cast(),
-                    &mut len,
-                )
-            };
-
-            if ret != 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let creds = unsafe { creds.assume_init() };
-            rustix::process::Pid::from_raw(creds.unp_pid)
-        };
-
-        // FIXME: FreeBSD 13+ has cr_pid in xucred, DragonFly status unknown.
-        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        let pid = None;
-
-        Ok(Credentials::new(PassedCredentials::new(uid, gid, pid)))
-    }
-
-    #[cfg(not(any(
-        target_os = "android",
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "peer credentials not supported on this platform",
-        ))
-    }
+    Ok(credentials)
 }
 
-/// Read the connection-time credentials of the peer of the socket `fd`, using `SO_PEERCRED`.
-///
-/// rustix stores the PID in a nonzero type, but Linux returns zero when the peer is invisible in
-/// the caller's PID namespace. Constructing rustix's `UCred` with that zero causes undefined
-/// behavior (bytecodealliance/rustix#1698).
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn peer_ucred(fd: BorrowedFd<'_>) -> io::Result<libc::ucred> {
-    use std::os::fd::AsRawFd;
-
-    let mut ucred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `ucred` holds the `len` bytes that the call writes at most, and `fd` stays open for
-    // as long as the call lasts.
-    let ret = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut ucred).cast(),
-            &mut len,
-        )
-    };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(ucred)
-}
-
-/// The error of the credentials of the peer of `fd`, which holds none: `ENOTCONN` for a socket of
-/// a connection, as the BSDs fail `getpeereid(3)` with, and `EINVAL` for a socket of datagrams.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn no_peer(fd: BorrowedFd<'_>) -> io::Error {
-    use rustix::net::{SocketType, sockopt::socket_type};
-
-    let errno = match socket_type(fd) {
-        Ok(SocketType::STREAM | SocketType::SEQPACKET) => libc::ENOTCONN,
-        _ => libc::EINVAL,
-    };
-
-    io::Error::from_raw_os_error(errno)
-}
-
-/// The supplementary groups that the process of the peer of the socket `fd` had as it connected,
-/// from `SO_PEERGROUPS`: none on Linux before 4.13, which has no such option.
-///
-/// The kernel writes them to a buffer on the stack with a capacity of [`STACK_GROUPS`] groups, from
-/// where they are copied to a vector of their size: the lookup allocates once, and not at all for a
-/// peer with no supplementary groups. Only a peer with more groups than the buffer holds gets a
-/// buffer on the heap.
+/// The credentials of a process that came along with a message.
 #[cfg(target_os = "linux")]
-fn peer_groups(fd: BorrowedFd<'_>) -> io::Result<Vec<rustix::fs::Gid>> {
-    use rustix::fs::Gid;
-
-    let mut buffer: [libc::gid_t; STACK_GROUPS] = [0; STACK_GROUPS];
-    let count = match read_peer_groups(fd, &mut buffer) {
-        Ok(count) => count,
-        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    if count > buffer.len() {
-        return peer_groups_on_heap(fd, count);
-    }
-
-    Ok(buffer[..count].iter().copied().map(Gid::from_raw).collect())
+fn passed_credentials(credentials: zocket::Credentials) -> PassedCredentials {
+    PassedCredentials::new(
+        Uid::from_raw(credentials.uid),
+        Gid::from_raw(credentials.gid),
+        credentials.pid.and_then(pid),
+    )
 }
 
-/// The supplementary groups of the peer of the socket `fd`, read into a buffer on the heap with a
-/// capacity of `count` groups, or of as many groups as the peer has, if it has more.
-#[cfg(target_os = "linux")]
-fn peer_groups_on_heap(fd: BorrowedFd<'_>, mut count: usize) -> io::Result<Vec<rustix::fs::Gid>> {
-    use rustix::fs::Gid;
-
-    loop {
-        let mut buffer: Vec<libc::gid_t> = vec![0; count];
-        count = read_peer_groups(fd, &mut buffer)?;
-        if count <= buffer.len() {
-            buffer.truncate(count);
-
-            return Ok(buffer.into_iter().map(Gid::from_raw).collect());
-        }
-    }
-}
-
-/// Read the supplementary groups of the peer of the socket `fd` into the buffer `groups`, and
-/// return how many groups the peer has. If the buffer is too small for them, read none of them,
-/// and return a count larger than the capacity of the buffer.
-#[cfg(target_os = "linux")]
-fn read_peer_groups(fd: BorrowedFd<'_>, groups: &mut [libc::gid_t]) -> io::Result<usize> {
-    use std::os::fd::AsRawFd;
-
-    let size = size_of_val(groups);
-    let mut len = libc::socklen_t::try_from(size).unwrap_or(libc::socklen_t::MAX);
-    // SAFETY: The buffer `groups` holds the `len` bytes that the call writes at most, and `fd`
-    // stays open for as long as the call lasts.
-    let ret = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERGROUPS,
-            groups.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    // The kernel tells the size of the groups, whether they fit in the buffer or not.
-    let count = usize::try_from(len).unwrap_or(usize::MAX) / size_of::<libc::gid_t>();
-    if ret == 0 {
-        return Ok(count);
-    }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::ERANGE) if count > groups.len() => Ok(count),
-        _ => Err(err),
-    }
+/// The [`Pid`] of the process ID `pid`, unless a `pid_t` can't hold it.
+#[cfg(not(target_os = "freebsd"))]
+fn pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid).ok().and_then(Pid::from_raw)
 }
 
 /// Probe whether `user.*` extended attributes can be set on a fresh socket.
@@ -735,55 +339,9 @@ fn probe_socket_xattr() -> rustix::io::Result<bool> {
 #[cfg(target_os = "linux")]
 const VARLINK_XATTR: &str = "user.varlink";
 
-/// The maximum number of file descriptors that can be sent in a single message.
-///
-/// The value is based on what is used in `zbus`, which comes from sdbus.
-const MAX_FDS: usize = 1024;
-
-/// The flags of each [`recvmsg`]: the file descriptors that come along with the bytes are
-/// close-on-exec where the platform can receive them so.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-const RECV_FLAGS: rustix::net::RecvFlags = rustix::net::RecvFlags::CMSG_CLOEXEC;
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-)))]
-const RECV_FLAGS: rustix::net::RecvFlags = rustix::net::RecvFlags::empty();
-
-/// The flags of each [`sendmsg`]: a write to a peer that closed its end fails with `EPIPE` rather
-/// than raise `SIGPIPE`, which ends a process that doesn't ignore it, where the platform has the
-/// flag for that.
-#[cfg(not(any(target_vendor = "apple", target_os = "redox", target_os = "vita")))]
-const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::NOSIGNAL;
-// Apple's platforms have the flag from macOS 11 and iOS 14 on, and their earlier releases ignore
-// it, but rustix doesn't name it for them.
-#[cfg(target_vendor = "apple")]
-const SEND_FLAGS: rustix::net::SendFlags =
-    rustix::net::SendFlags::from_bits_retain(libc::MSG_NOSIGNAL as u32);
-#[cfg(any(target_os = "redox", target_os = "vita"))]
-const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::empty();
-
-/// The capacity of the buffer on the stack that [`peer_groups`] reads the supplementary groups of a
-/// peer into.
-///
-/// Linux allows a process up to `NGROUPS_MAX` groups, 65536, but most users are in a few, and a
-/// buffer for 128 takes 512 bytes.
-#[cfg(target_os = "linux")]
-const STACK_GROUPS: usize = 128;
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use core::mem::MaybeUninit;
     use std::os::{
         linux::net::SocketAddrExt,
         unix::net::{SocketAddr, UnixListener, UnixStream},
@@ -974,57 +532,19 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
     }
 
-    /// The supplementary groups of a peer are those of its process, read into the buffer on the
-    /// stack.
+    /// The supplementary groups of a peer are those of its process.
     ///
-    /// The peer of a socket pair is this process itself, so its groups are those of this process,
-    /// which has fewer of them than the buffer on the stack holds.
+    /// The peer of a socket pair is this process itself, so its groups are those of this process.
     #[test]
     fn peer_groups_are_those_of_its_process() {
         let (socket, _peer) = UnixStream::pair().unwrap();
 
-        let groups = peer_groups(socket.as_fd()).unwrap();
+        let creds = get_peer_credentials(&socket).unwrap();
 
-        assert_eq!(groups, rustix::process::getgroups().unwrap());
-    }
-
-    /// The lookup of the groups of a peer on the heap reads them all, whatever the capacity of its
-    /// buffer at first: with too little, it grows the buffer to fit them all, rather than asking
-    /// for them again with the same buffer, forever.
-    ///
-    /// The peer of a socket pair is this process itself, so its groups are those of this process.
-    /// The lookup starts with each capacity from none to one more than the number of groups of the
-    /// process, so in a process with two groups or more, as that of the user that CI runs the tests
-    /// as, some of the lookups have to grow their buffer.
-    #[test]
-    fn peer_groups_grow_the_buffer_to_fit_all_of_them() {
-        use core::time::Duration;
-        use std::{sync::mpsc, thread};
-
-        let groups = rustix::process::getgroups().unwrap();
-        let capacities = 0..=groups.len() + 1;
-        let (socket, _peer) = UnixStream::pair().unwrap();
-        let (sender, receiver) = mpsc::channel();
-        // The lookups run on a thread of their own, so that one that never ends fails the test.
-        thread::spawn({
-            let capacities = capacities.clone();
-            move || {
-                for capacity in capacities {
-                    let found = peer_groups_on_heap(socket.as_fd(), capacity).unwrap();
-                    sender.send(found).unwrap();
-                }
-            }
-        });
-
-        for capacity in capacities {
-            let found = receiver
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap_or_else(|_| panic!("the lookup from a capacity of {capacity} never ended"));
-            assert_eq!(
-                found, groups,
-                "the groups found from a capacity of {capacity}"
-            );
-        }
+        assert_eq!(
+            creds.unix_supplementary_group_ids(),
+            rustix::process::getgroups().unwrap()
+        );
     }
 
     #[test]
