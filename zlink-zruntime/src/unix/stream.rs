@@ -226,7 +226,7 @@ where
         fds: &[impl AsFd],
         #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
     ) -> Result<usize> {
-        // Convert to BorrowedFd for rustix.
+        // Convert to BorrowedFd for zocket.
         let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
 
         self.0
