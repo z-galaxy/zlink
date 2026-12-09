@@ -351,7 +351,8 @@ pub fn sendmsg(
 /// - **Linux/Android**: Uses `SO_PEERCRED` to get uid and pid. The pid is missing when the peer is
 ///   invisible in the caller's PID namespace. On Linux, also gets `SO_PEERPIDFD` for process FD,
 ///   and `SO_PEERGROUPS` for the supplementary groups, from Linux 4.13 on.
-/// - **macOS/iOS**: Uses `getpeereid()` for uid and `LOCAL_PEERPID` for pid.
+/// - **macOS/iOS**: Uses `getpeereid()` for uid and `LOCAL_PEERPID` for pid. The pid is missing
+///   once the peer closed its end.
 /// - **OpenBSD**: Uses `getpeereid()` for uid and `SO_PEERCRED` for pid.
 /// - **NetBSD**: Uses `getpeereid()` for uid and `LOCAL_PEEREID` for pid.
 /// - **FreeBSD/DragonFly**: Uses `getpeereid()` for uid. No PID (FIXME: use `LOCAL_PEERCRED`).
@@ -471,11 +472,19 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
                 )
             };
 
-            if ret != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            if ret == 0 {
+                rustix::process::Pid::from_raw(pid)
+            } else {
+                let err = io::Error::last_os_error();
+                // The socket tells the process of its peer only while it is connected to it,
+                // whereas `getpeereid()` tells the user and the group from what the socket kept of
+                // them.
+                if err.raw_os_error() != Some(libc::ENOTCONN) {
+                    return Err(err);
+                }
 
-            rustix::process::Pid::from_raw(pid)
+                None
+            }
         };
 
         #[cfg(target_os = "openbsd")]

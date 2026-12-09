@@ -76,6 +76,33 @@ async fn peer_credentials_unix_socket() {
     let _stream = connect_task.await.unwrap();
 }
 
+/// The credentials of a peer that closed its end are those that it had as it connected, but for
+/// its process ID on Apple's platforms, which tell it only while the peer is connected.
+#[tokio::test]
+async fn peer_credentials_of_a_peer_that_closed_its_end() {
+    let temp_dir = TempDir::new().unwrap();
+    let socket_path = temp_dir.path().join("test_closed_creds.sock");
+    let mut listener = unix::bind(&socket_path).unwrap();
+    let socket_path_clone = socket_path.clone();
+    let connect_task = tokio::spawn(async move {
+        tokio::net::UnixStream::connect(&socket_path_clone)
+            .await
+            .unwrap()
+    });
+    let mut connection = listener.accept().await.unwrap().unwrap();
+    // The client closes its end.
+    let _ = connect_task.await.unwrap();
+
+    let creds = connection.peer_credentials().await.unwrap();
+
+    creds_utils::verify_uid(creds).unwrap();
+    creds_utils::verify_gid(creds).unwrap();
+    #[cfg(target_vendor = "apple")]
+    assert_eq!(creds.process_id(), None);
+    #[cfg(not(target_vendor = "apple"))]
+    creds_utils::verify_pid(creds).unwrap();
+}
+
 /// Verify that explicitly-set credentials are sent via `SCM_CREDENTIALS` and received on the peer.
 #[cfg(target_os = "linux")]
 #[tokio::test]
