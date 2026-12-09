@@ -64,6 +64,12 @@
 //!   descriptors to it fail with `EPERM`. A peer can also choose to not receive them, in which case
 //!   they are dropped. `sd-varlink`, for example, only receives them on connections set up to
 //!   accept file descriptors. zlink always receives them and leaves `SO_PASSRIGHTS` on.
+//! * A message gets all of its file descriptors or none. Linux drops them from the first that the
+//!   receiving process can't take, such as when it has as many open as its limit (`RLIMIT_NOFILE`)
+//!   allows or when a security module refuses it one, and hands out the message all the same. zlink
+//!   then closes those before it, as `sd-varlink` does, and logs a warning: the message comes
+//!   without any, and the messages after it come with their own. FreeBSD and Apple's platforms fail
+//!   the read instead, and with it the receiving of the message.
 //! * Linux limits the number of file descriptors sent at once, and hence per message, to 253.
 //!
 //! [`proxy`]: macro@crate::proxy

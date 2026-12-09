@@ -2271,6 +2271,7 @@ dependencies = [
  "zlink-idl",
  "zlink-macros",
  "zlink-names",
+ "zocket",
  "zoter",
 ]
 
@@ -2353,6 +2354,15 @@ dependencies = [
  "tempfile",
  "zlink-core",
  "zruntime",
+]
+
+[[package]]
+name = "zocket"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e135c7bef2e32e630188d4cebaf2306b9e3a4cc5ce23998b5679ba4ef5398828"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

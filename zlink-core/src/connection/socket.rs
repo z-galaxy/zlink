@@ -239,8 +239,10 @@ pub mod impl_for_doc {
 ///
 /// Implementations of [`ReadHalf`] must return the file descriptors received by the same `recvmsg`
 /// call as the bytes, since the [file descriptor passing] convention associates file descriptors
-/// with the message whose first byte came with them. Implementations for Unix domain sockets can
-/// use the hidden `zlink_core::unix_utils::recvmsg` helper, which does that.
+/// with the message whose first byte came with them. They must return none of them where the kernel
+/// dropped some (`MSG_CTRUNC`), as a message gets all of its file descriptors or none.
+/// Implementations for Unix domain sockets can use the hidden `zlink_core::unix_utils::recvmsg`
+/// helper, which does both.
 ///
 /// [file descriptor passing]: crate::connection#file-descriptor-passing
 #[derive(Debug)]

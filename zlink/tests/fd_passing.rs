@@ -50,6 +50,24 @@ async fn fds_arrive_with_their_call() {
     }
 }
 
+/// The file descriptors that come along with a call are close-on-exec, so that no program that the
+/// process executes inherits them.
+#[tokio::test]
+async fn fds_arrive_close_on_exec() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fd-passing.sock");
+    let mut listener = unix::bind(&path).unwrap();
+    let mut client = unix::connect(&path).await.unwrap();
+    let mut server = listener.accept().await.unwrap().unwrap();
+
+    client.send_call(&call(0), vec![fd().into()]).await.unwrap();
+
+    let (_, fds) = server.receive_call::<Methods>().await.unwrap();
+    assert_eq!(fds.len(), 1);
+    let flags = rustix::io::fcntl_getfd(&fds[0]).unwrap();
+    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+}
+
 fn call(n: u32) -> Call<Methods> {
     Call::new(Methods::Pass { n }).set_oneway(true)
 }
