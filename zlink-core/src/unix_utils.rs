@@ -281,7 +281,7 @@ pub fn sendmsg(
     fds: &[BorrowedFd<'_>],
     #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
 ) -> io::Result<usize> {
-    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, sendmsg};
     use std::io::IoSlice;
 
     #[cfg(target_os = "linux")]
@@ -321,7 +321,7 @@ pub fn sendmsg(
     }
 
     let iov = [IoSlice::new(buf)];
-    sendmsg(fd.as_fd(), &iov, &mut control, SendFlags::empty()).map_err(io::Error::from)
+    sendmsg(fd.as_fd(), &iov, &mut control, SEND_FLAGS).map_err(io::Error::from)
 }
 
 /// Get the peer credentials from a Unix socket.
@@ -716,6 +716,19 @@ const RECV_FLAGS: rustix::net::RecvFlags = rustix::net::RecvFlags::CMSG_CLOEXEC;
 )))]
 const RECV_FLAGS: rustix::net::RecvFlags = rustix::net::RecvFlags::empty();
 
+/// The flags of each [`sendmsg`]: a write to a peer that closed its end fails with `EPIPE` rather
+/// than raise `SIGPIPE`, which ends a process that doesn't ignore it, where the platform has the
+/// flag for that.
+#[cfg(not(any(target_vendor = "apple", target_os = "redox", target_os = "vita")))]
+const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::NOSIGNAL;
+// Apple's platforms have the flag from macOS 11 and iOS 14 on, and their earlier releases ignore
+// it, but rustix doesn't name it for them.
+#[cfg(target_vendor = "apple")]
+const SEND_FLAGS: rustix::net::SendFlags =
+    rustix::net::SendFlags::from_bits_retain(libc::MSG_NOSIGNAL as u32);
+#[cfg(any(target_os = "redox", target_os = "vita"))]
+const SEND_FLAGS: rustix::net::SendFlags = rustix::net::SendFlags::empty();
+
 /// The capacity of the buffer on the stack that [`peer_groups`] reads the supplementary groups of a
 /// peer into.
 ///
@@ -822,6 +835,49 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     }
 
+    /// A write to a peer that closed its end fails with `EPIPE`, and raises no `SIGPIPE`, which
+    /// ends a process that doesn't ignore it.
+    #[test]
+    fn a_write_to_a_peer_that_is_gone_raises_no_sigpipe() {
+        // The thread blocks `SIGPIPE`, so that a `SIGPIPE` that the write raises stays pending on
+        // it, where `sigpending` finds it: the test harness ignores the signal, but Linux ignores
+        // no signal that is blocked.
+        std::thread::spawn(|| {
+            let sigpipe = signal_set(libc::SIGPIPE);
+            // SAFETY: `sigpipe` is a set that `sigemptyset` initialized, and the old mask isn't
+            // asked for.
+            let ret =
+                unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &sigpipe, core::ptr::null_mut()) };
+            assert_eq!(ret, 0);
+
+            // The peer's end is dropped at the end of the statement.
+            let (a, _) = UnixStream::pair().unwrap();
+            let err = sendmsg(&a, b"x", &[], None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+            let mut pending = MaybeUninit::<libc::sigset_t>::uninit();
+            // SAFETY: `pending` has room for a set, which `sigpending` fills.
+            assert_eq!(unsafe { libc::sigpending(pending.as_mut_ptr()) }, 0);
+            // SAFETY: `sigpending` filled the set above.
+            let pending = unsafe { pending.assume_init() };
+            // SAFETY: `pending` is a set that `sigpending` filled.
+            let raised = unsafe { libc::sigismember(&pending, libc::SIGPIPE) } == 1;
+            if raised {
+                // Take the signal, so that the thread doesn't end with it pending.
+                let at_once = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: `sigpipe` and `at_once` are initialized, and the information on the
+                // signal isn't asked for.
+                unsafe { libc::sigtimedwait(&sigpipe, core::ptr::null_mut(), &at_once) };
+            }
+            assert!(!raised, "the write raised `SIGPIPE`");
+        })
+        .join()
+        .unwrap();
+    }
+
     /// The supplementary groups of a peer are those of its process, read into the buffer on the
     /// stack.
     ///
@@ -889,5 +945,18 @@ mod tests {
         } else {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
         }
+    }
+
+    /// The set of signals that holds `signal` alone.
+    fn signal_set(signal: libc::c_int) -> libc::sigset_t {
+        let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `set` has room for a set, which `sigemptyset` initializes.
+        assert_eq!(unsafe { libc::sigemptyset(set.as_mut_ptr()) }, 0);
+        // SAFETY: `sigemptyset` initialized the set above.
+        let mut set = unsafe { set.assume_init() };
+        // SAFETY: `set` is a set that `sigemptyset` initialized.
+        assert_eq!(unsafe { libc::sigaddset(&mut set, signal) }, 0);
+
+        set
     }
 }
