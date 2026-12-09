@@ -208,14 +208,14 @@ impl ReadHalf for MockReadHalf {
 impl connection::socket::FetchPeerCredentials for MockReadHalf {
     async fn fetch_peer_credentials(&self) -> std::io::Result<connection::Credentials> {
         // For mock sockets, return credentials of the current process.
-        let uid = rustix::process::getuid();
-        let pid = rustix::process::getpid();
-        let gid = rustix::process::getgid();
+        let uid = connection::Uid::from_raw(rustix::process::getuid().as_raw());
+        let pid = connection::Pid::from_raw(std::process::id());
+        let gid = connection::Gid::from_raw(rustix::process::getgid().as_raw());
 
         #[cfg(target_os = "linux")]
         {
             Ok(connection::Credentials::new(
-                connection::PassedCredentials::new(uid, gid, Some(pid)),
+                connection::PassedCredentials::new(uid, gid, pid),
                 vec![],
                 None,
             ))
@@ -224,7 +224,7 @@ impl connection::socket::FetchPeerCredentials for MockReadHalf {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(connection::Credentials::new(
-                connection::PassedCredentials::new(uid, gid, Some(pid)),
+                connection::PassedCredentials::new(uid, gid, pid),
             ))
         }
     }

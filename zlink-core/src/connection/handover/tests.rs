@@ -261,7 +261,7 @@ fn refused_records() {
             .map(|fd| fd.try_clone_to_owned().unwrap())
             .collect()
     };
-    let credentials = |pid: i32, uid: u32, gid: u32| {
+    let credentials = |pid: i64, uid: u32, gid: u32| {
         edited(&record, |json| {
             json["receivedCredentials"] = json!({ "pid": pid, "uid": uid, "gid": gid });
         })
@@ -291,6 +291,7 @@ fn refused_records() {
         // Credentials of no process.
         credentials(0, 1000, 100),
         credentials(-1, 1000, 100),
+        credentials(i64::from(i32::MAX) + 1, 1000, 100),
         // Credentials of no user.
         credentials(1, u32::MAX, 100),
         // Credentials of no group.

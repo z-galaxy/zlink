@@ -10,7 +10,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
 };
 
-use crate::connection::{Credentials, Gid, PassedCredentials, Pid, Uid, socket::ReadResult};
+use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
 
 /// Receive a message from a Unix socket, including any file descriptors.
 ///
@@ -260,11 +260,9 @@ pub fn sendmsg(
     #[cfg(target_os = "linux")]
     if let Some(creds) = creds {
         let credentials = zocket::Credentials {
-            pid: creds
-                .process_id()
-                .and_then(|pid| u32::try_from(pid.as_raw_pid()).ok()),
-            uid: creds.unix_user_id().as_raw(),
-            gid: creds.unix_primary_group_id().as_raw(),
+            pid: creds.process_id(),
+            uid: creds.unix_user_id(),
+            gid: creds.unix_primary_group_id(),
         };
 
         return zocket::sendmsg_with_credentials(fd, &buffers, fds, &credentials);
@@ -279,22 +277,10 @@ pub fn sendmsg(
 /// tells.
 pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
     let peer = zocket::peer_credentials(fd)?;
-    let basic = PassedCredentials::new(
-        Uid::from_raw(peer.uid),
-        Gid::from_raw(peer.gid),
-        peer.pid.and_then(pid),
-    );
+    let basic = PassedCredentials::new(peer.uid, peer.gid, peer.pid);
 
     #[cfg(target_os = "linux")]
-    let credentials = Credentials::new(
-        basic,
-        peer.groups
-            .unwrap_or_default()
-            .into_iter()
-            .map(Gid::from_raw)
-            .collect(),
-        peer.pidfd,
-    );
+    let credentials = Credentials::new(basic, peer.groups.unwrap_or_default(), peer.pidfd);
     #[cfg(not(target_os = "linux"))]
     let credentials = Credentials::new(basic);
 
@@ -304,16 +290,7 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 /// The credentials of a process that came along with a message.
 #[cfg(target_os = "linux")]
 fn passed_credentials(credentials: zocket::Credentials) -> PassedCredentials {
-    PassedCredentials::new(
-        Uid::from_raw(credentials.uid),
-        Gid::from_raw(credentials.gid),
-        credentials.pid.and_then(pid),
-    )
-}
-
-/// The [`Pid`] of the process ID `pid`, unless a `pid_t` can't hold it.
-fn pid(pid: u32) -> Option<Pid> {
-    i32::try_from(pid).ok().and_then(Pid::from_raw)
+    PassedCredentials::new(credentials.uid, credentials.gid, credentials.pid)
 }
 
 /// Probe whether `user.*` extended attributes can be set on a fresh socket.
@@ -360,6 +337,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::connection::{Gid, Uid};
 
     #[test]
     fn socket_role_tags_round_trip() {
@@ -440,8 +418,9 @@ mod tests {
         use std::io::Read;
 
         let (a, mut b) = UnixStream::pair().unwrap();
-        let uid = rustix::process::getuid();
-        let creds = PassedCredentials::new(uid, rustix::process::getgid(), None);
+        let uid = Uid::from_raw(rustix::process::getuid().as_raw());
+        let gid = Gid::from_raw(rustix::process::getgid().as_raw());
+        let creds = PassedCredentials::new(uid, gid, None);
         let err = sendmsg(&a, b"x", &[], Some(&creds)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         // Nothing went over the socket.
@@ -553,10 +532,12 @@ mod tests {
 
         let creds = get_peer_credentials(&socket).unwrap();
 
-        assert_eq!(
-            creds.unix_supplementary_group_ids(),
-            rustix::process::getgroups().unwrap()
-        );
+        let groups: Vec<_> = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(|gid| Gid::from_raw(gid.as_raw()))
+            .collect();
+        assert_eq!(creds.unix_supplementary_group_ids(), groups);
     }
 
     #[test]

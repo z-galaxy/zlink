@@ -4,10 +4,9 @@
 
 use crate::{
     Call,
-    connection::{PassedCredentials, write_connection::WriteConnection},
+    connection::{Gid, PassedCredentials, Pid, Uid, write_connection::WriteConnection},
     test_utils::mock_socket::MockWriteHalf,
 };
-use rustix::process::{Gid, Pid, Uid};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -18,9 +17,7 @@ enum TestMethod {
 }
 
 fn sample_creds() -> PassedCredentials {
-    // SAFETY: 1 is a valid PID.
-    let pid = Pid::from_raw(1).unwrap();
-    PassedCredentials::new(Uid::ROOT, Gid::ROOT, Some(pid))
+    PassedCredentials::new(Uid::from_raw(1000), Gid::from_raw(100), Pid::from_raw(4242))
 }
 
 #[tokio::test]
@@ -43,7 +40,9 @@ async fn credentials_sent_after_set() {
 
     let written = write_conn.write_half().credentials_written();
     assert_eq!(written.len(), 1);
-    assert_eq!(written[0].unix_user_id(), Uid::ROOT);
+    assert_eq!(written[0].unix_user_id(), Uid::from_raw(1000));
+    assert_eq!(written[0].unix_primary_group_id(), Gid::from_raw(100));
+    assert_eq!(written[0].process_id(), Pid::from_raw(4242));
 }
 
 #[tokio::test]

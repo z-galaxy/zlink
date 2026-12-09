@@ -5,9 +5,11 @@ use crate::{Connection, test_utils::mock_socket::MockSocket};
 #[tokio::test]
 #[cfg(feature = "std")]
 async fn peer_credentials_mock_socket() {
+    use crate::connection::{Pid, Uid};
+
     // Get the expected credentials of the current process.
-    let expected_uid = rustix::process::getuid();
-    let expected_pid = rustix::process::getpid();
+    let expected_uid = Uid::from_raw(rustix::process::getuid().as_raw());
+    let expected_pid = Pid::from_raw(std::process::id()).unwrap();
 
     // Create a mock socket with some dummy responses.
     let socket = MockSocket::with_responses(&[]);

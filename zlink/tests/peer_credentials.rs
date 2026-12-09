@@ -109,7 +109,10 @@ async fn peer_credentials_of_a_peer_that_closed_its_end() {
 async fn passed_credentials_over_unix_socket() {
     use serde::{Deserialize, Serialize};
     use serde_prefix_all::prefix_all;
-    use zlink::{Call, connection::PassedCredentials};
+    use zlink::{
+        Call,
+        connection::{Gid, PassedCredentials, Pid, Uid},
+    };
 
     #[prefix_all("org.example.")]
     #[derive(Debug, Serialize, Deserialize)]
@@ -123,15 +126,15 @@ async fn passed_credentials_over_unix_socket() {
 
     let mut listener = unix::bind(&socket_path).unwrap();
 
+    let uid = Uid::from_raw(rustix::process::getuid().as_raw());
+    let gid = Gid::from_raw(rustix::process::getgid().as_raw());
+    let pid = Pid::from_raw(std::process::id()).unwrap();
+
     let socket_path_clone = socket_path.clone();
     let client_task = tokio::spawn(async move {
         let mut client = unix::connect(&socket_path_clone).await.unwrap();
 
-        let creds = PassedCredentials::new(
-            rustix::process::getuid(),
-            rustix::process::getgid(),
-            Some(rustix::process::getpid()),
-        );
+        let creds = PassedCredentials::new(uid, gid, Some(pid));
         client.set_credentials(Some(creds));
 
         client
@@ -146,9 +149,9 @@ async fn passed_credentials_over_unix_socket() {
     let received = server
         .received_credentials()
         .expect("credentials should be received");
-    assert_eq!(received.unix_user_id(), rustix::process::getuid());
-    assert_eq!(received.unix_primary_group_id(), rustix::process::getgid());
-    assert_eq!(received.process_id(), Some(rustix::process::getpid()));
+    assert_eq!(received.unix_user_id(), uid);
+    assert_eq!(received.unix_primary_group_id(), gid);
+    assert_eq!(received.process_id(), Some(pid));
 
     client_task.await.unwrap();
 }
