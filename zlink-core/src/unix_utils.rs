@@ -21,10 +21,24 @@ use crate::connection::{Credentials, Gid, PassedCredentials, Pid, Uid, socket::R
 /// closed its end, and all that it sent was read. On Linux and Android, a peer that closes its end
 /// without reading all that it was sent makes a read of a stream socket fail with `ECONNRESET` once
 /// all that it sent was read, which this returns as 0 bytes too.
+///
+/// If the kernel dropped some of the file descriptors that came along with the bytes, as Linux does
+/// from the first that the process can't take, such as when it has as many open as its limit
+/// allows, this closes those before it and returns the bytes without any, with a warning: a
+/// message gets all of its file descriptors or none. FreeBSD and Apple's platforms fail such a read
+/// instead, and the next read takes its bytes, without the file descriptors.
 #[doc(hidden)]
 pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
     let received = zocket::recvmsg(fd, buf)?;
-    let result = ReadResult::new(received.len).set_fds(received.fds);
+    let mut fds = received.fds;
+    if received.control_truncated {
+        warn!(
+            "The kernel dropped some of the file descriptors of a message, which is received \
+             without any"
+        );
+        fds.clear();
+    }
+    let result = ReadResult::new(received.len).set_fds(fds);
     #[cfg(target_os = "linux")]
     let result = result.set_credentials(received.credentials.map(passed_credentials));
 
