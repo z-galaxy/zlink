@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.10.0 - 2026-12-10
+
+### ✨ Added
+- Tell the process ID of the peer on FreeBSD.
+- Add `Unsaved` to hand over a `MultiServer` made with a closure.
+- Hand a `MultiServer`'s services' state over with its connections. #381
+- Hand a `Server`'s service state over along with its connections.
+- Add a server with a service per connection. #369
+- Make the streams of `more` methods implement `Debug`.
+
+### 💥 Breaking
+- Take `Uid`, `Gid` and `Pid` from zocket rather than rustix.
+- Send borrowed and shared FDs along with messages. #373
+- Give services a `PeerInfo` rather than the connection.
+- Make `Chain::send` return an `impl Stream`, which can be `Send`. #374
+- Make the PID optional in `Credentials` and `PassedCredentials`.
+
+### 📦 Dependencies
+- Pass file descriptors and credentials through zocket 0.2.
+- Drop the dependency on rustix. #385
+
+### 📝 Documentation
+- Refer to the 0.10 releases.
+
+### 🐛 Fixed
+- Receive none of a message's FDs if the kernel drops any.
+- Fail the credentials of sockets with no peer on Linux.
+- Tell the credentials of a closed peer on macOS and iOS.
+- Report a connection reset as the end of the input on Linux.
+- Send with MSG_NOSIGNAL, so that a write to a peer that's gone fails rather than raise SIGPIPE.
+- Receive file descriptors close-on-exec.
+- Fix a use-after-free when server connections move while reads are pending.
+- Handle unavailable peer pidfds.
+- Fetch peer credentials across PID namespaces.
+- Return peer credentials on Linux before 4.13, without groups.
+- Don't hang on a peer with more than 128 supplementary groups.
+
+### ⚡️ Performance
+- Allocate once, if at all, for a peer's supplementary groups.
+
+### ✅ Testing
+- Test that a chain's replies stream keeps its read in flight.
+- Test that a chain's replies stream ends at a malformed reply.
+
 ## 0.9.1 - 2026-11-19
 
 ### ✨ Added

@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.10.0 - 2026-12-10
+
+### ✨ Added
+- Make the streams of `more` methods implement `Debug`.
+
+### 💥 Breaking
+- Send borrowed and shared FDs along with messages. #373
+- Give services a `PeerInfo` rather than the connection.
+- Replace `#[zlink(connection)]` parameters of interface methods with `#[zlink(peer_info)]` ones.
+- Make `Chain::send` return an `impl Stream`, which can be `Send`. #374
+
+### 📝 Documentation
+- Refer to the 0.10 releases.
+- Document that `more` methods need owned reply and error types.
+
+### 🐛 Fixed
+- Reject `#[zlink(...)]` on parameters not named by an ident.
+- Keep the `mut` and types of inlined methods' parameters.
+
 ## 0.9.1 - 2026-11-19
 
 ### 📦 Dependencies
