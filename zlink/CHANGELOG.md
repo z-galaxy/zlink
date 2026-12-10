@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.10.0 - 2026-12-10
+
+### ✨ Added
+- Tell the process ID of the peer on FreeBSD.
+- Add `Unsaved` to hand over a `MultiServer` made with a closure.
+- Hand a `MultiServer`'s services' state over with its connections. #381
+- Hand a `Server`'s service state over along with its connections.
+- Add a server with a service per connection. #369
+
+### 💥 Breaking
+- Take `Uid`, `Gid` and `Pid` from zocket rather than rustix.
+- Send borrowed and shared FDs along with messages. #373
+- Give services a `PeerInfo` rather than the connection.
+- Replace `#[zlink(connection)]` parameters of interface methods with `#[zlink(peer_info)]` ones.
+- Make `Chain::send` return an `impl Stream`, which can be `Send`. #374
+- Make the PID optional in `Credentials` and `PassedCredentials`.
+
+### 📝 Documentation
+- Refer to the 0.10 releases.
+- Say that DragonFly BSD tells no process ID of a peer.
+
+### 🐛 Fixed
+- Receive none of a message's FDs if the kernel drops any.
+- Tell the credentials of a closed peer on macOS and iOS.
+- Receive file descriptors close-on-exec.
+- Fix a use-after-free when server connections move while reads are pending.
+
+### ✅ Testing
+- Test that a call whose FDs can't be duplicated queues nothing.
+- Test handing services' state over along with their connections.
+- Test serving each connection with a service of its own.
+
 ## 0.9.1 - 2026-11-19
 
 ### ✨ Added
