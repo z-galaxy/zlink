@@ -2,8 +2,7 @@
 
 #![cfg(feature = "server")]
 
-use rustix::process::Pid;
-use zlink::connection::Credentials;
+use zlink::connection::{Credentials, Gid, Pid, Uid};
 
 /// Verify that the given credentials match the current process.
 ///
@@ -19,7 +18,7 @@ pub fn verify_credentials(creds: &Credentials) -> Result<(), &'static str> {
 
 /// Verify UID matches current process.
 pub fn verify_uid(creds: &Credentials) -> Result<(), &'static str> {
-    let expected_uid = rustix::process::getuid();
+    let expected_uid = Uid::from_raw(rustix::process::getuid().as_raw());
     if creds.unix_user_id() != expected_uid {
         return Err("UID does not match current process");
     }
@@ -28,7 +27,7 @@ pub fn verify_uid(creds: &Credentials) -> Result<(), &'static str> {
 
 /// Verify GID matches current process.
 pub fn verify_gid(creds: &Credentials) -> Result<(), &'static str> {
-    let expected_gid = rustix::process::getgid();
+    let expected_gid = Gid::from_raw(rustix::process::getgid().as_raw());
     if creds.unix_primary_group_id() != expected_gid {
         return Err("GID does not match current process");
     }
@@ -39,7 +38,7 @@ pub fn verify_gid(creds: &Credentials) -> Result<(), &'static str> {
 ///
 /// On FreeBSD before 13, and on DragonFly BSD, the PID is missing.
 pub fn verify_pid(creds: &Credentials) -> Result<(), &'static str> {
-    let expected_pid = rustix::process::getpid();
+    let expected_pid = Pid::from_raw(std::process::id()).unwrap();
     let pid_ok = is_pid_valid(creds.process_id(), expected_pid);
     if !pid_ok {
         return Err("PID does not match current process");
@@ -79,12 +78,12 @@ pub fn verify_pidfd(creds: &Credentials) -> Result<(), &'static str> {
     let fdinfo =
         std::fs::read_to_string(&fdinfo_path).map_err(|_| "Failed to read fdinfo for pidfd")?;
 
-    let expected_pid = rustix::process::getpid();
+    let expected_pid = Pid::from_raw(std::process::id()).unwrap();
     let pid_matches = fdinfo
         .lines()
         .find(|line| line.starts_with("Pid:"))
         .and_then(|line| line.strip_prefix("Pid:"))
-        .and_then(|s| s.trim().parse::<i32>().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
         .and_then(Pid::from_raw)
         .is_some_and(|pid| pid == expected_pid);
 

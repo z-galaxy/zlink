@@ -53,7 +53,6 @@ use std::{
     sync::Arc,
 };
 
-use rustix::net::{AddressFamily, SocketType, sockopt};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
@@ -63,7 +62,7 @@ use super::{
     socket::{IntoStd, Socket},
     write_connection::MessageFds,
 };
-use crate::Fd;
+use crate::{Fd, unix_utils};
 
 impl<S> Connection<S>
 where
@@ -202,7 +201,7 @@ impl Handover {
             .received_credentials
             .as_deref()
             .map(|creds| Credentials {
-                pid: creds.process_id().map(Pid::as_raw_pid),
+                pid: creds.process_id().map(Pid::as_raw),
                 uid: creds.unix_user_id().as_raw(),
                 gid: creds.unix_primary_group_id().as_raw(),
             });
@@ -301,9 +300,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
 
     let mut fds = fds.into_iter();
     let socket = fds.next().ok_or_else(malformed)?;
-    let unix_stream = sockopt::socket_type(&socket).is_ok_and(|kind| kind == SocketType::STREAM)
-        && sockopt::socket_domain(&socket).is_ok_and(|domain| domain == AddressFamily::UNIX);
-    if !unix_stream {
+    if !unix_utils::is_unix_stream(&socket) {
         return Err(malformed());
     }
     let mut take_fds = |count: usize| -> io::Result<Vec<OwnedFd>> {
@@ -414,7 +411,7 @@ struct UnwrittenFds {
 struct Credentials {
     /// The ID of the process, where it's known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pid: Option<i32>,
+    pid: Option<u32>,
     /// The ID of its user.
     uid: u32,
     /// The ID of its group.
@@ -424,10 +421,12 @@ struct Credentials {
 impl Credentials {
     /// The credentials, which name a user and a group, and the process where it's known.
     fn passed(self) -> io::Result<Arc<PassedCredentials>> {
-        // No process has an ID of 0 or below, and -1 names no user or group.
-        if self.pid.is_some_and(|pid| pid <= 0) || self.uid == u32::MAX || self.gid == u32::MAX {
+        // -1 names no user or group.
+        if self.uid == u32::MAX || self.gid == u32::MAX {
             return Err(malformed());
         }
+        // Nor does any process have an ID of 0, or one that a `pid_t` can't hold, which `Pid`
+        // refuses.
         let pid = self
             .pid
             .map(|pid| Pid::from_raw(pid).ok_or_else(malformed))

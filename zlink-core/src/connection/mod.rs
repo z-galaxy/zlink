@@ -100,7 +100,7 @@ pub use read_connection::ReadConnection;
 mod rewind;
 pub use rewind::Rewind;
 #[cfg(feature = "std")]
-pub use rustix::{process::Gid, process::Pid, process::Uid};
+pub use zocket::{Gid, Pid, Uid};
 pub mod chain;
 pub mod socket;
 #[cfg(test)]

@@ -6,9 +6,12 @@
 
 #![cfg(all(feature = "server", target_os = "linux"))]
 
-use std::os::{
-    fd::{AsFd, OwnedFd},
-    unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+use std::{
+    ffi::CStr,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+    },
 };
 
 use tempfile::TempDir;
@@ -82,7 +85,7 @@ async fn set_xattr_on_entrypoint() {
 
     if socket_xattr_supported() {
         result.unwrap();
-        assert_eq!(read_lxattr(&socket_path, "user.zlink.test").unwrap(), b"1");
+        assert_eq!(read_lxattr(&socket_path, c"user.zlink.test").unwrap(), b"1");
     } else {
         match result.unwrap_err() {
             Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::Unsupported),
@@ -111,7 +114,7 @@ async fn relative_bind_path_is_never_used_for_xattrs() {
     // A relative path is not trusted at all: the socket inode is not tagged, no attribute is
     // written anywhere and the caller learns why.
     assert!(read_lxattr(bind_dir.path().join("relative.sock"), VARLINK_XATTR).is_err());
-    assert!(read_lxattr(&decoy, "user.zlink.test").is_err());
+    assert!(read_lxattr(&decoy, c"user.zlink.test").is_err());
     match result.unwrap_err() {
         Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
         e => panic!("unexpected error: {e:?}"),
@@ -145,4 +148,4 @@ async fn set_xattr_on_adopted_listener_fails() {
     }
 }
 
-const VARLINK_XATTR: &str = "user.varlink";
+const VARLINK_XATTR: &CStr = c"user.varlink";

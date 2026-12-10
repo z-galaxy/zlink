@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::cell::RefCell;
 #[cfg(feature = "std")]
-use rustix::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 /// Mock socket implementation for testing.
 ///
@@ -208,14 +208,16 @@ impl ReadHalf for MockReadHalf {
 impl connection::socket::FetchPeerCredentials for MockReadHalf {
     async fn fetch_peer_credentials(&self) -> std::io::Result<connection::Credentials> {
         // For mock sockets, return credentials of the current process.
-        let uid = rustix::process::getuid();
-        let pid = rustix::process::getpid();
-        let gid = rustix::process::getgid();
+        // SAFETY: The call takes nothing, and always succeeds.
+        let uid = connection::Uid::from_raw(unsafe { libc::getuid() });
+        let pid = connection::Pid::from_raw(std::process::id());
+        // SAFETY: The call takes nothing, and always succeeds.
+        let gid = connection::Gid::from_raw(unsafe { libc::getgid() });
 
         #[cfg(target_os = "linux")]
         {
             Ok(connection::Credentials::new(
-                connection::PassedCredentials::new(uid, gid, Some(pid)),
+                connection::PassedCredentials::new(uid, gid, pid),
                 vec![],
                 None,
             ))
@@ -224,7 +226,7 @@ impl connection::socket::FetchPeerCredentials for MockReadHalf {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(connection::Credentials::new(
-                connection::PassedCredentials::new(uid, gid, Some(pid)),
+                connection::PassedCredentials::new(uid, gid, pid),
             ))
         }
     }
@@ -371,10 +373,7 @@ impl WriteHalf for MockWriteHalf {
                 // In real implementation, the OS would transfer them.
                 let owned_fds: Vec<OwnedFd> = borrowed_fds
                     .iter()
-                    .map(|fd| {
-                        rustix::io::fcntl_dupfd_cloexec(fd, 0)
-                            .map_err(|e| crate::Error::Io(e.into()))
-                    })
+                    .map(|fd| fd.try_clone_to_owned().map_err(crate::Error::Io))
                     .collect::<crate::Result<Vec<_>>>()?;
                 self.fds_written.borrow_mut().push(owned_fds);
                 self.raw_fds_written

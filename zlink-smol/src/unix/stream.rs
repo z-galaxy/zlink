@@ -151,7 +151,7 @@ impl socket::WriteHalf for WriteHalf {
     ) -> Result<usize> {
         use std::{future::poll_fn, task::Poll};
 
-        // Convert to BorrowedFd for rustix.
+        // Convert to BorrowedFd for zocket.
         let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
 
         poll_fn(|cx| {
