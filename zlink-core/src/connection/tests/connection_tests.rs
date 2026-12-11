@@ -8,7 +8,8 @@ async fn peer_credentials_mock_socket() {
     use crate::connection::{Pid, Uid};
 
     // Get the expected credentials of the current process.
-    let expected_uid = Uid::from_raw(rustix::process::getuid().as_raw());
+    // SAFETY: `getuid` has no preconditions, and can't fail.
+    let expected_uid = Uid::from_raw(unsafe { libc::getuid() });
     let expected_pid = Pid::from_raw(std::process::id()).unwrap();
 
     // Create a mock socket with some dummy responses.

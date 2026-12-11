@@ -2,7 +2,11 @@
 
 #![cfg(feature = "server")]
 
-use std::{fs::File, os::fd::OwnedFd};
+use std::{
+    fs::File,
+    io,
+    os::fd::{AsRawFd, OwnedFd},
+};
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -64,8 +68,10 @@ async fn fds_arrive_close_on_exec() {
 
     let (_, fds) = server.receive_call::<Methods>().await.unwrap();
     assert_eq!(fds.len(), 1);
-    let flags = rustix::io::fcntl_getfd(&fds[0]).unwrap();
-    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+    // SAFETY: `F_GETFD` takes no argument, and `fds[0]` is open.
+    let flags = unsafe { libc::fcntl(fds[0].as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0, "{}", io::Error::last_os_error());
+    assert_ne!(flags & libc::FD_CLOEXEC, 0, "{flags:#x}");
 }
 
 fn call(n: u32) -> Call<Methods> {

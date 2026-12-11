@@ -111,7 +111,7 @@ async fn passed_credentials_over_unix_socket() {
     use serde_prefix_all::prefix_all;
     use zlink::{
         Call,
-        connection::{Gid, PassedCredentials, Pid, Uid},
+        connection::{PassedCredentials, Pid},
     };
 
     #[prefix_all("org.example.")]
@@ -126,8 +126,8 @@ async fn passed_credentials_over_unix_socket() {
 
     let mut listener = unix::bind(&socket_path).unwrap();
 
-    let uid = Uid::from_raw(rustix::process::getuid().as_raw());
-    let gid = Gid::from_raw(rustix::process::getgid().as_raw());
+    let uid = creds_utils::own_uid();
+    let gid = creds_utils::own_gid();
     let pid = Pid::from_raw(std::process::id()).unwrap();
 
     let socket_path_clone = socket_path.clone();

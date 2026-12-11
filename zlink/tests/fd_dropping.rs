@@ -8,13 +8,13 @@
 
 use std::{
     fs::File,
+    io,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::fs::MetadataExt,
     },
 };
 
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use zlink::{Call, Listener};
@@ -56,12 +56,12 @@ async fn a_message_gets_all_of_its_fds_or_none() {
     // three of the second call, and drops the others. Only if that one is closed can the server
     // receive the one of the third call.
     let free = lowest_free_fd();
-    let limit = getrlimit(Resource::Nofile);
-    let lowered = Rlimit {
-        current: Some(free + 1),
-        maximum: limit.maximum,
+    let limit = fd_limit();
+    let lowered = libc::rlimit {
+        rlim_cur: (free + 1) as libc::rlim_t,
+        ..limit
     };
-    setrlimit(Resource::Nofile, lowered).unwrap();
+    set_fd_limit(&lowered);
     let received = async {
         let mut received = vec![];
         for _ in 0..3 {
@@ -73,7 +73,7 @@ async fn a_message_gets_all_of_its_fds_or_none() {
         Ok::<_, zlink::Error>(received)
     }
     .await;
-    setrlimit(Resource::Nofile, limit).unwrap();
+    set_fd_limit(&limit);
 
     let mut received = received.unwrap().into_iter();
     let (n, fds) = received.next().unwrap();
@@ -92,6 +92,26 @@ async fn a_message_gets_all_of_its_fds_or_none() {
 fn lowest_free_fd() -> u64 {
     // The kernel gives a file descriptor the lowest number that no other has.
     File::open("/dev/null").unwrap().as_raw_fd() as u64
+}
+
+/// The limit on the file descriptors that the process can open.
+fn fd_limit() -> libc::rlimit {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is an `rlimit` for `getrlimit` to fill.
+    let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+
+    limit
+}
+
+/// Set the limit on the file descriptors that the process can open.
+fn set_fd_limit(limit: &libc::rlimit) {
+    // SAFETY: `limit` is an `rlimit`, which `setrlimit` only reads.
+    let ret = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) };
+    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
 }
 
 /// The inode of the file that `fd` is open on.

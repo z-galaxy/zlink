@@ -7,13 +7,10 @@
 
 use std::{
     fs::File,
+    io,
     os::fd::{AsFd, AsRawFd},
 };
 
-use rustix::{
-    io::Errno,
-    process::{Resource, Rlimit, getrlimit, setrlimit},
-};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use zlink::{Call, Listener};
@@ -37,21 +34,21 @@ async fn failing_to_duplicate_queues_nothing() {
     // Let the process open only one more file descriptor, so that the first of the two borrowed
     // ones is duplicated, and the second isn't.
     let free = lowest_free_fd();
-    let limit = getrlimit(Resource::Nofile);
-    let lowered = Rlimit {
-        current: Some(free + 1),
-        maximum: limit.maximum,
+    let limit = fd_limit();
+    let lowered = libc::rlimit {
+        rlim_cur: (free + 1) as libc::rlim_t,
+        ..limit
     };
-    setrlimit(Resource::Nofile, lowered).unwrap();
+    set_fd_limit(&lowered);
     let res = client
         .send_call(&call(0), [file.as_fd().into(), file.as_fd().into()])
         .await;
-    setrlimit(Resource::Nofile, limit).unwrap();
+    set_fd_limit(&limit);
 
     let Err(zlink::Error::Io(e)) = res else {
         panic!("expected an I/O error, got {res:?}");
     };
-    assert_eq!(e.raw_os_error(), Some(Errno::MFILE.raw_os_error()));
+    assert_eq!(e.raw_os_error(), Some(libc::EMFILE));
     // The duplicate of the first was closed.
     assert_eq!(lowest_free_fd(), free);
 
@@ -70,6 +67,26 @@ async fn failing_to_duplicate_queues_nothing() {
 fn lowest_free_fd() -> u64 {
     // The kernel gives a file descriptor the lowest number that no other has.
     File::open("/dev/null").unwrap().as_raw_fd() as u64
+}
+
+/// The limit on the file descriptors that the process can open.
+fn fd_limit() -> libc::rlimit {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is an `rlimit` for `getrlimit` to fill.
+    let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+
+    limit
+}
+
+/// Set the limit on the file descriptors that the process can open.
+fn set_fd_limit(limit: &libc::rlimit) {
+    // SAFETY: `limit` is an `rlimit`, which `setrlimit` only reads.
+    let ret = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) };
+    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
 }
 
 fn call(n: u32) -> Call<Methods> {

@@ -12,9 +12,11 @@ use crate::{
 };
 use alloc::vec::Vec;
 use futures_util::{pin_mut, stream::StreamExt};
-use rustix::{fd::AsFd, io::write};
 use serde::{Deserialize, Serialize};
-use std::os::unix::net::UnixStream;
+use std::{
+    io::{Read, Write},
+    os::{fd::AsFd, unix::net::UnixStream},
+};
 
 #[tokio::test]
 async fn chain_replies_with_fds() {
@@ -92,12 +94,12 @@ async fn chain_replies_with_no_fds() {
 
 #[tokio::test]
 async fn chain_send_with_fds() {
-    let (r1, w1) = UnixStream::pair().unwrap();
-    let (r2, w2) = UnixStream::pair().unwrap();
+    let (r1, mut w1) = UnixStream::pair().unwrap();
+    let (r2, mut w2) = UnixStream::pair().unwrap();
 
     // Write test data to write ends so we can verify FDs were transmitted.
-    write(w1.as_fd(), b"data1").unwrap();
-    write(w2.as_fd(), b"data2").unwrap();
+    w1.write_all(b"data1").unwrap();
+    w2.write_all(b"data2").unwrap();
 
     let reply1 = r#"{"parameters":{"id":1,"name":"Alice"}}"#;
     let reply2 = r#"{"parameters":{"id":2,"name":"Bob"}}"#;
@@ -136,11 +138,15 @@ async fn chain_send_with_fds() {
 
     // Verify we can read data from the received FDs.
     let mut buf1 = [0u8; 5];
-    rustix::io::read(fds_written[0][0].as_fd(), &mut buf1).unwrap();
+    UnixStream::from(fds_written[0][0].try_clone().unwrap())
+        .read_exact(&mut buf1)
+        .unwrap();
     assert_eq!(&buf1, b"data1");
 
     let mut buf2 = [0u8; 5];
-    rustix::io::read(fds_written[1][0].as_fd(), &mut buf2).unwrap();
+    UnixStream::from(fds_written[1][0].try_clone().unwrap())
+        .read_exact(&mut buf2)
+        .unwrap();
     assert_eq!(&buf2, b"data2");
 
     // Verify the replies.
@@ -285,8 +291,8 @@ async fn chain_receive_fds_from_server() {
 /// 3. Previous and subsequent messages are sent in their own writes
 #[tokio::test]
 async fn chain_fds_sent_only_with_their_message() {
-    let (r_fd, w_fd) = UnixStream::pair().unwrap();
-    write(w_fd.as_fd(), b"test").unwrap();
+    let (r_fd, mut w_fd) = UnixStream::pair().unwrap();
+    w_fd.write_all(b"test").unwrap();
 
     let reply1 = r#"{"parameters":{"id":1,"name":"Alice"}}"#;
     let reply2 = r#"{"parameters":{"id":2,"name":"Bob"}}"#;

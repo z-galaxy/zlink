@@ -10,7 +10,6 @@ use crate::{
     test_utils::mock_socket::MockSocket,
 };
 use alloc::{collections::VecDeque, vec::Vec};
-use rustix::fd::AsFd;
 use serde::{Deserialize, Serialize};
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
@@ -280,11 +279,11 @@ async fn receive_call_large_message() {
 
 #[tokio::test]
 async fn fd_validity_after_receive() {
-    use rustix::io::{read, write};
+    use std::io::{Read, Write};
 
-    let (r_fd, w_fd) = UnixStream::pair().unwrap();
+    let (r_fd, mut w_fd) = UnixStream::pair().unwrap();
 
-    write(w_fd.as_fd(), b"test data").unwrap();
+    w_fd.write_all(b"test data").unwrap();
 
     let call_json = r#"{"method":"org.example.Test","parameters":{"value":42}}"#;
     let fds = vec![vec![r_fd.into()]];
@@ -296,9 +295,10 @@ async fn fd_validity_after_receive() {
     let (_call, received_fds) = conn.receive_call::<TestMethod>().await.unwrap();
 
     let mut buf = [0u8; 9];
-    let n = read(received_fds[0].as_fd(), &mut buf).unwrap();
-    assert_eq!(n, 9);
-    assert_eq!(&buf[..n], b"test data");
+    UnixStream::from(received_fds.into_iter().next().unwrap())
+        .read_exact(&mut buf)
+        .unwrap();
+    assert_eq!(&buf, b"test data");
 }
 
 #[tokio::test]
