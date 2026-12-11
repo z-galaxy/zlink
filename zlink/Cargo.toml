@@ -94,7 +94,6 @@ tempfile = "3.8"
 dirs = "6.0"
 serde_json = "1.0"
 tracing-subscriber = "0.3.19"
-rustix = { version = "1.1.2", features = ["process"] }
 # The system calls that the tests make and std doesn't.
 libc = "0.2.191"
 

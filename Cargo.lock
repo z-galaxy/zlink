@@ -2212,7 +2212,6 @@ dependencies = [
  "doc-comment",
  "futures-util",
  "libc",
- "rustix",
  "serde",
  "serde-prefix-all",
  "serde_json",
