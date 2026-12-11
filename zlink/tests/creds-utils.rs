@@ -18,8 +18,7 @@ pub fn verify_credentials(creds: &Credentials) -> Result<(), &'static str> {
 
 /// Verify UID matches current process.
 pub fn verify_uid(creds: &Credentials) -> Result<(), &'static str> {
-    let expected_uid = Uid::from_raw(rustix::process::getuid().as_raw());
-    if creds.unix_user_id() != expected_uid {
+    if creds.unix_user_id() != own_uid() {
         return Err("UID does not match current process");
     }
     Ok(())
@@ -27,8 +26,7 @@ pub fn verify_uid(creds: &Credentials) -> Result<(), &'static str> {
 
 /// Verify GID matches current process.
 pub fn verify_gid(creds: &Credentials) -> Result<(), &'static str> {
-    let expected_gid = Gid::from_raw(rustix::process::getgid().as_raw());
-    if creds.unix_primary_group_id() != expected_gid {
+    if creds.unix_primary_group_id() != own_gid() {
         return Err("GID does not match current process");
     }
     Ok(())
@@ -91,4 +89,16 @@ pub fn verify_pidfd(creds: &Credentials) -> Result<(), &'static str> {
         return Err("pidfd does not refer to the current process");
     }
     Ok(())
+}
+
+/// The ID of the user of the current process.
+pub fn own_uid() -> Uid {
+    // SAFETY: `getuid` has no preconditions, and can't fail.
+    Uid::from_raw(unsafe { libc::getuid() })
+}
+
+/// The ID of the group of the current process.
+pub fn own_gid() -> Gid {
+    // SAFETY: `getgid` has no preconditions, and can't fail.
+    Gid::from_raw(unsafe { libc::getgid() })
 }
