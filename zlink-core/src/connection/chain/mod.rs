@@ -815,14 +815,16 @@ mod tests {
             test_utils::mock_socket::MockWriteHalf,
         };
         use futures_util::stream::StreamExt;
-        use rustix::{fd::AsFd, io::write};
-        use std::os::unix::net::UnixStream;
+        use std::{
+            io::{Read, Write},
+            os::{fd::AsFd, unix::net::UnixStream},
+        };
 
         // Create FDs to send with calls.
-        let (send1_r, send1_w) = UnixStream::pair().unwrap();
-        let (send2_r, send2_w) = UnixStream::pair().unwrap();
-        write(send1_w.as_fd(), b"send1").unwrap();
-        write(send2_w.as_fd(), b"send2").unwrap();
+        let (send1_r, mut send1_w) = UnixStream::pair().unwrap();
+        let (send2_r, mut send2_w) = UnixStream::pair().unwrap();
+        send1_w.write_all(b"send1").unwrap();
+        send2_w.write_all(b"send2").unwrap();
 
         let responses = [r#"{"parameters":{"id":1}}"#, r#"{"parameters":{"id":2}}"#];
         let socket = MockSocket::new(&responses, vec![]);
@@ -903,9 +905,13 @@ mod tests {
 
         // Verify the FDs contain the expected data.
         let mut buf = [0u8; 5];
-        rustix::io::read(fds_written[0][0].as_fd(), &mut buf).unwrap();
+        UnixStream::from(fds_written[0][0].try_clone().unwrap())
+            .read_exact(&mut buf)
+            .unwrap();
         assert_eq!(&buf, b"send1");
-        rustix::io::read(fds_written[1][0].as_fd(), &mut buf).unwrap();
+        UnixStream::from(fds_written[1][0].try_clone().unwrap())
+            .read_exact(&mut buf)
+            .unwrap();
         assert_eq!(&buf, b"send2");
 
         // Verify replies.

@@ -525,9 +525,9 @@ mod tests {
         use std::io::Read;
 
         let (a, mut b) = UnixStream::pair().unwrap();
-        let uid = Uid::from_raw(rustix::process::getuid().as_raw());
-        let gid = Gid::from_raw(rustix::process::getgid().as_raw());
-        let creds = PassedCredentials::new(uid, gid, None);
+        // SAFETY: `getuid` and `getgid` have no preconditions, and can't fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let creds = PassedCredentials::new(Uid::from_raw(uid), Gid::from_raw(gid), None);
         let err = sendmsg(&a, b"x", &[], Some(&creds)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         // Nothing went over the socket.
@@ -605,16 +605,13 @@ mod tests {
     /// a socket of datagrams that `connect(2)` connected, which keeps none of its peer.
     #[test]
     fn a_socket_with_no_peer_has_no_credentials() {
-        use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with};
         use std::os::unix::net::UnixDatagram;
 
-        let unconnected = socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
+        // SAFETY: `socket` takes no pointers.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: `socket` returned a new descriptor, which nothing else owns.
+        let unconnected = unsafe { OwnedFd::from_raw_fd(fd) };
         let err = get_peer_credentials(&unconnected).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
 
@@ -639,11 +636,15 @@ mod tests {
 
         let creds = get_peer_credentials(&socket).unwrap();
 
-        let groups: Vec<_> = rustix::process::getgroups()
-            .unwrap()
-            .into_iter()
-            .map(|gid| Gid::from_raw(gid.as_raw()))
-            .collect();
+        // SAFETY: A zero size queries the group count without accessing the buffer.
+        let count = unsafe { libc::getgroups(0, core::ptr::null_mut()) };
+        assert!(count >= 0, "{}", io::Error::last_os_error());
+        let mut groups = vec![0; count as usize];
+        // SAFETY: `groups` has room for `count` IDs.
+        let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        assert!(count >= 0, "{}", io::Error::last_os_error());
+        groups.truncate(count as usize);
+        let groups: Vec<_> = groups.into_iter().map(Gid::from_raw).collect();
         assert_eq!(creds.unix_supplementary_group_ids(), groups);
     }
 
