@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="logo.svg" alt="zlink illustration" style="width: 50%;">
-</p>
+<img src="zlink-pixels.gif" alt="The zlink engine couples to a carriage" style="width: 100%;">
 
 # Introduction
 
