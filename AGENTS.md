@@ -13,6 +13,10 @@ more — follow the guidelines in [`CONTRIBUTING.md`](CONTRIBUTING.md).
   rather than typing it: some end with an invisible variation selector (U+FE0F), and commitlint
   fails CI where the summary line doesn't start with one of them, byte for byte.
 
+## Code Review Rules
+
+When reviewing a pull request, follow the rules in [`.github/AI_REVIEW.md`](.github/AI_REVIEW.md).
+
 ## Development Commands
 
 ### Testing
