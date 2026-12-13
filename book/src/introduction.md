@@ -51,6 +51,15 @@ the runtime-specific API of each residing in a module of the same name.
 If you need help using zlink, or just want to hang out with the cool kids, please come chat with us
 in the [`#zlink:matrix.org`] Matrix room. If something doesn't seem right, please [file an issue].
 
+---
+
+<footer>
+
+ChatGPT Astra 6.3 generated the zlink train animation based on the amazing [zbus illustration]
+by [Jakub Steiner].
+
+</footer>
+
 [zlink]: https://github.com/z-galaxy/zlink
 [Rust]: https://www.rust-lang.org/
 [Varlink]: https://varlink.org/
@@ -77,3 +86,5 @@ in the [`#zlink:matrix.org`] Matrix room. If something doesn't seem right, pleas
 [`zlink::zruntime::block_on`]: https://docs.rs/zlink/latest/zlink/zruntime/fn.block_on.html
 [`#zlink:matrix.org`]: https://matrix.to/#/#zlink:matrix.org
 [file an issue]: https://github.com/z-galaxy/zlink/issues/new
+[zbus illustration]: https://github.com/z-galaxy/zbus/blob/main/zbus-pixels.gif
+[Jakub Steiner]: https://jimmac.eu/
