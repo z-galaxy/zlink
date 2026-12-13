@@ -471,6 +471,9 @@ We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) f
 
 This project is licensed under the [MIT License][license].
 
+ChatGPT Astra 6.3 generated the zlink train animation based on the amazing [zbus illustration]
+by [Jakub Steiner].
+
 ## Sponsors
 
 <a href="https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=z-galaxy">
@@ -484,6 +487,8 @@ This project is licensed under the [MIT License][license].
 [cips]: https://github.com/z-galaxy/zlink/actions/workflows/rust.yml
 [crates.io]: https://crates.io/crates/zlink
 [license]: ./LICENSE
+[zbus illustration]: https://github.com/z-galaxy/zbus/blob/main/zbus-pixels.gif
+[Jakub Steiner]: https://jimmac.eu/
 [`zlink`]: https://docs.rs/zlink
 [`zlink-core`]: https://docs.rs/zlink-core
 [`zlink-names`]: https://docs.rs/zlink-names
