@@ -1,3 +1,8 @@
+<img src="https://raw.githubusercontent.com/z-galaxy/zlink/6c19585220a4be7cee3e5a6cdae23b08b4202d25/zlink-pixels.gif"
+     alt="The zlink engine couples to a carriage" style="width: 100%;">
+
+<h1 align="center">zlink</h1>
+
 <p align="center">
   <a href="https://crates.io/crates/zlink">
     <img alt="crates.io" src="https://img.shields.io/crates/v/zlink">
@@ -9,12 +14,6 @@
     <img alt="Build Status" src="https://github.com/z-galaxy/zlink/actions/workflows/rust.yml/badge.svg">
   </a>
 </p>
-
-<p align="center">
-  <img alt="Project logo" src="https://raw.githubusercontent.com/z-galaxy/zlink/3660d731d7de8f60c8d82e122b3ece15617185e4/data/logo.svg">
-</p>
-
-<h1 align="center">zlink</h1>
 
 A Rust implementation of the [Varlink](https://varlink.org/) IPC protocol. zlink provides a safe,
 async API for building Varlink services and clients.
