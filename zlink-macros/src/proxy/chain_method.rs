@@ -48,7 +48,9 @@ pub(super) fn generate_chain_method(
     if !method_attrs.is_oneway {
         let (reply_type, error_type) =
             parse_return_type(&method.sig.output, method_attrs.is_streaming, false)?;
-        if type_contains_lifetime(&reply_type) || type_contains_lifetime(&error_type) {
+        if type_contains_lifetime(&reply_type)
+            || error_type.as_ref().is_some_and(type_contains_lifetime)
+        {
             return Ok((quote! {}, quote! {}));
         }
     }

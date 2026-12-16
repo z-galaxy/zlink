@@ -38,7 +38,9 @@ pub(super) fn generate_chain_extension_method(
     // Oneway methods don't have return types so this check doesn't apply to them.
     if !method_attrs.is_oneway {
         let (reply_type, error_type) = parse_return_type(&method.sig.output, false, false)?;
-        if type_contains_lifetime(&reply_type) || type_contains_lifetime(&error_type) {
+        if type_contains_lifetime(&reply_type)
+            || error_type.as_ref().is_some_and(type_contains_lifetime)
+        {
             return Ok((quote! {}, quote! {}));
         }
     }

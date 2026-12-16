@@ -1031,6 +1031,45 @@ mod tests {
         >;
     }
 
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn methods_of_a_proxy_that_cannot_fail() -> crate::Result<()> {
+        let responses = [
+            r#"{"parameters":{"id":1}}"#,
+            r#"{"parameters":{"id":2},"continues":true}"#,
+            r#"{"error":"org.example.Users.Gone"}"#,
+        ];
+        let socket = MockSocket::with_responses(&responses);
+        let mut conn = Connection::new(socket);
+
+        assert_eq!(conn.user().await?.id, 1);
+
+        use futures_util::stream::StreamExt;
+        let users = conn.all_users().await?;
+        pin_mut!(users);
+        assert_eq!(users.next().await.unwrap()?.id, 2);
+        let error = users.next().await.unwrap().unwrap_err();
+        let crate::Error::UnknownErrorReply(name) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(name, "org.example.Users.Gone");
+        assert!(users.next().await.is_none());
+
+        Ok(())
+    }
+
+    // Without `std`, the macro generates other code for methods that cannot fail too.
+    #[cfg(feature = "proxy")]
+    #[crate::proxy(interface = "org.example.Users", crate = "crate")]
+    trait InfallibleUsersProxy {
+        async fn user(&mut self) -> crate::Result<User>;
+
+        #[zlink(more)]
+        async fn all_users(
+            &mut self,
+        ) -> crate::Result<impl futures_util::stream::Stream<Item = crate::Result<User>>>;
+    }
+
     /// A socket whose reads wait for data as those on a readiness future do, as
     /// [`ForgetfulReadHalf`] says.
     #[derive(Debug)]

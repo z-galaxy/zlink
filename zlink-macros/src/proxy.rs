@@ -376,6 +376,116 @@ mod tests {
     }
 
     #[test]
+    fn methods_that_cannot_fail_return_their_reply_type_alone() {
+        let output = expand(quote! {
+            trait Probe {
+                async fn probe(&mut self) -> zlink::Result<Reply>;
+            }
+        })
+        .unwrap()
+        .to_string();
+        assert!(output.contains("Infallible"), "unexpected output: {output}");
+
+        for (attrs, output, error) in [
+            // The inner `Result` of a method that can fail, missing its outer one.
+            (
+                quote!(),
+                quote!(Result<Reply, Error>),
+                "Result<ReplyType> for a method that cannot fail",
+            ),
+            // An alias with an error type of its own.
+            (
+                quote!(),
+                quote!(zlink::Result<std::io::Result<Reply>>),
+                "expected inner Result<ReplyType, ErrorType>",
+            ),
+            // The reply and the FDs of a method that returns FDs, without the attribute.
+            (
+                quote!(),
+                quote!(zlink::Result<(Reply, Vec<OwnedFd>)>),
+                "`#[zlink(return_fds)]`",
+            ),
+            (
+                quote!(),
+                quote!(zlink::Result<(Result<Reply, Error>, Vec<OwnedFd>)>),
+                "`#[zlink(return_fds)]`",
+            ),
+            // The reply and the FDs as the reply type of a method that can fail, in the invisible
+            // group that a `macro_rules` macro puts around a type that it passes on.
+            (
+                quote!(),
+                {
+                    let reply = grouped(quote!((Reply, Vec<OwnedFd>)));
+                    quote!(zlink::Result<Result<#reply, Error>>)
+                },
+                "`#[zlink(return_fds)]`",
+            ),
+            // The same with the FDs, or their type, in such a group.
+            (
+                quote!(),
+                {
+                    let fds = grouped(quote!(Vec<OwnedFd>));
+                    quote!(zlink::Result<(Reply, #fds)>)
+                },
+                "`#[zlink(return_fds)]`",
+            ),
+            (
+                quote!(),
+                {
+                    let fd = grouped(quote!(OwnedFd));
+                    quote!(zlink::Result<(Reply, Vec<#fd>)>)
+                },
+                "`#[zlink(return_fds)]`",
+            ),
+            // The error type of a method that returns FDs, on the `Result` around its reply and
+            // FDs.
+            (
+                quote!(#[zlink(return_fds)]),
+                quote!(Result<(Reply, Vec<OwnedFd>), Error>),
+                "Result<(ReplyType, Vec<OwnedFd>)> for a method that cannot fail",
+            ),
+            (
+                quote!(#[zlink(more, return_fds)]),
+                quote!(zlink::Result<impl Stream<Item = Result<(Reply, Vec<OwnedFd>), Error>>>),
+                "Result<(ReplyType, Vec<OwnedFd>)> for a method that cannot fail",
+            ),
+            // The stream of the replies of a method that streams them, without the attribute.
+            (
+                quote!(),
+                quote!(zlink::Result<impl Stream<Item = zlink::Result<Reply>>>),
+                "`#[zlink(more)]`",
+            ),
+            (
+                quote!(),
+                quote!(zlink::Result<impl Stream<Item = zlink::Result<Result<Reply, Error>>>>),
+                "`#[zlink(more)]`",
+            ),
+            // Any other `impl Trait` type as a reply type.
+            (
+                quote!(#[zlink(more)]),
+                quote!(zlink::Result<impl Stream<Item = zlink::Result<impl Iterator<Item = u8>>>>),
+                "a reply type can't be an `impl Trait` type",
+            ),
+            (
+                quote!(),
+                quote!(zlink::Result<Result<impl Iterator<Item = u8>, Error>>),
+                "a reply type can't be an `impl Trait` type",
+            ),
+        ] {
+            let err = expand(quote! {
+                trait Probe {
+                    #attrs
+                    async fn probe(&mut self) -> #output;
+                }
+            })
+            .unwrap_err()
+            .to_string();
+
+            assert!(err.contains(error), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
     fn attribute_errors_are_reported() {
         for (method, error) in [
             // A mistake in one key mustn't drop the others, such as `oneway`.
@@ -520,9 +630,12 @@ mod tests {
     fn return_types_from_a_macro_are_taken() {
         // A `macro_rules` macro passes a type on in an invisible group, and can pass on the whole
         // of a return type or any part of it.
-        for (return_fds, inner) in [
-            (false, quote!(Result<Reply, Error>)),
-            (true, quote!((Result<Reply, Error>, Vec<OwnedFd>))),
+        for (return_fds, inner, fallible) in [
+            (false, quote!(Result<Reply, Error>), true),
+            (true, quote!((Result<Reply, Error>, Vec<OwnedFd>)), true),
+            // Those of methods that cannot fail.
+            (false, quote!(Reply), false),
+            (true, quote!((Reply, Vec<OwnedFd>)), false),
         ] {
             let result = quote!(zlink::Result<#inner>);
             let stream = quote!(impl Stream<Item = #result>);
@@ -557,7 +670,8 @@ mod tests {
                         .unwrap();
 
                 assert_eq!(reply, parse_quote!(Reply), "return type: {output}");
-                assert_eq!(error, parse_quote!(Error), "return type: {output}");
+                let expected_error = fallible.then(|| parse_quote!(Error));
+                assert_eq!(error, expected_error, "return type: {output}");
             }
         }
     }

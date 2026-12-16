@@ -885,16 +885,65 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// - Can be either `async fn` or return `impl Future`
 /// - Return `zlink::Result<Result<ReplyType, ErrorType>>` (outer Result for connection errors,
 ///   `org.varlink.service` errors and errors that `ErrorType` doesn't know, inner for method
-///   errors)
+///   errors), or `zlink::Result<ReplyType>` if they [cannot fail](#methods-that-cannot-fail)
 /// - The arguments can be any type that implement `serde::Serialize`
-/// - The reply type (`Ok` case of the inner `Result`) must be a type that implements
-///   `serde::Deserialize` and deserializes itself from a JSON object, or `()` for a method whose
-///   replies have no parameters. Typically you'd just use a struct that derives
-///   `serde::Deserialize`.
+/// - The reply type (`Ok` case of the inner `Result`, or of the only one of a method that cannot
+///   fail) must be a type that implements `serde::Deserialize` and deserializes itself from a JSON
+///   object, or `()` for a method whose replies have no parameters. Typically you'd just use a
+///   struct that derives `serde::Deserialize`.
 /// - The reply error type (`Err` case of the inner `Result`) must be a type `serde::Deserialize`
 ///   that deserializes itself from a JSON object with two fields:
 ///   - `error`: a string containing the fully qualified error name
 ///   - `parameters`: an optional object containing all the fields of the error
+///
+/// # Methods That Cannot Fail
+///
+/// A method that cannot fail returns `zlink::Result<ReplyType>`, without the inner `Result` and so
+/// without an error type for it. Any error reply to it becomes a `zlink::Error`: an error of the
+/// `org.varlink.service` interface that zlink can decode becomes `zlink::Error::VarlinkService`,
+/// and any other error reply becomes `zlink::Error::UnknownErrorReply`.
+///
+/// ```rust
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// use serde::Deserialize;
+/// use zlink::proxy;
+///
+/// #[proxy("org.example.Counter")]
+/// trait CounterProxy {
+///     async fn get_count(&mut self) -> zlink::Result<Count>;
+/// }
+///
+/// #[derive(Debug, Deserialize)]
+/// struct Count {
+///     count: u64,
+/// }
+///
+/// # use zlink::test_utils::mock_socket::MockSocket;
+/// # let responses = [r#"{"parameters":{"count":42}}"#];
+/// # let mut conn = zlink::Connection::new(MockSocket::with_responses(&responses));
+/// let count = conn.get_count().await?;
+/// assert_eq!(count.count, 42);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # }).unwrap();
+/// ```
+///
+/// The macro tells a method that can fail from one that cannot by the name of the type that the
+/// `zlink::Result` holds: a `Result` holds the reply and error types, and any other type is the
+/// reply type. So write out the `Result<ReplyType, ErrorType>` of a method that can fail, rather
+/// than use an alias of another name for it. With `type Fallible<T> = Result<T, MyError>`, a method
+/// that returns `zlink::Result<Fallible<Reply>>` would be taken for one that cannot fail, whose
+/// reply type is `Fallible<Reply>`: the code would build all the same, but the method would fail to
+/// read its replies, as it would read their parameters as a `Result`.
+///
+/// Calls of methods that cannot fail can be chained like those of other methods (see [Chaining
+/// Method Calls](#chaining-method-calls)), and the replies of a chain of them can be received with
+/// `zlink::reply::Infallible` as the error type:
+/// `chain.send::<ReplyParams, zlink::reply::Infallible>()`. A chain decodes the error replies to
+/// all of its calls with the error type passed to `send`, though, as a method that can fail decodes
+/// those to it with its own: an error of the `org.varlink.service` interface that zlink can decode
+/// becomes `zlink::Error::VarlinkService`, any other error that the error type knows becomes an
+/// inner `Err`, even one to a method that cannot fail, and the rest become
+/// `zlink::Error::UnknownErrorReply`.
 ///
 /// # Method Names
 ///
@@ -921,8 +970,8 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 ///
 /// For methods that support streaming (the 'more' flag), use the `#[zlink(more)]` attribute.
 /// Streaming methods must return `Result<impl Stream<Item = Result<Result<ReplyType,
-/// ErrorType>>>>`. The proxy will automatically set the 'more' flag on the call and return a
-/// stream of replies.
+/// ErrorType>>>>`, or `Result<impl Stream<Item = Result<ReplyType>>>` if they cannot fail. The
+/// proxy will automatically set the 'more' flag on the call and return a stream of replies.
 ///
 /// The reply and error types must be owned (`DeserializeOwned`), as the replies can't borrow from
 /// the buffer that the connection reads into, which the next reply reuses.
@@ -944,7 +993,8 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// For fire-and-forget methods that don't expect a reply, use the `#[zlink(oneway)]` attribute.
 /// One-way methods send the call and return immediately without waiting for a response. The method
 /// must return `zlink::Result<()>` (just the outer Result for connection errors, no inner Result
-/// since there's no reply to process).
+/// since there's no reply to process). Without the attribute, a method that returns
+/// `zlink::Result<()>` is a regular method that cannot fail, which waits for its reply.
 ///
 /// One-way methods cannot be combined with `#[zlink(more)]`, `#[zlink(upgrade)]` or
 /// `#[zlink(return_fds)]`.
@@ -977,14 +1027,15 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// one, e.g. to transfer large amounts of data or to pass file descriptors. Use the
 /// `#[zlink(upgrade)]` attribute for such methods. Other than the `upgrade` flag the proxy sets on
 /// the call, they are like regular methods: they take `&mut self` and return
-/// `zlink::Result<Result<ReplyType, ErrorType>>`.
+/// `zlink::Result<Result<ReplyType, ErrorType>>`, or `zlink::Result<ReplyType>` if they cannot
+/// fail.
 ///
 /// The service confirms the upgrade with a single successful reply, after which neither side speaks
-/// Varlink on the connection anymore. So if the method returns `Ok(Ok(_))`, take the socket out of
-/// the connection using `Connection::split`, `ReadConnection::into_read_half` and
-/// `WriteConnection::into_write_half`. The data that the service sent after its reply may have been
-/// read along with it already, in which case the read half that `into_read_half` returns, returns
-/// that data first.
+/// Varlink on the connection anymore. So if the method returns `Ok(Ok(_))` (`Ok(_)` for a method
+/// that cannot fail), take the socket out of the connection using `Connection::split`,
+/// `ReadConnection::into_read_half` and `WriteConnection::into_write_half`. The data that the
+/// service sent after its reply may have been read along with it already, in which case the read
+/// half that `into_read_half` returns, returns that data first.
 ///
 /// If the service replies with an error instead, it has refused the upgrade and the connection is
 /// still a Varlink one. Therefore, don't send any data of the new protocol before the reply
@@ -1062,8 +1113,9 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 ///
 /// Use `#[zlink(return_fds)]` on a method to indicate it returns file descriptors. The method's
 /// return type must be `Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>` - a tuple containing
-/// both the method result and the received file descriptors. The FDs are available regardless of
-/// whether the method succeeded or failed.
+/// both the method result and the received file descriptors - or `Result<(ReplyType,
+/// Vec<OwnedFd>)>` for a method that cannot fail. The FDs are available regardless of whether the
+/// method succeeded or failed, unless it failed with the outer error.
 ///
 /// ## Example: File Descriptor Passing
 ///

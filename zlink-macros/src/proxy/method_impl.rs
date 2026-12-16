@@ -89,7 +89,7 @@ pub(super) fn generate_method_impl(
     let (reply_type, error_type) = if method_attrs.is_oneway {
         // For oneway methods, we don't parse the return type - just use dummy values
         // since we don't use them in the generated code
-        (syn::parse_quote!(()), syn::parse_quote!(#crate_path::Error))
+        (syn::parse_quote!(()), None)
     } else {
         parse_return_type(
             &method_output,
@@ -101,7 +101,8 @@ pub(super) fn generate_method_impl(
     // Streaming methods require owned return types (DeserializeOwned) because the internal buffer
     // may be reused between stream iterations.
     if method_attrs.is_streaming
-        && (type_contains_lifetime(&reply_type) || type_contains_lifetime(&error_type))
+        && (type_contains_lifetime(&reply_type)
+            || error_type.as_ref().is_some_and(type_contains_lifetime))
     {
         return Err(Error::new_spanned(
             &method.sig.output,
@@ -148,14 +149,21 @@ pub(super) fn generate_method_impl(
         };
     };
 
+    // The parameters of the reply, in an inner `Result` for a method that can fail.
+    let method_ok = |params| match error_type {
+        Some(_) => quote!(Ok(#params)),
+        None => params,
+    };
     let out_params_extract = match &reply_type {
         Type::Tuple(tuple) if tuple.elems.is_empty() => {
             // Unit type ()
-            quote!(Ok(Ok(())))
+            let params = method_ok(quote!(()));
+            quote!(Ok(#params))
         }
         _ => {
+            let params = method_ok(quote!(params));
             quote!(match reply.into_parameters() {
-                Some(params) => Ok(Ok(params)),
+                Some(params) => Ok(#params),
                 None => Err(#crate_path::Error::MissingParameters),
             })
         }
@@ -173,7 +181,7 @@ pub(super) fn generate_method_impl(
         generate_streaming_method(
             method_call_setup,
             &reply_type,
-            &error_type,
+            error_type.as_ref(),
             out_params_extract,
             method_attrs.return_fds,
             #[cfg(feature = "std")]
@@ -184,7 +192,7 @@ pub(super) fn generate_method_impl(
         generate_regular_method(
             method_call_setup,
             &reply_type,
-            &error_type,
+            error_type.as_ref(),
             out_params_extract,
             method_attrs.return_fds,
             method_attrs.is_upgrade,
@@ -485,18 +493,22 @@ fn generate_oneway_method(
 fn generate_streaming_method(
     method_call_setup: TokenStream,
     reply_type: &Type,
-    error_type: &Type,
+    error_type: Option<&Type>,
     out_params_extract: TokenStream,
     return_fds: bool,
     #[cfg(feature = "std")] fds_init: TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
+    let (method_result, reply_error) = result_types(reply_type, error_type, crate_path);
     let reply_params = reply_params_type(reply_type, crate_path);
     let return_type = if return_fds {
         quote! {
             #crate_path::Result<
                 impl #crate_path::futures_util::stream::Stream<
-                    Item = #crate_path::Result<(::core::result::Result<#reply_type, #error_type>, ::std::vec::Vec<::std::os::fd::OwnedFd>)>
+                    Item = #crate_path::Result<(
+                        #method_result,
+                        ::std::vec::Vec<::std::os::fd::OwnedFd>,
+                    )>
                 > + ::core::fmt::Debug
             >
         }
@@ -504,7 +516,7 @@ fn generate_streaming_method(
         quote! {
             #crate_path::Result<
                 impl #crate_path::futures_util::stream::Stream<
-                    Item = #crate_path::Result<::core::result::Result<#reply_type, #error_type>>
+                    Item = #crate_path::Result<#method_result>
                 > + ::core::fmt::Debug
             >
         }
@@ -522,8 +534,22 @@ fn generate_streaming_method(
         let call = #crate_path::Call::new(method_call).set_more(true);
         let stream = self
             .chain_call(#call_args)?
-            .send::<#reply_params, #error_type>()
+            .send::<#reply_params, #reply_error>()
             .await?;
+    };
+
+    // The arm of an error reply. A method that cannot fail has none: its replies are received with
+    // `Infallible` as the error type, which is uninhabited.
+    #[cfg(feature = "std")]
+    let err_arm = match error_type {
+        Some(_) if return_fds => quote! { Ok((Err(error), fds)) => Ok((Err(error), fds)), },
+        Some(_) => quote! { Ok((Err(error), _fds)) => Ok(Err(error)), },
+        None => quote! {},
+    };
+    #[cfg(not(feature = "std"))]
+    let err_arm = match error_type {
+        Some(_) => quote! { Ok(Err(error)) => Ok(Err(error)), },
+        None => quote! {},
     };
 
     #[cfg(feature = "std")]
@@ -534,7 +560,7 @@ fn generate_streaming_method(
                     Ok((Ok(reply), fds)) => {
                         #out_params_extract.map(|r| (r, fds))
                     }
-                    Ok((Err(error), fds)) => Ok((Err(error), fds)),
+                    #err_arm
                     Err(err) => Err(err),
                 }
             })
@@ -544,7 +570,7 @@ fn generate_streaming_method(
             stream.map(|result| {
                 match result {
                     Ok((Ok(reply), _fds)) => #out_params_extract,
-                    Ok((Err(error), _fds)) => Ok(Err(error)),
+                    #err_arm
                     Err(err) => Err(err),
                 }
             })
@@ -556,7 +582,7 @@ fn generate_streaming_method(
         stream.map(|result| {
             match result {
                 Ok(Ok(reply)) => #out_params_extract,
-                Ok(Err(error)) => Ok(Err(error)),
+                #err_arm
                 Err(err) => Err(err),
             }
         })
@@ -575,22 +601,23 @@ fn generate_streaming_method(
 fn generate_regular_method(
     method_call_setup: TokenStream,
     reply_type: &Type,
-    error_type: &Type,
+    error_type: Option<&Type>,
     out_params_extract: TokenStream,
     return_fds: bool,
     upgrade: bool,
     #[cfg(feature = "std")] fds_init: TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
+    let (method_result, reply_error) = result_types(reply_type, error_type, crate_path);
     let reply_params = reply_params_type(reply_type, crate_path);
     // Generate return type - use FD types only if method returns FDs
     let return_type = if return_fds {
         quote! {
-            #crate_path::Result<(::core::result::Result<#reply_type, #error_type>, ::std::vec::Vec<::std::os::fd::OwnedFd>)>
+            #crate_path::Result<(#method_result, ::std::vec::Vec<::std::os::fd::OwnedFd>)>
         }
     } else {
         quote! {
-            #crate_path::Result<::core::result::Result<#reply_type, #error_type>>
+            #crate_path::Result<#method_result>
         }
     };
 
@@ -600,7 +627,7 @@ fn generate_regular_method(
     let call_method_args = quote! { &call };
 
     #[cfg(feature = "std")]
-    let (receive_result, ok_arm, err_arm) = if return_fds {
+    let (receive_result, ok_arm, err_result) = if return_fds {
         // Method returns FDs - must receive FDs from API
         (
             quote! { let (result, fds) = },
@@ -617,11 +644,15 @@ fn generate_regular_method(
     };
 
     #[cfg(not(feature = "std"))]
-    let (receive_result, ok_arm, err_arm) = (
+    let (receive_result, ok_arm, err_result) = (
         quote! { let result = },
         quote! { #out_params_extract },
         quote! { Ok(Err(error)) },
     );
+
+    // The arm of an error reply. A method that cannot fail has none: its reply is received with
+    // `Infallible` as the error type, which is uninhabited.
+    let err_arm = error_type.map(|_| quote! { Err(error) => #err_result, });
 
     let set_upgrade = if upgrade {
         quote! { .set_upgrade(true) }
@@ -633,15 +664,35 @@ fn generate_regular_method(
         #method_call_setup
         let call = #crate_path::Call::new(method_call)#set_upgrade;
         #receive_result self
-            .call_method::<_, #reply_params, #error_type>(#call_method_args)
+            .call_method::<_, #reply_params, #reply_error>(#call_method_args)
             .await?;
         match result {
             Ok(reply) => #ok_arm,
-            Err(error) => #err_arm,
+            #err_arm
         }
     };
 
     (return_type, implementation)
+}
+
+/// The type of the result of a call as the method returns it, and the error type to receive the
+/// reply with: `Infallible` for a method that cannot fail, whose result is its reply type alone, so
+/// that any error reply to it is returned as the outer error.
+fn result_types(
+    reply_type: &Type,
+    error_type: Option<&Type>,
+    crate_path: &TokenStream,
+) -> (TokenStream, TokenStream) {
+    match error_type {
+        Some(error_type) => (
+            quote! { ::core::result::Result<#reply_type, #error_type> },
+            quote! { #error_type },
+        ),
+        None => (
+            quote! { #reply_type },
+            quote! { #crate_path::reply::Infallible },
+        ),
+    }
 }
 
 /// The type to receive the parameters of a reply as: the reply type, but for `()`, which can't be

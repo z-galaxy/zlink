@@ -23,11 +23,20 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 /// On the client side, it can be the reply error type of calls that cannot fail, such as the one
 /// that [`Chain::send`] takes for a chain of them. As deserializing it always fails, an error reply
 /// to such a call is returned as an [`Error::VarlinkService`] or an [`Error::UnknownErrorReply`].
+#[cfg_attr(
+    feature = "proxy",
+    doc = "It's the reply error type of the [`proxy`] methods that cannot fail, which return \
+           `zlink::Result<ReplyType>`."
+)]
 ///
 /// It exists because of [serde-rs/serde#2740]: `core::convert::Infallible` implements neither of
 /// the two traits in `serde`. This wrapper carries the missing impls. The inner
 /// [`core::convert::Infallible`] cannot be constructed, so neither can this: its `Serialize` impl
 /// is statically unreachable, and its `Deserialize` impl always fails.
+///
+/// Its inner value is public, so that the compiler knows that no `Infallible` can exist, in other
+/// crates too, as it knows of `core::convert::Infallible`: a `Result` with it as the error type can
+/// only be `Ok`, so `let Ok(reply) = result;` takes the reply out of one.
 ///
 /// Once serde lands built-in impls for `Infallible`, this wrapper will be deprecated in favor of
 /// `core::convert::Infallible`.
@@ -42,8 +51,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
     doc = "[`Service::ReplyStreamError`]: crate::service::Service::ReplyStreamError"
 )]
 #[cfg_attr(feature = "service", doc = "[`interface`]: macro@crate::interface")]
+#[cfg_attr(feature = "proxy", doc = "[`proxy`]: macro@crate::proxy")]
 #[derive(Debug)]
-pub struct Infallible(core::convert::Infallible);
+pub struct Infallible(pub core::convert::Infallible);
 
 impl Serialize for Infallible {
     fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
