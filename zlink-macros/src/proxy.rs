@@ -46,7 +46,8 @@ fn proxy_impl(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Erro
             let method_attrs = MethodAttrs::extract(&mut method.attrs)?;
 
             // The method's wire name is resolved and checked here, not while extracting the
-            // attributes, as the errors raised there are dropped.
+            // attributes, as it needs the name of the interface, and the ident of a method without
+            // a `rename`.
             let method_path = resolve_method_path(
                 &interface_name,
                 &method.sig.ident,
@@ -371,6 +372,67 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(!upgrade.to_lowercase().contains("chain"));
+    }
+
+    #[test]
+    fn attribute_errors_are_reported() {
+        for (method, error) in [
+            // A mistake in one key mustn't drop the others, such as `oneway`.
+            (
+                quote! {
+                    #[zlink(oneway, name = "Refresh")]
+                    async fn refresh(&mut self) -> zlink::Result<()>;
+                },
+                "unknown zlink attribute",
+            ),
+            (
+                quote! {
+                    #[zlink(rename = "Refresh", unknown)]
+                    async fn refresh(&mut self) -> zlink::Result<Result<(), Error>>;
+                },
+                "unknown zlink attribute",
+            ),
+            (
+                quote! {
+                    #[zlink(oneway, oneway)]
+                    async fn refresh(&mut self) -> zlink::Result<()>;
+                },
+                "duplicate `oneway` attribute",
+            ),
+            (
+                quote! {
+                    #[zlink(rename = "Refresh", rename = "Reload")]
+                    async fn refresh(&mut self) -> zlink::Result<Result<(), Error>>;
+                },
+                "duplicate `rename` attribute",
+            ),
+            (
+                quote! {
+                    #[zlink(oneway, "Refresh")]
+                    async fn refresh(&mut self) -> zlink::Result<()>;
+                },
+                "expected identifier",
+            ),
+            (
+                quote! {
+                    async fn refresh(
+                        &mut self,
+                        #[zlink(rename = "id", unknown)] id: u32,
+                    ) -> zlink::Result<Result<(), Error>>;
+                },
+                "unknown zlink attribute on parameter",
+            ),
+        ] {
+            let err = expand(quote! {
+                trait Probe {
+                    #method
+                }
+            })
+            .unwrap_err()
+            .to_string();
+
+            assert!(err.contains(error), "unexpected error: {err}");
+        }
     }
 
     #[test]

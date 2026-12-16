@@ -26,6 +26,9 @@ impl MethodAttrs {
             for meta in meta_items {
                 match &meta {
                     Meta::NameValue(nv) if nv.path.is_ident("rename") => {
+                        if method_attrs.rename.is_some() {
+                            return Err(Error::new_spanned(&meta, "duplicate `rename` attribute"));
+                        }
                         method_attrs.rename = parse_rename_value(&nv.value)?;
                     }
                     Meta::Path(path) if path.is_ident("more") => {
@@ -62,7 +65,7 @@ impl MethodAttrs {
             }
 
             Ok(method_attrs)
-        });
+        })?;
         Ok(attrs_result.unwrap_or_default())
     }
 }

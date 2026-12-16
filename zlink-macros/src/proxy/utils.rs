@@ -255,15 +255,18 @@ fn collect_lifetimes(tokens: TokenStream, lifetimes: &mut HashSet<String>) {
     }
 }
 
-/// Extract and process zlink attributes from a list of attributes.
-/// Returns the processed value and removes the attributes from the list.
-pub(super) fn extract_zlink_attrs<T, F>(attrs: &mut Vec<Attribute>, processor: F) -> Option<T>
+/// Extract and process the first zlink attribute with arguments in a list of attributes.
+/// Returns the processed value and removes the attribute from the list.
+///
+/// Fails on an attribute whose arguments don't parse, and with the error of `processor`, so that a
+/// mistake in one of the arguments isn't taken for the absence of all of them.
+pub(super) fn extract_zlink_attrs<T, F>(
+    attrs: &mut Vec<Attribute>,
+    processor: F,
+) -> Result<Option<T>, Error>
 where
     F: FnOnce(Punctuated<Meta, syn::Token![,]>) -> Result<T, Error>,
 {
-    let mut zlink_attr_indices = Vec::new();
-    let mut meta_items_to_process = None;
-
     for (i, attr) in attrs.iter().enumerate() {
         if !attr.path().is_ident("zlink") {
             continue;
@@ -277,29 +280,15 @@ where
             continue;
         }
 
-        // Parse all meta items in this zlink attribute
-        if meta_items_to_process.is_none()
-            && let Ok(meta_items) =
-                list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        {
-            meta_items_to_process = Some(meta_items);
-            zlink_attr_indices.push(i);
-        }
+        let meta_items =
+            list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)?;
+        let value = processor(meta_items)?;
+        attrs.remove(i);
+
+        return Ok(Some(value));
     }
 
-    // Process the found meta items if any
-    let result = if let Some(meta_items) = meta_items_to_process {
-        processor(meta_items).ok()
-    } else {
-        None
-    };
-
-    // Remove the zlink attributes we processed (in reverse order to preserve indices)
-    for &index in zlink_attr_indices.iter().rev() {
-        attrs.remove(index);
-    }
-
-    result
+    Ok(None)
 }
 
 /// Parse a rename value from an expression.
@@ -443,7 +432,7 @@ pub(super) fn extract_param_attrs(attrs: &mut Vec<Attribute>) -> Result<ParamAtt
         }
 
         Ok(param_attrs)
-    });
+    })?;
     Ok(attrs_result.unwrap_or_default())
 }
 
