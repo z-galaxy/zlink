@@ -115,8 +115,9 @@ A proxy method must:
 - return `zlink::Result<Result<ReplyParams, ReplyError>>` — the same nested-`Result` shape we met
   in the previous chapter: transport-level errors on the outside, method errors from the service on
   the inside,
-- use parameter types that implement `Serialize`, and reply/error types that implement
-  `Deserialize`.
+- use types that implement `Serialize` and `Debug` for the parameters sent as JSON (all but the
+  `#[zlink(fds)]` ones, [below](#other-method-attributes)), and types that implement `Deserialize`
+  and `Debug` for the reply and the error.
 
 Reply types may borrow from the connection's read buffer for zero-copy deserialization — just give
 them a lifetime parameter (e.g. `Result<Status<'_>, MyError<'_>>`). We used owned types (`Vec<u8>`)

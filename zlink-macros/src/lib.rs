@@ -886,13 +886,14 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// - Return `zlink::Result<Result<ReplyType, ErrorType>>` (outer Result for connection errors,
 ///   `org.varlink.service` errors and errors that `ErrorType` doesn't know, inner for method
 ///   errors), or `zlink::Result<ReplyType>` if they [cannot fail](#methods-that-cannot-fail)
-/// - The arguments can be any type that implement `serde::Serialize`
+/// - The arguments, except a [`#[zlink(fds)]`](#sending-file-descriptors) one, can be any type that
+///   implements `serde::Serialize` and `Debug`
 /// - The reply type (`Ok` case of the inner `Result`, or of the only one of a method that cannot
-///   fail) must be a type that implements `serde::Deserialize` and deserializes itself from a JSON
-///   object, or `()` for a method whose replies have no parameters. Typically you'd just use a
-///   struct that derives `serde::Deserialize`.
-/// - The reply error type (`Err` case of the inner `Result`) must be a type `serde::Deserialize`
-///   that deserializes itself from a JSON object with two fields:
+///   fail) must be a type that implements `serde::Deserialize` and `Debug`, and deserializes itself
+///   from a JSON object, or `()` for a method whose replies have no parameters. Typically you'd
+///   just use a struct that derives `serde::Deserialize` and `Debug`.
+/// - The reply error type (`Err` case of the inner `Result`) must be a type that implements
+///   `serde::Deserialize` and `Debug`, and deserializes itself from a JSON object with two fields:
 ///   - `error`: a string containing the fully qualified error name
 ///   - `parameters`: an optional object containing all the fields of the error
 ///
