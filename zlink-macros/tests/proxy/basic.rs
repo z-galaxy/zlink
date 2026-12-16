@@ -73,6 +73,37 @@ async fn proxy_no_in_or_out_params() {
 }
 
 #[tokio::test]
+async fn proxy_unit_reply_type_from_a_macro() {
+    use serde::Deserialize;
+    use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
+
+    // A `macro_rules` macro passes a type on in an invisible group, which mustn't keep the proxy
+    // macro from telling that the reply type is `()`.
+    macro_rules! macro_proxy {
+        ($reply:ty) => {
+            #[proxy("org.example.Macro")]
+            trait MacroProxy {
+                async fn ping(&mut self) -> zlink::Result<Result<$reply, MacroError>>;
+            }
+        };
+    }
+
+    macro_proxy!(());
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "error")]
+    enum MacroError {
+        NotFound,
+    }
+
+    let responses = [r#"{}"#, r#"{"parameters":{}}"#];
+    let mut conn = Connection::new(MockSocket::with_responses(&responses));
+
+    conn.ping().await.unwrap().unwrap();
+    conn.ping().await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn proxy_oneway_method() {
     use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
 

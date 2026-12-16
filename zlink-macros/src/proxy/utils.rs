@@ -604,7 +604,9 @@ fn extract_inner_result_types(ty: &Type) -> Result<(Type, Type), Error> {
         (Some(GenericArgument::Type(reply_ty)), Some(GenericArgument::Type(error_ty)))
             if args.args.len() == 2 =>
         {
-            Ok((reply_ty.clone(), error_ty.clone()))
+            // The checks of the shape of the reply type, such as whether it's `()`, would miss one
+            // in a group.
+            Ok((ungrouped(reply_ty).clone(), error_ty.clone()))
         }
         _ => Err(Error::new_spanned(
             ty,
@@ -878,6 +880,17 @@ fn extract_stream_item_fds_types(ty: &Type) -> Result<(Type, Type), Error> {
             ty,
             "expected impl Stream<Item = Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>>",
         )),
+    }
+}
+
+/// `ty` out of the invisible group that a `macro_rules` macro puts around a type that it passes on,
+/// and out of parentheses.
+fn ungrouped(ty: &Type) -> &Type {
+    match ty {
+        Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) => {
+            ungrouped(elem)
+        }
+        _ => ty,
     }
 }
 
