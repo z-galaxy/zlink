@@ -861,6 +861,17 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// # }).unwrap();
 /// ```
 ///
+/// ## Replies Without Parameters
+///
+/// A chain receives all of its replies as the reply type passed to `send`, so that type has to
+/// take the parameters of each of them. A service can send the parameters of a reply that has none
+/// as an empty object, which `()` doesn't take. So for a chain of methods that return `()`, use an
+/// empty struct such as `#[derive(Debug, serde::Deserialize)] struct Empty {}` as the reply type: a
+/// reply without parameters gives `None` for them, and one with an empty object of them gives
+/// `Some(Empty {})`. In a chain of methods that return `()` and ones that don't, make it the last
+/// variant of an untagged enum like `CombinedReply` above: it ignores the fields that it doesn't
+/// know, so it would take the replies to the other methods too if it came before their variants.
+///
 /// ## Chain Extension Traits
 ///
 /// For each proxy trait, the macro generates a corresponding chain extension trait. For example,
@@ -877,8 +888,9 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 ///   errors)
 /// - The arguments can be any type that implement `serde::Serialize`
 /// - The reply type (`Ok` case of the inner `Result`) must be a type that implements
-///   `serde::Deserialize` and deserializes itself from a JSON object. Typically you'd just use a
-///   struct that derives `serde::Deserialize`.
+///   `serde::Deserialize` and deserializes itself from a JSON object, or `()` for a method whose
+///   replies have no parameters. Typically you'd just use a struct that derives
+///   `serde::Deserialize`.
 /// - The reply error type (`Err` case of the inner `Result`) must be a type `serde::Deserialize`
 ///   that deserializes itself from a JSON object with two fields:
 ///   - `error`: a string containing the fully qualified error name

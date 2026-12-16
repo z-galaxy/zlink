@@ -1,11 +1,15 @@
 #[tokio::test]
 async fn proxy_no_in_or_out_params() {
+    use futures_util::{TryStreamExt, pin_mut};
     use serde::{Deserialize, Serialize};
     use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
 
     #[proxy("org.example.Basic")]
     trait BasicProxy {
         async fn ping(&mut self) -> zlink::Result<Result<(), BasicError>>;
+
+        #[zlink(upgrade)]
+        async fn switch(&mut self) -> zlink::Result<Result<(), BasicError>>;
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -15,13 +19,57 @@ async fn proxy_no_in_or_out_params() {
         InvalidKey,
     }
 
-    // Test that methods returning `()` should accept empty {} response and empty parameters.
-    let responses = [r#"{}"#, r#"{parameters: {}}"#];
-    let socket = MockSocket::with_responses(&responses);
+    // A method that returns `()` takes a reply without parameters, and one with an object of them,
+    // whose fields it ignores, as a reply type does those that it doesn't know.
+    let responses = [
+        r#"{}"#,
+        r#"{"parameters":null}"#,
+        r#"{"parameters":{}}"#,
+        r#"{"parameters":{"unknown":1}}"#,
+    ];
+    let mut conn = Connection::new(MockSocket::with_responses(&responses));
+    for _ in responses {
+        conn.ping().await.unwrap().unwrap();
+    }
 
-    let mut conn = Connection::new(socket);
+    // It rejects parameters that aren't an object, which the parameters of a reply always are, so
+    // that an upgrade method doesn't switch protocols on a malformed reply.
+    let responses = [r#"{"parameters":false}"#, r#"{"parameters":false}"#];
+    let mut conn = Connection::new(MockSocket::with_responses(&responses));
+    let error = conn.ping().await.unwrap_err();
+    assert!(
+        matches!(error, zlink::Error::Json(_)),
+        "unexpected error: {error:?}"
+    );
+    let error = conn.switch().await.unwrap_err();
+    assert!(
+        matches!(error, zlink::Error::Json(_)),
+        "unexpected error: {error:?}"
+    );
 
-    conn.ping().await.unwrap().unwrap();
+    // The replies of a chain are received as the type passed to `send`, which can't be `()` for
+    // the replies to methods that return `()`, as `()` takes no object of parameters. An empty
+    // struct takes both a reply without parameters and one with an empty object of them.
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Empty {}
+
+    let responses = [r#"{}"#, r#"{"parameters":{}}"#];
+    let mut conn = Connection::new(MockSocket::with_responses(&responses));
+    let replies = conn
+        .chain_ping()
+        .unwrap()
+        .ping()
+        .unwrap()
+        .send::<Empty, BasicError>()
+        .await
+        .unwrap();
+    pin_mut!(replies);
+
+    let (reply, _fds) = replies.try_next().await.unwrap().unwrap();
+    assert_eq!(reply.unwrap().into_parameters(), None);
+    let (reply, _fds) = replies.try_next().await.unwrap().unwrap();
+    assert_eq!(reply.unwrap().into_parameters(), Some(Empty {}));
+    assert!(replies.try_next().await.unwrap().is_none());
 }
 
 #[tokio::test]

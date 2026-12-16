@@ -491,6 +491,7 @@ fn generate_streaming_method(
     #[cfg(feature = "std")] fds_init: TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
+    let reply_params = reply_params_type(reply_type, crate_path);
     let return_type = if return_fds {
         quote! {
             #crate_path::Result<
@@ -521,7 +522,7 @@ fn generate_streaming_method(
         let call = #crate_path::Call::new(method_call).set_more(true);
         let stream = self
             .chain_call(#call_args)?
-            .send::<#reply_type, #error_type>()
+            .send::<#reply_params, #error_type>()
             .await?;
     };
 
@@ -581,6 +582,7 @@ fn generate_regular_method(
     #[cfg(feature = "std")] fds_init: TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
+    let reply_params = reply_params_type(reply_type, crate_path);
     // Generate return type - use FD types only if method returns FDs
     let return_type = if return_fds {
         quote! {
@@ -630,7 +632,9 @@ fn generate_regular_method(
     let implementation = quote! {
         #method_call_setup
         let call = #crate_path::Call::new(method_call)#set_upgrade;
-        #receive_result self.call_method::<_, #reply_type, #error_type>(#call_method_args).await?;
+        #receive_result self
+            .call_method::<_, #reply_params, #error_type>(#call_method_args)
+            .await?;
         match result {
             Ok(reply) => #ok_arm,
             Err(error) => #err_arm,
@@ -638,4 +642,14 @@ fn generate_regular_method(
     };
 
     (return_type, implementation)
+}
+
+/// The type to receive the parameters of a reply as: the reply type, but for `()`, which can't be
+/// deserialized from the empty object that services can send as the parameters of a reply that has
+/// none, and so is received as `NoParameters`.
+fn reply_params_type(reply_type: &Type, crate_path: &TokenStream) -> TokenStream {
+    match reply_type {
+        Type::Tuple(tuple) if tuple.elems.is_empty() => quote! { #crate_path::reply::NoParameters },
+        _ => quote! { #reply_type },
+    }
 }
