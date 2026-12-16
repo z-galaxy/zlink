@@ -6,6 +6,7 @@ use crate::{
         read_connection::ReadConnection,
         socket::{ReadHalf, ReadResult, Socket},
     },
+    reply::Infallible,
     test_utils::mock_socket::MockSocket,
 };
 use serde::{Deserialize, Serialize};
@@ -861,6 +862,44 @@ async fn receive_reply_known_errors() {
         error.inner(),
         crate::varlink_service::Error::MethodNotFound { .. }
     ));
+}
+
+#[tokio::test]
+async fn receive_reply_of_a_call_that_cannot_fail() {
+    let socket = MockSocket::with_responses(&[
+        r#"{"error":"org.example.NotFound"}"#,
+        r#"{"error":"org.varlink.service.MethodNotFound","parameters":{"method":"Foo"}}"#,
+        r#"{"parameters":{"field":"value"}}"#,
+    ]);
+    let (read, _write) = socket.split();
+    let mut conn = ReadConnection::new(read, 0);
+
+    // No error is an `Infallible`, so every error reply is returned as the top-level error.
+    let result = conn.receive_reply::<FieldReply, Infallible>().await;
+    let Err(crate::Error::UnknownErrorReply(name)) = result else {
+        panic!("Expected Error::UnknownErrorReply, got {result:?}");
+    };
+    assert_eq!(name, "org.example.NotFound");
+
+    let result = conn.receive_reply::<FieldReply, Infallible>().await;
+    let Err(crate::Error::VarlinkService(error)) = result else {
+        panic!("Expected Error::VarlinkService, got {result:?}");
+    };
+    assert!(matches!(
+        error.inner(),
+        crate::varlink_service::Error::MethodNotFound { .. }
+    ));
+
+    let result = conn
+        .receive_reply::<FieldReply, Infallible>()
+        .await
+        .unwrap();
+    #[cfg(feature = "std")]
+    let (reply, _fds) = result;
+    #[cfg(not(feature = "std"))]
+    let reply = result;
+    let reply = reply.unwrap();
+    assert_eq!(reply.parameters().unwrap().field.as_deref(), Some("value"));
 }
 
 #[tokio::test]

@@ -324,6 +324,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replies_to_calls_that_cannot_fail() -> crate::Result<()> {
+        let responses = [
+            r#"{"error":"org.varlink.service.InvalidParameter","parameters":{"parameter":"id"}}"#,
+            r#"{"parameters":{"id":2}}"#,
+        ];
+        let socket = MockSocket::with_responses(&responses);
+        let mut conn = Connection::new(socket);
+
+        let call1 = Call::new(GetUser { id: 1 });
+        let call2 = Call::new(GetUser { id: 2 });
+
+        #[cfg(feature = "std")]
+        let replies = conn
+            .chain_call::<GetUser>(&call1, vec![])?
+            .append(&call2, vec![])?
+            .send::<User, crate::reply::Infallible>()
+            .await?;
+        #[cfg(not(feature = "std"))]
+        let replies = conn
+            .chain_call::<GetUser>(&call1)?
+            .append(&call2)?
+            .send::<User, crate::reply::Infallible>()
+            .await?;
+
+        use futures_util::stream::StreamExt;
+        pin_mut!(replies);
+
+        // An error reply to a call that cannot fail is the error of its item.
+        let error = replies.next().await.unwrap().unwrap_err();
+        let crate::Error::VarlinkService(error) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(matches!(
+            error.inner(),
+            crate::varlink_service::Error::InvalidParameter { .. }
+        ));
+
+        #[cfg(feature = "std")]
+        let (user, _fds) = replies.next().await.unwrap()?;
+        #[cfg(not(feature = "std"))]
+        let user = replies.next().await.unwrap()?;
+        assert_eq!(user.unwrap().parameters().unwrap().id, 2);
+
+        assert!(replies.next().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replies_end_at_a_malformed_reply() -> crate::Result<()> {
         let responses = [
             r#"{"parameters":{"id":1},"continues":true}"#,

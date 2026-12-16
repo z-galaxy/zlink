@@ -7,6 +7,9 @@ use serde::{
     de::{IgnoredAny, MapAccess, Visitor},
 };
 
+mod infallible;
+pub use infallible::Infallible;
+
 /// A successful method call reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reply<Params> {

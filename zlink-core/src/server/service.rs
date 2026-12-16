@@ -12,10 +12,8 @@ pub use super::dispatch;
 pub use super::handover::Resume;
 #[cfg(feature = "idl")]
 pub use super::interface::Interface;
-pub use super::{
-    infallible::Infallible,
-    upgrade::{TakeOver, Upgraded},
-};
+pub use super::upgrade::{TakeOver, Upgraded};
+pub use crate::reply::Infallible;
 use crate::{
     Call, Reply,
     connection::{PeerInfo, Socket},
