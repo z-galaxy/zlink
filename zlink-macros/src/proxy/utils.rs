@@ -445,6 +445,10 @@ pub(super) fn build_combined_where_clause(
 }
 
 /// Parse the return type of a proxy method.
+///
+/// A `macro_rules` macro can pass on the whole of the return type or any part of it, in an
+/// invisible group, so each of the functions that parse a part of it takes the part out of its
+/// group first, through `ungrouped`.
 pub(super) fn parse_return_type(
     output: &ReturnType,
     is_streaming: bool,
@@ -478,6 +482,7 @@ fn extract_streaming_result_types(ty: &Type, fds: bool) -> Result<(Type, Type), 
     const FDS_ERROR_MSG: &str =
         "expected Result<impl Stream<Item = Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>>>";
 
+    let ty = ungrouped(ty);
     let error_msg = if fds { FDS_ERROR_MSG } else { ERROR_MSG };
     match ty {
         Type::Path(type_path) => {
@@ -523,6 +528,7 @@ fn extract_stream_item_types(ty: &Type, fds: bool) -> Result<(Type, Type), Error
     const FDS_ERROR_MSG: &str =
         "expected impl Stream<Item = Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>>";
 
+    let ty = ungrouped(ty);
     // impl Stream<Item = Result<Result<T, E>>>
     let item = match ty {
         Type::ImplTrait(impl_trait) => associated_type(impl_trait, "Stream", "Item"),
@@ -546,6 +552,7 @@ fn extract_nested_result_types(ty: &Type, fds: bool) -> Result<(Type, Type), Err
                                  impl Future<Output = Result<(Result<ReplyType, ErrorType>, \
                                  Vec<OwnedFd>)>>";
 
+    let ty = ungrouped(ty);
     let error_msg = if fds { FDS_ERROR_MSG } else { ERROR_MSG };
     match ty {
         Type::Path(type_path) => extract_result_from_path(type_path, fds, error_msg),
@@ -595,7 +602,7 @@ fn extract_result_from_path(
 }
 
 fn extract_tuple_result_and_fds(ty: &Type, error_msg: &str) -> Result<(Type, Type), Error> {
-    let Type::Tuple(tuple) = ty else {
+    let Type::Tuple(tuple) = ungrouped(ty) else {
         return Err(Error::new_spanned(ty, error_msg));
     };
 
@@ -608,6 +615,7 @@ fn extract_tuple_result_and_fds(ty: &Type, error_msg: &str) -> Result<(Type, Typ
 }
 
 fn extract_inner_result_types(ty: &Type) -> Result<(Type, Type), Error> {
+    let ty = ungrouped(ty);
     let Type::Path(type_path) = ty else {
         return Err(Error::new_spanned(
             ty,

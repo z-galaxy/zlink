@@ -325,6 +325,7 @@ fn build_chain_extension_trait(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use syn::parse_quote;
 
     #[test]
     fn upgrade_cannot_be_combined_with_more_or_oneway() {
@@ -512,6 +513,52 @@ mod tests {
                 output.contains(expected),
                 "no `{expected}` in output: {output}"
             );
+        }
+    }
+
+    #[test]
+    fn return_types_from_a_macro_are_taken() {
+        // A `macro_rules` macro passes a type on in an invisible group, and can pass on the whole
+        // of a return type or any part of it.
+        for (return_fds, inner) in [
+            (false, quote!(Result<Reply, Error>)),
+            (true, quote!((Result<Reply, Error>, Vec<OwnedFd>))),
+        ] {
+            let result = quote!(zlink::Result<#inner>);
+            let stream = quote!(impl Stream<Item = #result>);
+            let streaming_result = quote!(zlink::Result<#stream>);
+            let grouped_inner = grouped(inner.clone());
+            let grouped_result = grouped(result.clone());
+            let grouped_future = grouped(quote!(impl Future<Output = #result>));
+            let grouped_stream = grouped(stream);
+            let grouped_streaming_result = grouped(streaming_result);
+            for (is_streaming, output) in [
+                (false, quote!(#grouped_result)),
+                (false, quote!(zlink::Result<#grouped_inner>)),
+                (false, quote!(impl Future<Output = #grouped_result>)),
+                (false, quote!(#grouped_future)),
+                (true, quote!(#grouped_streaming_result)),
+                (true, quote!(zlink::Result<#grouped_stream>)),
+                (
+                    true,
+                    quote!(zlink::Result<impl Stream<Item = #grouped_result>>),
+                ),
+                (
+                    true,
+                    quote!(zlink::Result<impl Stream<Item = zlink::Result<#grouped_inner>>>),
+                ),
+                (
+                    true,
+                    quote!(impl Future<Output = #grouped_streaming_result>),
+                ),
+            ] {
+                let (reply, error) =
+                    utils::parse_return_type(&parse_quote!(-> #output), is_streaming, return_fds)
+                        .unwrap();
+
+                assert_eq!(reply, parse_quote!(Reply), "return type: {output}");
+                assert_eq!(error, parse_quote!(Error), "return type: {output}");
+            }
         }
     }
 

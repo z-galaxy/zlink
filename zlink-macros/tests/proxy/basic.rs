@@ -104,6 +104,59 @@ async fn proxy_unit_reply_type_from_a_macro() {
 }
 
 #[tokio::test]
+async fn proxy_return_types_from_a_macro() {
+    use futures_util::{TryStreamExt, pin_mut, stream::Stream};
+    use serde::Deserialize;
+    use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
+
+    // A `macro_rules` macro passes a type on in an invisible group, which mustn't keep the proxy
+    // macro from finding the reply and error types in a whole return type, or in the item of the
+    // stream of the replies of a streaming method.
+    macro_rules! macro_proxy {
+        ($ret:ty, $item:ty) => {
+            #[proxy("org.example.Macro")]
+            trait MacroProxy {
+                async fn get(&mut self) -> $ret;
+
+                #[zlink(more)]
+                async fn watch(&mut self) -> zlink::Result<impl Stream<Item = $item>>;
+            }
+        };
+    }
+
+    macro_proxy!(
+        zlink::Result<Result<Count, MacroError>>,
+        zlink::Result<Result<Count, MacroError>>
+    );
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Count {
+        count: u32,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "error")]
+    enum MacroError {
+        NotFound,
+    }
+
+    let responses = [
+        r#"{"parameters":{"count":1}}"#,
+        r#"{"error":"NotFound"}"#,
+        r#"{"continues":true,"parameters":{"count":2}}"#,
+        r#"{"error":"NotFound"}"#,
+    ];
+    let mut conn = Connection::new(MockSocket::with_responses(&responses));
+
+    assert_eq!(conn.get().await.unwrap(), Ok(Count { count: 1 }));
+    assert_eq!(conn.get().await.unwrap(), Err(MacroError::NotFound));
+    let stream = conn.watch().await.unwrap();
+    pin_mut!(stream);
+    let replies: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(replies, [Ok(Count { count: 2 }), Err(MacroError::NotFound)]);
+}
+
+#[tokio::test]
 async fn proxy_oneway_method() {
     use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
 
