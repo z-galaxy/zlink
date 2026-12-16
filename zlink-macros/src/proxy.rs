@@ -373,7 +373,43 @@ mod tests {
         assert!(!upgrade.to_lowercase().contains("chain"));
     }
 
+    #[test]
+    fn renames_from_a_macro_are_taken() {
+        // A `macro_rules` macro passes a literal on in an invisible group, which stays around the
+        // value of a `rename` where more follows it in the attribute.
+        let method = grouped(quote!("Reload"));
+        let param = grouped(quote!("objectId"));
+        let output = expand(quote! {
+            trait Probe {
+                #[zlink(rename = #method, oneway)]
+                async fn refresh(
+                    &mut self,
+                    #[zlink(rename = #param,)] id: u32,
+                ) -> zlink::Result<()>;
+            }
+        })
+        .unwrap()
+        .to_string();
+
+        for expected in [
+            r#""org.example.probe.Reload""#,
+            "set_oneway (true)",
+            r#"rename = "objectId""#,
+        ] {
+            assert!(
+                output.contains(expected),
+                "no `{expected}` in output: {output}"
+            );
+        }
+    }
+
     fn expand(input: TokenStream) -> Result<TokenStream, Error> {
         proxy_impl(quote!("org.example.probe"), input)
+    }
+
+    /// `tokens` in the invisible group that a `macro_rules` macro puts around a fragment that it
+    /// passes on, such as a type or a literal.
+    fn grouped(tokens: TokenStream) -> proc_macro2::Group {
+        proc_macro2::Group::new(proc_macro2::Delimiter::None, tokens)
     }
 }

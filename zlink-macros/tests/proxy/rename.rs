@@ -492,3 +492,42 @@ async fn rename_all_raw_identifiers_chain_methods() {
         assert!(written["parameters"]["Move"].is_boolean());
     }
 }
+
+#[tokio::test]
+async fn renames_from_a_macro() {
+    use serde_json::json;
+    use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
+
+    // A `macro_rules` macro passes a literal on in an invisible group, which mustn't keep the proxy
+    // macro from taking it for a name where more follows it in the attribute.
+    macro_rules! macro_proxy {
+        ($method:literal, $param:literal) => {
+            #[proxy("org.example.MacroRename")]
+            trait MacroRenameProxy {
+                #[zlink(rename = $method, oneway)]
+                async fn refresh(
+                    &mut self,
+                    #[zlink(rename = $param,)] id: u32,
+                ) -> zlink::Result<()>;
+            }
+        };
+    }
+
+    macro_proxy!("Reload", "objectId");
+
+    let responses: &[&str] = &[];
+    let mut conn = Connection::new(MockSocket::with_responses(responses));
+    conn.refresh(7).await.unwrap();
+
+    let bytes_written = conn.write().write_half().written_data();
+    let written: serde_json::Value =
+        serde_json::from_slice(&bytes_written[..bytes_written.len() - 1]).unwrap();
+    assert_eq!(
+        written,
+        json!({
+            "method": "org.example.MacroRename.Reload",
+            "parameters": {"objectId": 7},
+            "oneway": true
+        })
+    );
+}

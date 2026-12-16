@@ -306,8 +306,17 @@ where
 ///
 /// The literal is kept, not just its value, so a bad name can be reported against the span the
 /// user wrote it at.
+///
+/// A `macro_rules` macro passes a literal on in an invisible group, which stays around the value
+/// where more follows it in the attribute, as in `#[zlink(rename = $name, oneway)]`, so the value
+/// is taken out of its groups first.
 pub(super) fn parse_rename_value(expr: &Expr) -> Result<Option<LitStr>, Error> {
-    match expr {
+    let mut value = expr;
+    while let Expr::Group(group) = value {
+        value = &group.expr;
+    }
+
+    match value {
         Expr::Lit(syn::ExprLit {
             lit: Lit::Str(lit_str),
             ..
