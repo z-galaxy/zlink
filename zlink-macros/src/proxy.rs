@@ -406,6 +406,22 @@ mod tests {
                 },
                 "duplicate `rename` attribute",
             ),
+            // The arguments of several attributes are taken together.
+            (
+                quote! {
+                    #[zlink(oneway)]
+                    #[zlink(rename = "Refresh", oneway)]
+                    async fn refresh(&mut self) -> zlink::Result<()>;
+                },
+                "duplicate `oneway` attribute",
+            ),
+            (
+                quote! {
+                    #[zlink = "Refresh"]
+                    async fn refresh(&mut self) -> zlink::Result<Result<(), Error>>;
+                },
+                "expected `#[zlink(...)]`",
+            ),
             (
                 quote! {
                     #[zlink(oneway, "Refresh")]
@@ -433,6 +449,40 @@ mod tests {
 
             assert!(err.contains(error), "unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn several_attributes_are_taken_together() {
+        let output = expand(quote! {
+            trait Probe {
+                #[zlink(rename = "Reload")]
+                #[zlink()]
+                #[zlink(oneway)]
+                async fn refresh(
+                    &mut self,
+                    #[zlink(rename = "objectId")]
+                    #[zlink()]
+                    id: u32,
+                ) -> zlink::Result<()>;
+            }
+        })
+        .unwrap()
+        .to_string();
+
+        for expected in [
+            r#""org.example.probe.Reload""#,
+            "set_oneway (true)",
+            r#"rename = "objectId""#,
+        ] {
+            assert!(
+                output.contains(expected),
+                "no `{expected}` in output: {output}"
+            );
+        }
+        assert!(
+            !output.contains("# [zlink"),
+            "a `zlink` attribute is left in output: {output}"
+        );
     }
 
     #[test]

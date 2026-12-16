@@ -255,40 +255,24 @@ fn collect_lifetimes(tokens: TokenStream, lifetimes: &mut HashSet<String>) {
     }
 }
 
-/// Extract and process the first zlink attribute with arguments in a list of attributes.
-/// Returns the processed value and removes the attribute from the list.
+/// Take the `zlink` attributes out of a list of attributes, and hand out their arguments together,
+/// as those of a single attribute, so that an argument repeated in two of them is a duplicate.
 ///
-/// Fails on an attribute whose arguments don't parse, and with the error of `processor`, so that a
-/// mistake in one of the arguments isn't taken for the absence of all of them.
-pub(super) fn extract_zlink_attrs<T, F>(
+/// Fails on an attribute that has no list of arguments, or whose arguments don't parse, so that a
+/// mistake in one of them isn't taken for the absence of all of them.
+pub(super) fn extract_zlink_attrs(
     attrs: &mut Vec<Attribute>,
-    processor: F,
-) -> Result<Option<T>, Error>
-where
-    F: FnOnce(Punctuated<Meta, syn::Token![,]>) -> Result<T, Error>,
-{
-    for (i, attr) in attrs.iter().enumerate() {
-        if !attr.path().is_ident("zlink") {
-            continue;
-        }
-
+) -> Result<Punctuated<Meta, syn::Token![,]>, Error> {
+    let mut meta_items = Punctuated::new();
+    for attr in attrs.extract_if(.., |attr| attr.path().is_ident("zlink")) {
         let Meta::List(list) = &attr.meta else {
-            continue;
+            return Err(Error::new_spanned(&attr, "expected `#[zlink(...)]`"));
         };
-
-        if list.tokens.is_empty() {
-            continue;
-        }
-
-        let meta_items =
-            list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)?;
-        let value = processor(meta_items)?;
-        attrs.remove(i);
-
-        return Ok(Some(value));
+        meta_items
+            .extend(list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)?);
     }
 
-    Ok(None)
+    Ok(meta_items)
 }
 
 /// Parse a rename value from an expression.
@@ -399,41 +383,38 @@ pub(super) fn resolve_method_path(
 
 /// Extract parameter attributes from zlink attributes and remove processed attributes.
 pub(super) fn extract_param_attrs(attrs: &mut Vec<Attribute>) -> Result<ParamAttrs, Error> {
-    let attrs_result = extract_zlink_attrs(attrs, |meta_items| {
-        let mut param_attrs = ParamAttrs::default();
+    let mut param_attrs = ParamAttrs::default();
 
-        for meta in meta_items {
-            match &meta {
-                Meta::NameValue(nv) if nv.path.is_ident("rename") => {
-                    if param_attrs.rename.is_some() {
-                        return Err(Error::new_spanned(
-                            &meta,
-                            "duplicate `rename` attribute on parameter",
-                        ));
-                    }
-                    param_attrs.rename = parse_rename_value(&nv.value)?;
-                }
-                Meta::Path(path) if path.is_ident("fds") => {
-                    if param_attrs.is_fds {
-                        return Err(Error::new_spanned(
-                            &meta,
-                            "duplicate `fds` attribute on parameter",
-                        ));
-                    }
-                    param_attrs.is_fds = true;
-                }
-                _ => {
+    for meta in extract_zlink_attrs(attrs)? {
+        match &meta {
+            Meta::NameValue(nv) if nv.path.is_ident("rename") => {
+                if param_attrs.rename.is_some() {
                     return Err(Error::new_spanned(
                         &meta,
-                        "unknown zlink attribute on parameter",
+                        "duplicate `rename` attribute on parameter",
                     ));
                 }
+                param_attrs.rename = parse_rename_value(&nv.value)?;
+            }
+            Meta::Path(path) if path.is_ident("fds") => {
+                if param_attrs.is_fds {
+                    return Err(Error::new_spanned(
+                        &meta,
+                        "duplicate `fds` attribute on parameter",
+                    ));
+                }
+                param_attrs.is_fds = true;
+            }
+            _ => {
+                return Err(Error::new_spanned(
+                    &meta,
+                    "unknown zlink attribute on parameter",
+                ));
             }
         }
+    }
 
-        Ok(param_attrs)
-    })?;
-    Ok(attrs_result.unwrap_or_default())
+    Ok(param_attrs)
 }
 
 /// Build a combined where clause from existing constraints, new constraint, and generic bounds.
