@@ -20,50 +20,50 @@ pub(super) struct MethodAttrs {
 impl MethodAttrs {
     /// Extract method attributes from a method's attribute list.
     pub(super) fn extract(attrs: &mut Vec<Attribute>) -> Result<Self, Error> {
-        let attrs_result = extract_zlink_attrs(attrs, |meta_items| {
-            let mut method_attrs = Self::default();
+        let mut method_attrs = Self::default();
 
-            for meta in meta_items {
-                match &meta {
-                    Meta::NameValue(nv) if nv.path.is_ident("rename") => {
-                        method_attrs.rename = parse_rename_value(&nv.value)?;
+        for meta in extract_zlink_attrs(attrs)? {
+            match &meta {
+                Meta::NameValue(nv) if nv.path.is_ident("rename") => {
+                    if method_attrs.rename.is_some() {
+                        return Err(Error::new_spanned(&meta, "duplicate `rename` attribute"));
                     }
-                    Meta::Path(path) if path.is_ident("more") => {
-                        if method_attrs.is_streaming {
-                            return Err(Error::new_spanned(&meta, "duplicate `more` attribute"));
-                        }
-                        method_attrs.is_streaming = true;
+                    method_attrs.rename = parse_rename_value(&nv.value)?;
+                }
+                Meta::Path(path) if path.is_ident("more") => {
+                    if method_attrs.is_streaming {
+                        return Err(Error::new_spanned(&meta, "duplicate `more` attribute"));
                     }
-                    Meta::Path(path) if path.is_ident("oneway") => {
-                        if method_attrs.is_oneway {
-                            return Err(Error::new_spanned(&meta, "duplicate `oneway` attribute"));
-                        }
-                        method_attrs.is_oneway = true;
+                    method_attrs.is_streaming = true;
+                }
+                Meta::Path(path) if path.is_ident("oneway") => {
+                    if method_attrs.is_oneway {
+                        return Err(Error::new_spanned(&meta, "duplicate `oneway` attribute"));
                     }
-                    Meta::Path(path) if path.is_ident("upgrade") => {
-                        if method_attrs.is_upgrade {
-                            return Err(Error::new_spanned(&meta, "duplicate `upgrade` attribute"));
-                        }
-                        method_attrs.is_upgrade = true;
+                    method_attrs.is_oneway = true;
+                }
+                Meta::Path(path) if path.is_ident("upgrade") => {
+                    if method_attrs.is_upgrade {
+                        return Err(Error::new_spanned(&meta, "duplicate `upgrade` attribute"));
                     }
-                    Meta::Path(path) if path.is_ident("return_fds") => {
-                        if method_attrs.return_fds {
-                            return Err(Error::new_spanned(
-                                &meta,
-                                "duplicate `return_fds` attribute",
-                            ));
-                        }
-                        method_attrs.return_fds = true;
+                    method_attrs.is_upgrade = true;
+                }
+                Meta::Path(path) if path.is_ident("return_fds") => {
+                    if method_attrs.return_fds {
+                        return Err(Error::new_spanned(
+                            &meta,
+                            "duplicate `return_fds` attribute",
+                        ));
                     }
-                    _ => {
-                        return Err(Error::new_spanned(&meta, "unknown zlink attribute"));
-                    }
+                    method_attrs.return_fds = true;
+                }
+                _ => {
+                    return Err(Error::new_spanned(&meta, "unknown zlink attribute"));
                 }
             }
+        }
 
-            Ok(method_attrs)
-        });
-        Ok(attrs_result.unwrap_or_default())
+        Ok(method_attrs)
     }
 }
 

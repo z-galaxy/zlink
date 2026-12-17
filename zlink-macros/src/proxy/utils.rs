@@ -255,59 +255,41 @@ fn collect_lifetimes(tokens: TokenStream, lifetimes: &mut HashSet<String>) {
     }
 }
 
-/// Extract and process zlink attributes from a list of attributes.
-/// Returns the processed value and removes the attributes from the list.
-pub(super) fn extract_zlink_attrs<T, F>(attrs: &mut Vec<Attribute>, processor: F) -> Option<T>
-where
-    F: FnOnce(Punctuated<Meta, syn::Token![,]>) -> Result<T, Error>,
-{
-    let mut zlink_attr_indices = Vec::new();
-    let mut meta_items_to_process = None;
-
-    for (i, attr) in attrs.iter().enumerate() {
-        if !attr.path().is_ident("zlink") {
-            continue;
-        }
-
+/// Take the `zlink` attributes out of a list of attributes, and hand out their arguments together,
+/// as those of a single attribute, so that an argument repeated in two of them is a duplicate.
+///
+/// Fails on an attribute that has no list of arguments, or whose arguments don't parse, so that a
+/// mistake in one of them isn't taken for the absence of all of them.
+pub(super) fn extract_zlink_attrs(
+    attrs: &mut Vec<Attribute>,
+) -> Result<Punctuated<Meta, syn::Token![,]>, Error> {
+    let mut meta_items = Punctuated::new();
+    for attr in attrs.extract_if(.., |attr| attr.path().is_ident("zlink")) {
         let Meta::List(list) = &attr.meta else {
-            continue;
+            return Err(Error::new_spanned(&attr, "expected `#[zlink(...)]`"));
         };
-
-        if list.tokens.is_empty() {
-            continue;
-        }
-
-        // Parse all meta items in this zlink attribute
-        if meta_items_to_process.is_none()
-            && let Ok(meta_items) =
-                list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        {
-            meta_items_to_process = Some(meta_items);
-            zlink_attr_indices.push(i);
-        }
+        meta_items
+            .extend(list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)?);
     }
 
-    // Process the found meta items if any
-    let result = if let Some(meta_items) = meta_items_to_process {
-        processor(meta_items).ok()
-    } else {
-        None
-    };
-
-    // Remove the zlink attributes we processed (in reverse order to preserve indices)
-    for &index in zlink_attr_indices.iter().rev() {
-        attrs.remove(index);
-    }
-
-    result
+    Ok(meta_items)
 }
 
 /// Parse a rename value from an expression.
 ///
 /// The literal is kept, not just its value, so a bad name can be reported against the span the
 /// user wrote it at.
+///
+/// A `macro_rules` macro passes a literal on in an invisible group, which stays around the value
+/// where more follows it in the attribute, as in `#[zlink(rename = $name, oneway)]`, so the value
+/// is taken out of its groups first.
 pub(super) fn parse_rename_value(expr: &Expr) -> Result<Option<LitStr>, Error> {
-    match expr {
+    let mut value = expr;
+    while let Expr::Group(group) = value {
+        value = &group.expr;
+    }
+
+    match value {
         Expr::Lit(syn::ExprLit {
             lit: Lit::Str(lit_str),
             ..
@@ -401,41 +383,38 @@ pub(super) fn resolve_method_path(
 
 /// Extract parameter attributes from zlink attributes and remove processed attributes.
 pub(super) fn extract_param_attrs(attrs: &mut Vec<Attribute>) -> Result<ParamAttrs, Error> {
-    let attrs_result = extract_zlink_attrs(attrs, |meta_items| {
-        let mut param_attrs = ParamAttrs::default();
+    let mut param_attrs = ParamAttrs::default();
 
-        for meta in meta_items {
-            match &meta {
-                Meta::NameValue(nv) if nv.path.is_ident("rename") => {
-                    if param_attrs.rename.is_some() {
-                        return Err(Error::new_spanned(
-                            &meta,
-                            "duplicate `rename` attribute on parameter",
-                        ));
-                    }
-                    param_attrs.rename = parse_rename_value(&nv.value)?;
-                }
-                Meta::Path(path) if path.is_ident("fds") => {
-                    if param_attrs.is_fds {
-                        return Err(Error::new_spanned(
-                            &meta,
-                            "duplicate `fds` attribute on parameter",
-                        ));
-                    }
-                    param_attrs.is_fds = true;
-                }
-                _ => {
+    for meta in extract_zlink_attrs(attrs)? {
+        match &meta {
+            Meta::NameValue(nv) if nv.path.is_ident("rename") => {
+                if param_attrs.rename.is_some() {
                     return Err(Error::new_spanned(
                         &meta,
-                        "unknown zlink attribute on parameter",
+                        "duplicate `rename` attribute on parameter",
                     ));
                 }
+                param_attrs.rename = parse_rename_value(&nv.value)?;
+            }
+            Meta::Path(path) if path.is_ident("fds") => {
+                if param_attrs.is_fds {
+                    return Err(Error::new_spanned(
+                        &meta,
+                        "duplicate `fds` attribute on parameter",
+                    ));
+                }
+                param_attrs.is_fds = true;
+            }
+            _ => {
+                return Err(Error::new_spanned(
+                    &meta,
+                    "unknown zlink attribute on parameter",
+                ));
             }
         }
+    }
 
-        Ok(param_attrs)
-    });
-    Ok(attrs_result.unwrap_or_default())
+    Ok(param_attrs)
 }
 
 /// Build a combined where clause from existing constraints, new constraint, and generic bounds.
@@ -465,63 +444,201 @@ pub(super) fn build_combined_where_clause(
     where_clause
 }
 
-/// Parse the return type of a proxy method.
+/// Parse the return type of a proxy method into its reply type and its error type.
+///
+/// The error type is `None` for a method that cannot fail, whose return type has its reply type
+/// where that of a method that can fail has a `Result<ReplyType, ErrorType>`.
+///
+/// A `macro_rules` macro can pass on the whole of the return type or any part of it, in an
+/// invisible group, so each of the functions that parse a part of it takes the part out of its
+/// group first, through `ungrouped`.
 pub(super) fn parse_return_type(
     output: &ReturnType,
     is_streaming: bool,
     return_fds: bool,
-) -> Result<(Type, Type), Error> {
-    match output {
-        ReturnType::Default => Err(Error::new_spanned(
-            output,
-            "proxy methods must have a return type",
-        )),
-        ReturnType::Type(_, ty) => {
-            if is_streaming && return_fds {
-                // For streaming methods with FDs, expect Result<impl Stream<Item =
-                // Result<(Result<T, E>, Vec<OwnedFd>)>>>
-                extract_streaming_with_fds_result_types(ty)
-            } else if is_streaming {
-                // For streaming methods, expect Result<impl Stream<Item = Result<Result<T, E>>>>
-                extract_streaming_result_types(ty)
-            } else if return_fds {
-                // For FD-returning methods, expect Result<(Result<T, E>, Vec<OwnedFd>)>
-                extract_fds_result_types(ty)
-            } else {
-                // Extract Result<Result<T, E>> or impl Future<Output = Result<Result<T, E>>>
-                extract_nested_result_types(ty)
-            }
+) -> Result<(Type, Option<Type>), Error> {
+    let ty = match output {
+        ReturnType::Default => {
+            return Err(Error::new_spanned(
+                output,
+                "proxy methods must have a return type",
+            ));
         }
+        ReturnType::Type(_, ty) => ty,
+    };
+    let (reply_type, error_type) = if is_streaming {
+        // For streaming methods, expect Result<impl Stream<Item = Result<Result<T, E>>>>, or
+        // Result<impl Stream<Item = Result<(Result<T, E>, Vec<OwnedFd>)>>> with FDs, with `T` in
+        // place of `Result<T, E>` for a method that cannot fail.
+        extract_streaming_result_types(ty, return_fds)?
+    } else {
+        // Expect Result<Result<T, E>>, or Result<(Result<T, E>, Vec<OwnedFd>)> with FDs, or
+        // impl Future<Output = ...> of either, with `T` in place of `Result<T, E>` for a method
+        // that cannot fail.
+        extract_nested_result_types(ty, return_fds)?
+    };
+
+    // Without the attribute, the reply and the FDs of a method that returns FDs would be taken for
+    // its reply type.
+    if !return_fds && is_reply_with_fds(&reply_type) {
+        return Err(Error::new_spanned(
+            reply_type,
+            "a method that returns file descriptors needs the `#[zlink(return_fds)]` attribute",
+        ));
     }
+
+    // No reply type is an `impl Trait` type. Without `#[zlink(more)]`, the stream of the replies of
+    // a method that streams them would be taken for the reply type of a method that cannot fail.
+    if let Type::ImplTrait(impl_trait) = ungrouped(&reply_type) {
+        let error = if !is_streaming && associated_type(impl_trait, "Stream", "Item").is_some() {
+            "a method that returns a stream of replies needs the `#[zlink(more)]` attribute"
+        } else {
+            "a reply type can't be an `impl Trait` type"
+        };
+        return Err(Error::new_spanned(reply_type, error));
+    }
+
+    Ok((reply_type, error_type))
 }
 
-fn extract_nested_result_types(ty: &Type) -> Result<(Type, Type), Error> {
-    const ERROR_MSG: &str = "expected Result<Result<ReplyType, ErrorType>> or \
-                             impl Future<Output = Result<Result<ReplyType, ErrorType>>>";
+/// Whether `ty` is the tuple of the reply of a method and the FDs that come with it, as in
+/// `(Result<ReplyType, ErrorType>, Vec<OwnedFd>)`.
+fn is_reply_with_fds(ty: &Type) -> bool {
+    let Type::Tuple(tuple) = ungrouped(ty) else {
+        return false;
+    };
+    if tuple.elems.len() != 2 {
+        return false;
+    }
+    let Some(Type::Path(fds)) = tuple.elems.last().map(ungrouped) else {
+        return false;
+    };
+    let Some(vec) = fds.path.segments.last().filter(|vec| vec.ident == "Vec") else {
+        return false;
+    };
+    let PathArguments::AngleBracketed(args) = &vec.arguments else {
+        return false;
+    };
+    let Some(GenericArgument::Type(fd)) = args.args.first() else {
+        return false;
+    };
+    let Type::Path(fd) = ungrouped(fd) else {
+        return false;
+    };
 
+    fd.path
+        .segments
+        .last()
+        .is_some_and(|fd| fd.ident == "OwnedFd")
+}
+
+/// The reply and error types in `ty`, the return type of a method that streams its replies. With
+/// `fds`, the items of the stream have the tuple of each reply and its FDs, where they otherwise
+/// have the reply alone.
+fn extract_streaming_result_types(ty: &Type, fds: bool) -> Result<(Type, Option<Type>), Error> {
+    const ERROR_MSG: &str = "expected Result<impl Stream<Item = Result<Result<ReplyType, \
+                             ErrorType>>>>, or Result<impl Stream<Item = Result<ReplyType>>> \
+                             for a method that cannot fail";
+    const FDS_ERROR_MSG: &str = "expected Result<impl Stream<Item = Result<(Result<ReplyType, \
+                                 ErrorType>, Vec<OwnedFd>)>>>, or Result<impl Stream<Item = \
+                                 Result<(ReplyType, Vec<OwnedFd>)>>> for a method that cannot fail";
+
+    let ty = ungrouped(ty);
+    let error_msg = if fds { FDS_ERROR_MSG } else { ERROR_MSG };
     match ty {
-        Type::Path(type_path) => extract_result_from_path(type_path, ERROR_MSG),
-        Type::ImplTrait(impl_trait) => extract_from_future_output(impl_trait, ERROR_MSG),
-        _ => Err(Error::new_spanned(ty, ERROR_MSG)),
+        Type::Path(type_path) => {
+            // Direct Result<impl Stream<...>>
+            let segment = type_path
+                .path
+                .segments
+                .last()
+                .ok_or_else(|| Error::new_spanned(type_path, error_msg))?;
+
+            if segment.ident != "Result" {
+                return Err(Error::new_spanned(type_path, error_msg));
+            }
+
+            let PathArguments::AngleBracketed(args) = &segment.arguments else {
+                return Err(Error::new_spanned(type_path, error_msg));
+            };
+
+            let GenericArgument::Type(stream_ty) = args
+                .args
+                .first()
+                .ok_or_else(|| Error::new_spanned(type_path, error_msg))?
+            else {
+                return Err(Error::new_spanned(type_path, error_msg));
+            };
+
+            extract_stream_item_types(stream_ty, fds)
+        }
+        // impl Future<Output = Result<impl Stream<...>>>
+        Type::ImplTrait(impl_trait) => match associated_type(impl_trait, "Future", "Output") {
+            Some(output) => extract_streaming_result_types(output, fds),
+            None => Err(Error::new_spanned(impl_trait, error_msg)),
+        },
+        _ => Err(Error::new_spanned(ty, error_msg)),
     }
 }
 
-fn extract_fds_result_types(ty: &Type) -> Result<(Type, Type), Error> {
-    const ERROR_MSG: &str = "expected Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)> or \
-                             impl Future<Output = Result<(Result<ReplyType, ErrorType>, \
-                             Vec<OwnedFd>)>>";
+/// The reply and error types in `ty`, the stream of the replies of a method that streams them. With
+/// `fds`, its items have the tuple of each reply and its FDs, where they otherwise have the reply
+/// alone.
+fn extract_stream_item_types(ty: &Type, fds: bool) -> Result<(Type, Option<Type>), Error> {
+    const ERROR_MSG: &str = "expected impl Stream<Item = Result<Result<ReplyType, ErrorType>>>, \
+                             or impl Stream<Item = Result<ReplyType>> for a method that cannot \
+                             fail";
+    const FDS_ERROR_MSG: &str = "expected impl Stream<Item = Result<(Result<ReplyType, \
+                                 ErrorType>, Vec<OwnedFd>)>>, or impl Stream<Item = \
+                                 Result<(ReplyType, Vec<OwnedFd>)>> for a method that cannot \
+                                 fail";
 
+    let ty = ungrouped(ty);
+    // The items of an `impl Stream<Item = ...>` have the shape of the return type of a method that
+    // doesn't stream its replies.
+    let item = match ty {
+        Type::ImplTrait(impl_trait) => associated_type(impl_trait, "Stream", "Item"),
+        _ => None,
+    };
+    let Some(item) = item else {
+        let error_msg = if fds { FDS_ERROR_MSG } else { ERROR_MSG };
+        return Err(Error::new_spanned(ty, error_msg));
+    };
+
+    extract_nested_result_types(item, fds)
+}
+
+/// The reply and error types in `ty`, the return type of a method that doesn't stream its replies,
+/// or an item of the stream of those of one that does. With `fds`, its `Result` has the tuple of
+/// the reply and its FDs, where it otherwise has the reply alone.
+fn extract_nested_result_types(ty: &Type, fds: bool) -> Result<(Type, Option<Type>), Error> {
+    const ERROR_MSG: &str = "expected Result<Result<ReplyType, ErrorType>>, or \
+                             Result<ReplyType> for a method that cannot fail, or \
+                             impl Future<Output = ...> of either";
+    const FDS_ERROR_MSG: &str = "expected Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>, \
+                                 or Result<(ReplyType, Vec<OwnedFd>)> for a method that cannot \
+                                 fail, or impl Future<Output = ...> of either";
+
+    let ty = ungrouped(ty);
+    let error_msg = if fds { FDS_ERROR_MSG } else { ERROR_MSG };
     match ty {
-        Type::Path(type_path) => extract_fds_result_from_path(type_path, ERROR_MSG),
-        Type::ImplTrait(impl_trait) => extract_fds_from_future_output(impl_trait, ERROR_MSG),
-        _ => Err(Error::new_spanned(ty, ERROR_MSG)),
+        Type::Path(type_path) => extract_result_from_path(type_path, fds, error_msg),
+        Type::ImplTrait(impl_trait) => match associated_type(impl_trait, "Future", "Output") {
+            Some(output) => extract_nested_result_types(output, fds),
+            None => Err(Error::new_spanned(impl_trait, error_msg)),
+        },
+        _ => Err(Error::new_spanned(ty, error_msg)),
     }
 }
 
+/// The reply and error types in `type_path`, the outer `Result` of the return type of a method, or
+/// of an item of the stream of its replies. With `fds`, the `Result` has the tuple of the reply and
+/// its FDs, where it otherwise has the reply alone.
 fn extract_result_from_path(
     type_path: &syn::TypePath,
+    fds: bool,
     error_msg: &str,
-) -> Result<(Type, Type), Error> {
+) -> Result<(Type, Option<Type>), Error> {
     let segment = type_path
         .path
         .segments
@@ -544,53 +661,51 @@ fn extract_result_from_path(
         return Err(Error::new_spanned(type_path, error_msg));
     };
 
-    extract_inner_result_types(inner_ty)
+    let (reply_type, error_type) = if fds {
+        extract_tuple_result_and_fds(inner_ty, error_msg)?
+    } else {
+        extract_inner_result_types(inner_ty)?
+    };
+    // The outer `Result` of a method that cannot fail has no error type of its own, so one that has
+    // is likely the error type of a method that can fail in the wrong place, such as its inner
+    // `Result` without the outer one.
+    if error_type.is_none() && args.args.len() > 1 {
+        return Err(Error::new_spanned(type_path, error_msg));
+    }
+
+    Ok((reply_type, error_type))
 }
 
-fn extract_from_future_output(
-    impl_trait: &syn::TypeImplTrait,
-    error_msg: &str,
-) -> Result<(Type, Type), Error> {
-    impl_trait
-        .bounds
-        .iter()
-        .find_map(|bound| {
-            let syn::TypeParamBound::Trait(trait_bound) = bound else {
-                return None;
-            };
-            let segment = trait_bound.path.segments.last()?;
-            if segment.ident != "Future" {
-                return None;
-            }
-            let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                return None;
-            };
-            args.args.iter().find_map(|arg| match arg {
-                GenericArgument::AssocType(assoc) if assoc.ident == "Output" => {
-                    Some(extract_nested_result_types(&assoc.ty))
-                }
-                _ => None,
-            })
-        })
-        .unwrap_or_else(|| Err(Error::new_spanned(impl_trait, error_msg)))
+/// The reply and error types in `ty`, the tuple of the reply of a method and the FDs that come
+/// with it, whose first element is the `Result<ReplyType, ErrorType>` of a method that can fail, or
+/// the reply type of one that cannot.
+fn extract_tuple_result_and_fds(ty: &Type, error_msg: &str) -> Result<(Type, Option<Type>), Error> {
+    let Type::Tuple(tuple) = ungrouped(ty) else {
+        return Err(Error::new_spanned(ty, error_msg));
+    };
+
+    if tuple.elems.len() != 2 {
+        return Err(Error::new_spanned(ty, error_msg));
+    }
+
+    extract_inner_result_types(&tuple.elems[0])
 }
 
-fn extract_inner_result_types(ty: &Type) -> Result<(Type, Type), Error> {
+/// The reply and error types of `ty`, the type in the return type of a method where a method that
+/// can fail has its `Result<ReplyType, ErrorType>`. Any other type is the reply type of a method
+/// that cannot fail.
+///
+/// A `Result` must have both of its arguments: one with the first alone is an alias with an error
+/// type of its own, such as `std::io::Result<T>`, rather than a reply type.
+fn extract_inner_result_types(ty: &Type) -> Result<(Type, Option<Type>), Error> {
+    let ty = ungrouped(ty);
     let Type::Path(type_path) = ty else {
-        return Err(Error::new_spanned(
-            ty,
-            "expected inner Result<ReplyType, ErrorType>",
-        ));
+        return Ok((ty.clone(), None));
     };
 
     let segment = match type_path.path.segments.last() {
         Some(segment) if segment.ident == "Result" => segment,
-        _ => {
-            return Err(Error::new_spanned(
-                ty,
-                "expected inner Result<ReplyType, ErrorType>",
-            ));
-        }
+        _ => return Ok((ty.clone(), None)),
     };
 
     let PathArguments::AngleBracketed(args) = &segment.arguments else {
@@ -604,7 +719,9 @@ fn extract_inner_result_types(ty: &Type) -> Result<(Type, Type), Error> {
         (Some(GenericArgument::Type(reply_ty)), Some(GenericArgument::Type(error_ty)))
             if args.args.len() == 2 =>
         {
-            Ok((reply_ty.clone(), error_ty.clone()))
+            // The checks of the shape of the reply type, such as whether it's `()`, would miss one
+            // in a group.
+            Ok((ungrouped(reply_ty).clone(), Some(error_ty.clone())))
         }
         _ => Err(Error::new_spanned(
             ty,
@@ -613,271 +730,41 @@ fn extract_inner_result_types(ty: &Type) -> Result<(Type, Type), Error> {
     }
 }
 
-fn extract_fds_result_from_path(
-    type_path: &syn::TypePath,
-    error_msg: &str,
-) -> Result<(Type, Type), Error> {
-    let segment = type_path
-        .path
-        .segments
-        .last()
-        .ok_or_else(|| Error::new_spanned(type_path, error_msg))?;
-
-    if segment.ident != "Result" {
-        return Err(Error::new_spanned(type_path, error_msg));
-    }
-
-    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-        return Err(Error::new_spanned(type_path, error_msg));
-    };
-
-    let GenericArgument::Type(tuple_ty) = args
-        .args
-        .first()
-        .ok_or_else(|| Error::new_spanned(type_path, error_msg))?
-    else {
-        return Err(Error::new_spanned(type_path, error_msg));
-    };
-
-    extract_tuple_result_and_fds(tuple_ty, error_msg)
-}
-
-fn extract_fds_from_future_output(
-    impl_trait: &syn::TypeImplTrait,
-    error_msg: &str,
-) -> Result<(Type, Type), Error> {
-    impl_trait
-        .bounds
-        .iter()
-        .find_map(|bound| {
-            let syn::TypeParamBound::Trait(trait_bound) = bound else {
-                return None;
-            };
-            let segment = trait_bound.path.segments.last()?;
-            if segment.ident != "Future" {
-                return None;
+/// The type of the associated type `assoc` of the bound on the trait `trait_name` in `impl_trait`,
+/// such as `T` for `Output` in `impl Future<Output = T>`.
+fn associated_type<'t>(
+    impl_trait: &'t syn::TypeImplTrait,
+    trait_name: &str,
+    assoc: &str,
+) -> Option<&'t Type> {
+    impl_trait.bounds.iter().find_map(|bound| {
+        let syn::TypeParamBound::Trait(trait_bound) = bound else {
+            return None;
+        };
+        let segment = trait_bound.path.segments.last()?;
+        if segment.ident != trait_name {
+            return None;
+        }
+        let PathArguments::AngleBracketed(args) = &segment.arguments else {
+            return None;
+        };
+        args.args.iter().find_map(|arg| match arg {
+            GenericArgument::AssocType(assoc_type) if assoc_type.ident == assoc => {
+                Some(&assoc_type.ty)
             }
-            let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                return None;
-            };
-            args.args.iter().find_map(|arg| match arg {
-                GenericArgument::AssocType(assoc) if assoc.ident == "Output" => {
-                    Some(extract_fds_result_types(&assoc.ty))
-                }
-                _ => None,
-            })
+            _ => None,
         })
-        .unwrap_or_else(|| Err(Error::new_spanned(impl_trait, error_msg)))
+    })
 }
 
-fn extract_tuple_result_and_fds(ty: &Type, error_msg: &str) -> Result<(Type, Type), Error> {
-    let Type::Tuple(tuple) = ty else {
-        return Err(Error::new_spanned(ty, error_msg));
-    };
-
-    if tuple.elems.len() != 2 {
-        return Err(Error::new_spanned(ty, error_msg));
-    }
-
-    // Extract Result<T, E> from first element
-    extract_inner_result_types(&tuple.elems[0])
-}
-
-fn extract_streaming_result_types(ty: &Type) -> Result<(Type, Type), Error> {
-    const ERROR_MSG: &str =
-        "expected Result<impl Stream<Item = Result<Result<ReplyType, ErrorType>>>>";
-
+/// `ty` out of the invisible group that a `macro_rules` macro puts around a type that it passes on,
+/// and out of parentheses.
+fn ungrouped(ty: &Type) -> &Type {
     match ty {
-        Type::Path(type_path) => {
-            // Direct Result<impl Stream<...>>
-            let segment = type_path
-                .path
-                .segments
-                .last()
-                .ok_or_else(|| Error::new_spanned(type_path, ERROR_MSG))?;
-
-            if segment.ident != "Result" {
-                return Err(Error::new_spanned(type_path, ERROR_MSG));
-            }
-
-            let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                return Err(Error::new_spanned(type_path, ERROR_MSG));
-            };
-
-            let GenericArgument::Type(stream_ty) = args
-                .args
-                .first()
-                .ok_or_else(|| Error::new_spanned(type_path, ERROR_MSG))?
-            else {
-                return Err(Error::new_spanned(type_path, ERROR_MSG));
-            };
-
-            extract_stream_item_types(stream_ty)
+        Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) => {
+            ungrouped(elem)
         }
-        Type::ImplTrait(impl_trait) => {
-            // impl Future<Output = Result<impl Stream<...>>>
-            impl_trait
-                .bounds
-                .iter()
-                .find_map(|bound| {
-                    let syn::TypeParamBound::Trait(trait_bound) = bound else {
-                        return None;
-                    };
-                    let segment = trait_bound.path.segments.last()?;
-                    if segment.ident != "Future" {
-                        return None;
-                    }
-                    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                        return None;
-                    };
-                    args.args.iter().find_map(|arg| match arg {
-                        GenericArgument::AssocType(assoc) if assoc.ident == "Output" => {
-                            Some(extract_streaming_result_types(&assoc.ty))
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| Err(Error::new_spanned(impl_trait, ERROR_MSG)))
-        }
-        _ => Err(Error::new_spanned(ty, ERROR_MSG)),
-    }
-}
-
-fn extract_stream_item_types(ty: &Type) -> Result<(Type, Type), Error> {
-    match ty {
-        Type::ImplTrait(impl_trait) => {
-            // impl Stream<Item = Result<Result<T, E>>>
-            impl_trait
-                .bounds
-                .iter()
-                .find_map(|bound| {
-                    let syn::TypeParamBound::Trait(trait_bound) = bound else {
-                        return None;
-                    };
-                    let segment = trait_bound.path.segments.last()?;
-                    if segment.ident != "Stream" {
-                        return None;
-                    }
-                    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                        return None;
-                    };
-                    args.args.iter().find_map(|arg| match arg {
-                        GenericArgument::AssocType(assoc) if assoc.ident == "Item" => {
-                            Some(extract_nested_result_types(&assoc.ty))
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| {
-                    Err(Error::new_spanned(
-                        ty,
-                        "expected impl Stream<Item = Result<Result<ReplyType, ErrorType>>>",
-                    ))
-                })
-        }
-        _ => Err(Error::new_spanned(
-            ty,
-            "expected impl Stream<Item = Result<Result<ReplyType, ErrorType>>>",
-        )),
-    }
-}
-
-fn extract_streaming_with_fds_result_types(ty: &Type) -> Result<(Type, Type), Error> {
-    const ERROR_MSG: &str =
-        "expected Result<impl Stream<Item = Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>>>";
-
-    match ty {
-        Type::Path(type_path) => {
-            // Direct Result<impl Stream<...>>
-            let segment = type_path
-                .path
-                .segments
-                .last()
-                .ok_or_else(|| Error::new_spanned(type_path, ERROR_MSG))?;
-
-            if segment.ident != "Result" {
-                return Err(Error::new_spanned(type_path, ERROR_MSG));
-            }
-
-            let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                return Err(Error::new_spanned(type_path, ERROR_MSG));
-            };
-
-            let GenericArgument::Type(stream_ty) = args
-                .args
-                .first()
-                .ok_or_else(|| Error::new_spanned(type_path, ERROR_MSG))?
-            else {
-                return Err(Error::new_spanned(type_path, ERROR_MSG));
-            };
-
-            extract_stream_item_fds_types(stream_ty)
-        }
-        Type::ImplTrait(impl_trait) => {
-            // impl Future<Output = Result<impl Stream<...>>>
-            impl_trait
-                .bounds
-                .iter()
-                .find_map(|bound| {
-                    let syn::TypeParamBound::Trait(trait_bound) = bound else {
-                        return None;
-                    };
-                    let segment = trait_bound.path.segments.last()?;
-                    if segment.ident != "Future" {
-                        return None;
-                    }
-                    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                        return None;
-                    };
-                    args.args.iter().find_map(|arg| match arg {
-                        GenericArgument::AssocType(assoc) if assoc.ident == "Output" => {
-                            Some(extract_streaming_with_fds_result_types(&assoc.ty))
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| Err(Error::new_spanned(impl_trait, ERROR_MSG)))
-        }
-        _ => Err(Error::new_spanned(ty, ERROR_MSG)),
-    }
-}
-
-fn extract_stream_item_fds_types(ty: &Type) -> Result<(Type, Type), Error> {
-    match ty {
-        Type::ImplTrait(impl_trait) => {
-            // impl Stream<Item = Result<(Result<T, E>, Vec<OwnedFd>)>>
-            impl_trait
-                .bounds
-                .iter()
-                .find_map(|bound| {
-                    let syn::TypeParamBound::Trait(trait_bound) = bound else {
-                        return None;
-                    };
-                    let segment = trait_bound.path.segments.last()?;
-                    if segment.ident != "Stream" {
-                        return None;
-                    }
-                    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-                        return None;
-                    };
-                    args.args.iter().find_map(|arg| match arg {
-                        GenericArgument::AssocType(assoc) if assoc.ident == "Item" => {
-                            Some(extract_fds_result_types(&assoc.ty))
-                        }
-                        _ => None,
-                    })
-                })
-                .unwrap_or_else(|| {
-                    Err(Error::new_spanned(
-                        ty,
-                        "expected impl Stream<Item = Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>>",
-                    ))
-                })
-        }
-        _ => Err(Error::new_spanned(
-            ty,
-            "expected impl Stream<Item = Result<(Result<ReplyType, ErrorType>, Vec<OwnedFd>)>>",
-        )),
+        _ => ty,
     }
 }
 

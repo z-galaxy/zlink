@@ -13,6 +13,8 @@ mod complex_lifetimes;
 mod fd_passing;
 #[path = "proxy/generics.rs"]
 mod generics;
+#[path = "proxy/infallible.rs"]
+mod infallible;
 #[path = "proxy/lifetimes.rs"]
 mod lifetimes;
 #[path = "proxy/optional_params.rs"]
