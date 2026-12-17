@@ -14,9 +14,21 @@ publish = true
 # redundant.
 semver_check = false
 
-# Bump minor version for non-bugfix commits.
+# Our release workflow builds the fork at https://github.com/zeenix/release-plz. For a 💥 commit, a
+# breaking change, the fork bumps 0.10.0 to 0.11.0. Upstream release-plz, whose documentation is
+# linked at the top of this file, would bump it to 1.0.0. After the 1.0 release, we probably want 💥
+# back among the prefixes below, as zbus has it, for the breakages that we allow within a major
+# version.
+#
+# A dependency update alone triggers only a patch bump. If a 💥 commit changes only zlink-core,
+# bump the minor versions of zlink and the runtime crates by hand in the release PR because their
+# public APIs expose zlink-core types. Keep zlink-macros at the same version as zlink.
+custom_major_increment_regex = "^💥"
+
+# A commit with one of these prefixes is a feature, which bumps the patch version of a 0.x release,
+# as from 0.10.0 to 0.10.1, and the minor version from 1.0 on.
 custom_minor_increment_regex = """\
-^(🎨|⚡️|🔥|✨|💄|🎉|🔒️|⬇️|⬆️|📌|➕|➖|🔧|👽️|💥|♿️|💬|🔊|🔇|🚸|🏗️|🗑️)\
+^(🎨|⚡️|🔥|✨|💄|🎉|🔒️|⬇️|⬆️|📌|➕|➖|🔧|👽️|♿️|💬|🔊|🔇|🚸|🏗️|🗑️)\
 """
 
 # PR configuration.
