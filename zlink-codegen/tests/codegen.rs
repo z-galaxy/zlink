@@ -242,14 +242,7 @@ method SendOptional(text: ?string, data: ?CustomData) -> ()
 
 #[test]
 fn test_camelcase_rename_attributes() {
-    // Read the IDL file from the integration test to avoid duplication.
-    let idl_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-integration")
-        .join("camelcase.idl");
-    let idl = std::fs::read_to_string(idl_path).expect("Failed to read camelcase.idl");
-
-    let interface = Interface::try_from(idl.as_str()).unwrap();
-    let code = generate_interface(&interface).unwrap();
+    let code = fixture_code("camelcase.idl");
 
     // Verify method parameters have #[zlink(rename)] attributes.
     assert!(code.contains(r#"#[zlink(rename = "userId")] user_id: i64"#));
@@ -312,7 +305,7 @@ method GetData() -> (items: []any, map: [string]any)
 
 #[test]
 fn flags_proxy_methods() {
-    let code = flags_code();
+    let code = fixture_code("flags.idl");
 
     // The method supports the `more` flag: besides the regular method, there's a streaming one.
     assert_contains(
@@ -384,7 +377,7 @@ fn flags_proxy_methods() {
 #[test]
 fn flags_owned_outputs() {
     // The replies to the calls with flags can't borrow from the connection.
-    let code = flags_code();
+    let code = fixture_code("flags.idl");
     assert_contains(&code, "pub struct ListOutput {\n    pub item: Item,\n}");
     assert_contains(
         &code,
@@ -449,7 +442,7 @@ method Name() -> (name: string)
 #[test]
 fn flags_comments_are_not_docs() {
     // None of the comments that mark the flags is left in the generated code.
-    let code = flags_code();
+    let code = fixture_code("flags.idl");
     for comment in [
         "[Supports 'more' flag]",
         "[Requires 'more' flag]",
@@ -572,7 +565,7 @@ method Type() -> ()
 
 #[test]
 fn keyword_struct_fields() {
-    let code = names_code();
+    let code = fixture_code("names.idl");
 
     // The keywords that can be raw identifiers are, and the ones that can't be get an underscore.
     // The fields keep their names on the wire either way.
@@ -599,7 +592,7 @@ fn keyword_struct_fields() {
 
 #[test]
 fn keyword_params_and_outputs() {
-    let code = names_code();
+    let code = fixture_code("names.idl");
 
     // The parameters are renamed back, the raw identifiers as well as the ones with an underscore.
     assert_contains(
@@ -646,7 +639,7 @@ method Get() -> (type: string, super: int, try: bool)
 
 #[test]
 fn keyword_error_fields() {
-    let code = names_code();
+    let code = fixture_code("names.idl");
 
     assert_contains(
         &code,
@@ -680,7 +673,7 @@ error Failed(type: string, crate: int)
 
 #[test]
 fn keyword_method_names() {
-    let code = names_code();
+    let code = fixture_code("names.idl");
     assert_contains(
         &code,
         "    async fn self_(&mut self) -> zlink::Result<Result<(), NamesError>>;\n",
@@ -818,7 +811,7 @@ fn reserved_keywords() {
 
 #[test]
 fn method_names_that_map_back() {
-    let code = names_code();
+    let code = fixture_code("names.idl");
 
     // The proxy macro would make `GetUuid` of `get_uuid`, so it's told which method it is.
     assert_contains(
@@ -922,7 +915,7 @@ method OpenFD() -> ()
 
 #[test]
 fn error_names_that_map_back() {
-    let code = names_code();
+    let code = fixture_code("names.idl");
 
     // The `ReplyError` derive would name the error `HttpError` after its variant, so it's told the
     // name.
@@ -973,7 +966,7 @@ error HTTP2Error(code: int)
 
 #[test]
 fn enum_values_that_map_back() {
-    let code = names_code();
+    let code = fixture_code("names.idl");
 
     // Serde would make `fast` and `http` of the variants `Fast` and `Http`, so it's told the
     // values. It makes `slow_down` of `SlowDown` already.
@@ -1030,25 +1023,14 @@ type Kind (
     );
 }
 
-/// Generate the code for the IDL of the integration test, whose methods have all kinds of flags.
-fn flags_code() -> String {
-    // Read the IDL file from the integration test to avoid duplication.
-    let idl_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+/// Generate the code for the `file`, one of the IDL files of the integration test, which the tests
+/// here read to avoid duplicating them.
+fn fixture_code(file: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("test-integration")
-        .join("flags.idl");
-    let idl = std::fs::read_to_string(idl_path).expect("Failed to read flags.idl");
-
-    let interface = Interface::try_from(idl.as_str()).unwrap();
-    generate_interface(&interface).unwrap()
-}
-
-/// Generate the code for the IDL of the integration test, whose names need care.
-fn names_code() -> String {
-    // Read the IDL file from the integration test to avoid duplication.
-    let idl_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-integration")
-        .join("names.idl");
-    let idl = std::fs::read_to_string(idl_path).expect("Failed to read names.idl");
+        .join(file);
+    let idl =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("Failed to read {file}: {e}"));
 
     let interface = Interface::try_from(idl.as_str()).unwrap();
     generate_interface(&interface).unwrap()
