@@ -34,7 +34,7 @@ impl CodeGenerator {
         )?;
         writeln!(&mut self.output)?;
         writeln!(&mut self.output, "use serde::{{Deserialize, Serialize}};")?;
-        writeln!(&mut self.output, "use zlink::{{proxy, ReplyError}};")?;
+        writeln!(&mut self.output, "use zlink::proxy;")?;
         writeln!(&mut self.output)?;
         Ok(())
     }
@@ -50,8 +50,7 @@ impl CodeGenerator {
         } else {
             self.write_header(interface)?;
             self.writeln("use serde::{Deserialize, Serialize};")?;
-            // Always import ReplyError since we generate a stub error type when there are no errors
-            self.writeln("use zlink::{proxy, ReplyError};")?;
+            self.writeln("use zlink::proxy;")?;
             self.writeln("")?;
         }
 
@@ -214,7 +213,9 @@ impl CodeGenerator {
 
     fn generate_errors(&mut self, interface: &Interface<'_>) -> Result<()> {
         self.writeln("/// Errors that can occur in this interface.")?;
-        self.writeln("#[derive(Debug, Clone, PartialEq, ReplyError)]")?;
+        // The derive is named by its path rather than imported: `write_module_header` writes the
+        // imports of several interfaces without knowing whether any of them has errors.
+        self.writeln("#[derive(Debug, Clone, PartialEq, zlink::ReplyError)]")?;
         self.writeln(&format!("#[zlink(interface = \"{}\")]", interface.name()))?;
         self.writeln(&format!(
             "pub enum {}Error {{",
@@ -317,25 +318,12 @@ impl CodeGenerator {
     fn generate_proxy_trait(&mut self, interface: &Interface<'_>) -> Result<()> {
         let trait_name = rust_ident(&interface_name_to_rust(interface.name()));
 
-        // Generate a stub error type if there are no errors in the interface
-        let error_type = if interface.errors().count() > 0 {
-            format!("{}Error", interface_name_to_rust(interface.name()))
-        } else {
-            // Generate a stub error type for interfaces without errors
-            let stub_error_name = format!("{}Error", interface_name_to_rust(interface.name()));
-
-            // Generate the stub error type before the proxy trait
-            self.writeln("/// Stub error type for interface without errors.")?;
-            self.writeln("///")?;
-            self.writeln("/// This is an empty enum that can never be instantiated.")?;
-            self.writeln("/// It exists only to satisfy the proxy trait requirements.")?;
-            self.writeln("#[derive(Debug, Clone, PartialEq, ReplyError)]")?;
-            self.writeln(&format!("#[zlink(interface = \"{}\")]", interface.name()))?;
-            self.writeln(&format!("pub enum {} {{}}", stub_error_name))?;
-            self.writeln("")?;
-
-            stub_error_name
-        };
+        // The error type of the methods. An interface without errors has none, and its methods
+        // can't fail: an error reply to them can only be one of the `org.varlink.service`
+        // interface, or one that the client doesn't know, which the proxy returns as a
+        // `zlink::Error` either way.
+        let error_type = (interface.errors().count() > 0)
+            .then(|| format!("{}Error", interface_name_to_rust(interface.name())));
 
         self.writeln("/// Proxy trait for calling methods on the interface.")?;
         self.writeln(&format!("#[proxy(\"{}\")]", interface.name()))?;
@@ -343,7 +331,7 @@ impl CodeGenerator {
         self.indent();
 
         for method in interface.methods() {
-            self.generate_proxy_method_signature(method, &error_type)?;
+            self.generate_proxy_method_signature(method, error_type.as_deref())?;
         }
 
         self.dedent();
@@ -353,10 +341,13 @@ impl CodeGenerator {
     }
 
     /// Generate the proxy methods of the `method`: one for each way of calling it.
+    ///
+    /// Their replies are `Result`s of the output and the `error_type`, or the output alone where
+    /// there's no error type, as the method can't fail then.
     fn generate_proxy_method_signature(
         &mut self,
         method: &Method<'_>,
-        error_type: &str,
+        error_type: Option<&str>,
     ) -> Result<()> {
         // The comments that mark the flags don't document the method: its attributes express them.
         let (flags, docs) = MethodFlags::parse(method);
@@ -395,7 +386,10 @@ impl CodeGenerator {
                 struct_name
             }
         };
-        let reply = format!("Result<{}, {}>", output, error_type);
+        let reply = match error_type {
+            Some(error_type) => format!("Result<{}, {}>", output, error_type),
+            None => output,
+        };
 
         let calls = flags.calls();
         for &call in &calls {

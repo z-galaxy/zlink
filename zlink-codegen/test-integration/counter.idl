@@ -1,0 +1,15 @@
+# A counter, whose interface has no errors.
+interface org.example.counter
+
+# Counts up to the limit.
+# [Supports 'more' flag]
+method Count(limit: int) -> (count: int)
+
+# Dumps the counts over the upgraded connection.
+# [Requires 'upgrade' flag]
+method Dump() -> (total: int)
+
+# Ticks the counter.
+# [Supports 'more' flag]
+# [Supports 'upgrade' flag]
+method Tick() -> ()
