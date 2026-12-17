@@ -13,6 +13,7 @@ fn main() {
         "anytype.idl",
         "flags.idl",
         "names.idl",
+        "counter.idl",
     ];
 
     // Build paths to IDL files.

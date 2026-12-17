@@ -118,31 +118,31 @@ mod tests {
         let mut conn = Connection::new(socket);
 
         // Test add method.
-        let result = conn.add(10, 5).await.unwrap().unwrap();
+        let result = conn.add(10, 5).await.unwrap();
         assert_eq!(result.result, 15);
 
         // Test subtract method.
-        let result = conn.subtract(10, 5).await.unwrap().unwrap();
+        let result = conn.subtract(10, 5).await.unwrap();
         assert_eq!(result.result, 5);
 
         // Test subtract with negative result.
-        let result = conn.subtract(3, 10).await.unwrap().unwrap();
+        let result = conn.subtract(3, 10).await.unwrap();
         assert_eq!(result.result, -7);
 
         // Test multiply method.
-        let result = conn.multiply(10, 5).await.unwrap().unwrap();
+        let result = conn.multiply(10, 5).await.unwrap();
         assert_eq!(result.result, 50);
 
         // Test multiply by zero.
-        let result = conn.multiply(100, 0).await.unwrap().unwrap();
+        let result = conn.multiply(100, 0).await.unwrap();
         assert_eq!(result.result, 0);
 
         // Test divide method with valid division.
-        let result = conn.divide(10, 5).await.unwrap().unwrap();
+        let result = conn.divide(10, 5).await.unwrap();
         assert_eq!(result.result, Some(2));
 
         // Test divide by zero - returns None.
-        let result = conn.divide(10, 0).await.unwrap().unwrap();
+        let result = conn.divide(10, 0).await.unwrap();
         assert_eq!(result.result, None);
     }
 
@@ -207,7 +207,7 @@ mod tests {
             content: "This is the content".to_string(),
             tags: vec!["important".to_string(), "draft".to_string()],
         };
-        let result = conn.store(&doc).await.unwrap().unwrap();
+        let result = conn.store(&doc).await.unwrap();
         assert_eq!(result.id, "doc-123");
 
         // Test store with document without tags (empty vec).
@@ -217,11 +217,11 @@ mod tests {
             content: "More content".to_string(),
             tags: vec![],
         };
-        let result = conn.store(&doc_no_tags).await.unwrap().unwrap();
+        let result = conn.store(&doc_no_tags).await.unwrap();
         assert_eq!(result.id, "doc-456");
 
         // Test retrieve method.
-        let result = conn.retrieve("doc-789").await.unwrap().unwrap();
+        let result = conn.retrieve("doc-789").await.unwrap();
         assert_eq!(result.doc.id, "doc-789");
         assert_eq!(result.doc.title, "Retrieved Document");
         assert_eq!(result.doc.content, "Retrieved content");
@@ -237,11 +237,7 @@ mod tests {
         let tags_to_search = ["important".to_string(), "urgent".to_string()];
         let tags_refs: Vec<&str> = tags_to_search.iter().map(|s| s.as_str()).collect();
 
-        let result = conn
-            .search("test query", &tags_refs)
-            .await
-            .unwrap()
-            .unwrap();
+        let result = conn.search("test query", &tags_refs).await.unwrap();
         assert_eq!(result.docs.len(), 3);
         assert_eq!(result.docs[0].id, "doc-1");
         assert_eq!(result.docs[1].id, "doc-2");
@@ -249,11 +245,7 @@ mod tests {
 
         // Test search with empty tags array.
         let empty_tags: Vec<&str> = vec![];
-        let result = conn
-            .search("another query", &empty_tags)
-            .await
-            .unwrap()
-            .unwrap();
+        let result = conn.search("another query", &empty_tags).await.unwrap();
         assert_eq!(result.docs.len(), 0);
     }
 
@@ -345,16 +337,16 @@ mod tests {
         assert_eq!(result.person.email, Some("李明@example.com".to_string()));
 
         // Test with very long strings.
-        let result = conn.retrieve("id").await.unwrap().unwrap();
+        let result = conn.retrieve("id").await.unwrap();
         assert_eq!(result.doc.title.len(), 1000);
 
         // Test with many tags in array.
         let tags: Vec<&str> = vec!["test"];
-        let result = conn.search("query", &tags).await.unwrap().unwrap();
+        let result = conn.search("query", &tags).await.unwrap();
         assert_eq!(result.docs.len(), 100);
 
         // Test large numbers in calc operations.
-        let result = conn.add(i64::MAX - 1, 1).await.unwrap().unwrap();
+        let result = conn.add(i64::MAX - 1, 1).await.unwrap();
         assert_eq!(result.result, i64::MAX);
     }
 
@@ -426,33 +418,28 @@ mod tests {
         let result = conn
             .set_config(&config, &json!("extra-data"))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(result.id, "config-1");
 
         // Test GetConfig returns Config with object metadata.
-        let result = conn.get_config("config-1").await.unwrap().unwrap();
+        let result = conn.get_config("config-1").await.unwrap();
         assert_eq!(result.config.name, "my-config");
         assert_eq!(result.config.metadata["version"], 2);
         assert_eq!(result.config.metadata["features"][0], "a");
         assert_eq!(result.config.extra, Some(json!(42)));
 
         // Test GetConfig with string metadata and null extra.
-        let result = conn.get_config("config-2").await.unwrap().unwrap();
+        let result = conn.get_config("config-2").await.unwrap();
         assert_eq!(result.config.name, "simple-config");
         assert_eq!(result.config.metadata, json!("just a string"));
         assert_eq!(result.config.extra, None);
 
         // Test ProcessData returning an array.
-        let result = conn.process_data(&json!("input")).await.unwrap().unwrap();
+        let result = conn.process_data(&json!("input")).await.unwrap();
         assert_eq!(result.result, json!([1, "two", true, null]));
 
         // Test ProcessData returning a nested object.
-        let result = conn
-            .process_data(&json!({"key": "value"}))
-            .await
-            .unwrap()
-            .unwrap();
+        let result = conn.process_data(&json!({"key": "value"})).await.unwrap();
         assert_eq!(result.result["nested"]["deep"], true);
     }
 
@@ -733,6 +720,125 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn methods_without_errors() {
+        // The interface has no errors, so its methods can't fail: they return their replies alone,
+        // however they're called. After an upgrade, a connection takes no more Varlink calls, so
+        // the upgrades come last.
+        let mut conn = connection(&[json!({"parameters": {"count": 3}}), json!({}), json!({})]);
+        assert_eq!(conn.count(3).await.unwrap(), CountOutput { count: 3 });
+        let () = conn.tick().await.unwrap();
+        let () = conn.tick_upgrade().await.unwrap();
+        let calls = sent_calls(&conn);
+        assert_eq!(
+            flagged_calls(&calls, "upgrade"),
+            [
+                ("org.example.counter.Count", None),
+                ("org.example.counter.Tick", None),
+                ("org.example.counter.Tick", Some(true)),
+            ]
+        );
+
+        let mut conn = connection(&[json!({"parameters": {"total": 6}})]);
+        assert_eq!(conn.dump().await.unwrap(), DumpOutput { total: 6 });
+        let calls = sent_calls(&conn);
+        assert_eq!(
+            flagged_calls(&calls, "upgrade"),
+            [("org.example.counter.Dump", Some(true))]
+        );
+
+        let mut conn = connection(&[
+            json!({"continues": true, "parameters": {"count": 1}}),
+            json!({"parameters": {"count": 2}}),
+            json!({"continues": true}),
+            json!({}),
+        ]);
+        {
+            let stream = conn.count_more(2).await.unwrap();
+            pin_mut!(stream);
+            let counts = stream.try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(counts, [CountOutput { count: 1 }, CountOutput { count: 2 }]);
+        }
+        {
+            let stream = conn.tick_more().await.unwrap();
+            pin_mut!(stream);
+            let ticks = stream.try_collect::<Vec<()>>().await.unwrap();
+            assert_eq!(ticks.len(), 2);
+        }
+        let calls = sent_calls(&conn);
+        assert_eq!(
+            flagged_calls(&calls, "more"),
+            [
+                ("org.example.counter.Count", Some(true)),
+                ("org.example.counter.Tick", Some(true)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn error_replies_without_errors() {
+        // An error reply to a method of an interface without errors is the error of the call: one
+        // of the `org.varlink.service` interface, or one that the client doesn't know.
+        let mut conn = connection(&[
+            json!({
+                "error": "org.varlink.service.InvalidParameter",
+                "parameters": {"parameter": "limit"}
+            }),
+            json!({"error": "org.example.counter.Overflow"}),
+            json!({"error": "org.example.counter.Overflow"}),
+        ]);
+        let error = conn.count(-1).await.unwrap_err();
+        let zlink::Error::VarlinkService(error) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let zlink::varlink_service::Error::InvalidParameter { parameter } = error.inner() else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(parameter, "limit");
+
+        let error = conn.count(i64::MAX).await.unwrap_err();
+        let zlink::Error::UnknownErrorReply(name) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(name, "org.example.counter.Overflow");
+
+        // A stream has it as an item.
+        let stream = conn.count_more(i64::MAX).await.unwrap();
+        pin_mut!(stream);
+        let error = stream.try_next().await.unwrap_err();
+        let zlink::Error::UnknownErrorReply(name) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(name, "org.example.counter.Overflow");
+    }
+
+    #[tokio::test]
+    async fn chain_calls_without_errors() {
+        // The replies to calls that can't fail are received with `Infallible` as the error type.
+        let mut conn = connection(&[
+            json!({"parameters": {"count": 1}}),
+            json!({"parameters": {"count": 2}}),
+        ]);
+        let replies = conn
+            .chain_count(1)
+            .unwrap()
+            .count(2)
+            .unwrap()
+            .send::<CountOutput, zlink::reply::Infallible>()
+            .await
+            .unwrap();
+        pin_mut!(replies);
+        let replies = replies.try_collect::<Vec<_>>().await.unwrap();
+        let counts: Vec<_> = replies
+            .into_iter()
+            .map(|(reply, _fds)| {
+                let Ok(reply) = reply;
+                reply.into_parameters().unwrap().count
+            })
+            .collect();
+        assert_eq!(counts, [1, 2]);
+    }
+
     /// A connection that gets the `replies`.
     fn connection(replies: &[serde_json::Value]) -> Connection<MockSocket> {
         let replies: Vec<_> = replies.iter().map(|reply| reply.to_string()).collect();
@@ -750,6 +856,20 @@ mod tests {
             .split(|byte| *byte == 0)
             .filter(|call| !call.is_empty())
             .map(|call| serde_json::from_slice(call).unwrap())
+            .collect()
+    }
+
+    /// The method of each of the `calls`, and the value of its `flag`, if it has one.
+    fn flagged_calls<'c>(
+        calls: &'c [serde_json::Value],
+        flag: &str,
+    ) -> Vec<(&'c str, Option<bool>)> {
+        calls
+            .iter()
+            .map(|call| {
+                let flag = call.get(flag).map(|value| value.as_bool().unwrap());
+                (call["method"].as_str().unwrap(), flag)
+            })
             .collect()
     }
 

@@ -1,5 +1,5 @@
 use zlink::idl::Interface;
-use zlink_codegen::generate_interface;
+use zlink_codegen::{generate_interface, generate_interfaces};
 
 #[test]
 fn test_simple_interface() {
@@ -68,7 +68,7 @@ method Get(id: int) -> (value: string)
     let code = generate_interface(&interface).unwrap();
 
     // Check that errors are generated.
-    assert!(code.contains("#[derive(Debug, Clone, PartialEq, ReplyError)]"));
+    assert!(code.contains("#[derive(Debug, Clone, PartialEq, zlink::ReplyError)]"));
     assert!(code.contains("#[zlink(interface = \"org.example.errors\")]"));
     assert!(code.contains("pub enum ErrorsError"));
     assert!(code.contains("NotFound"));
@@ -191,7 +191,7 @@ error InvalidParameter (parameter: string)
     assert!(code.contains("pub trait Service"));
     assert!(code.contains("async fn get_info"));
     assert!(code.contains("async fn get_interface_description"));
-    assert!(code.contains("#[derive(Debug, Clone, PartialEq, ReplyError)]"));
+    assert!(code.contains("#[derive(Debug, Clone, PartialEq, zlink::ReplyError)]"));
     assert!(code.contains("#[zlink(interface = \"org.varlink.service\")]"));
     assert!(code.contains("pub enum ServiceError"));
     assert!(code.contains("InterfaceNotFound"));
@@ -421,21 +421,18 @@ method Name() -> (name: string)
         "pub struct NameOutput<'a> {\n    #[serde(borrow)]\n    pub name: &'a str,\n}",
     );
     // The signatures agree with the structs.
+    assert_contains(&code, "Item = zlink::Result<WatchOutput>>>;");
     assert_contains(
         &code,
-        "Item = zlink::Result<Result<WatchOutput, MixedError>>>>;",
+        "async fn fetch(&mut self) -> zlink::Result<FetchOutput>;",
     );
     assert_contains(
         &code,
-        "async fn fetch(&mut self) -> zlink::Result<Result<FetchOutput, MixedError>>;",
+        "async fn fetch_upgrade(&mut self) -> zlink::Result<FetchOutput>;",
     );
     assert_contains(
         &code,
-        "async fn fetch_upgrade(&mut self) -> zlink::Result<Result<FetchOutput, MixedError>>;",
-    );
-    assert_contains(
-        &code,
-        "async fn name(&mut self) -> zlink::Result<Result<NameOutput<'_>, MixedError>>;",
+        "async fn name(&mut self) -> zlink::Result<NameOutput<'_>>;",
     );
 }
 
@@ -475,14 +472,14 @@ fn flags_comments_are_not_docs() {
         concat!(
             "    /// Opens the file.\n",
             "    /// It stays open until it's closed.\n",
-            "    async fn open(&mut self) -> zlink::Result<Result<(), DocsError>>;\n",
+            "    async fn open(&mut self) -> zlink::Result<()>;\n",
             "    /// Opens the file.\n",
             "    /// It stays open until it's closed.\n",
             "    ///\n",
             "    /// Calls the method with the `more` flag, streaming its replies.\n",
             "    #[zlink(more, rename = \"Open\")]\n",
             "    async fn open_more(&mut self) -> zlink::Result<impl zlink::futures_util::Stream<",
-            "Item = zlink::Result<Result<(), DocsError>>>>;\n",
+            "Item = zlink::Result<()>>>;\n",
         ),
     );
     assert_contains(
@@ -491,7 +488,7 @@ fn flags_comments_are_not_docs() {
             "    /// [supports 'more' flag]\n",
             "    /// [Supports 'more' flags]\n",
             "    /// Supports 'more' flag\n",
-            "    async fn close(&mut self) -> zlink::Result<Result<(), DocsError>>;\n",
+            "    async fn close(&mut self) -> zlink::Result<()>;\n",
         ),
     );
     assert_eq!(code.matches("async fn ").count(), 3);
@@ -520,18 +517,16 @@ method Type() -> ()
     assert_contains(
         &code,
         concat!(
-            "    async fn open(&mut self, path: &str) -> ",
-            "zlink::Result<Result<OpenOutput, NamesError>>;\n",
+            "    async fn open(&mut self, path: &str) -> zlink::Result<OpenOutput>;\n",
             "    /// Calls the method with the `more` flag, streaming its replies.\n",
             "    #[zlink(more, rename = \"Open\")]\n",
             "    async fn open_more(&mut self, path: &str) -> ",
             "zlink::Result<impl zlink::futures_util::Stream<",
-            "Item = zlink::Result<Result<OpenOutput, NamesError>>>>;\n",
+            "Item = zlink::Result<OpenOutput>>>;\n",
             "    /// Calls the method with the `upgrade` flag, so a successful reply upgrades the ",
             "connection.\n",
             "    #[zlink(upgrade, rename = \"Open\")]\n",
-            "    async fn open_upgrade(&mut self, path: &str) -> ",
-            "zlink::Result<Result<OpenOutput, NamesError>>;\n",
+            "    async fn open_upgrade(&mut self, path: &str) -> zlink::Result<OpenOutput>;\n",
         ),
     );
 
@@ -543,11 +538,11 @@ method Type() -> ()
             "    #[zlink(more, rename = \"Tunnel\")]\n",
             "    async fn tunnel_more(&mut self) -> ",
             "zlink::Result<impl zlink::futures_util::Stream<",
-            "Item = zlink::Result<Result<(), NamesError>>>>;\n",
+            "Item = zlink::Result<()>>>;\n",
             "    /// Calls the method with the `upgrade` flag, so a successful reply upgrades the ",
             "connection.\n",
             "    #[zlink(upgrade, rename = \"Tunnel\")]\n",
-            "    async fn tunnel_upgrade(&mut self) -> zlink::Result<Result<(), NamesError>>;\n",
+            "    async fn tunnel_upgrade(&mut self) -> zlink::Result<()>;\n",
         ),
     );
     assert!(!code.contains("fn tunnel("));
@@ -555,7 +550,7 @@ method Type() -> ()
     // The names that are Rust keywords are only escaped if they're not suffixed.
     assert_contains(
         &code,
-        "    async fn r#type(&mut self) -> zlink::Result<Result<(), NamesError>>;\n",
+        "    async fn r#type(&mut self) -> zlink::Result<()>;\n",
     );
     assert_contains(
         &code,
@@ -697,11 +692,11 @@ method Self() -> ()
     assert_contains(
         &code,
         concat!(
-            "    async fn super_(&mut self) -> zlink::Result<Result<(), KeywordsError>>;\n",
-            "    async fn crate_(&mut self) -> zlink::Result<Result<(), KeywordsError>>;\n",
-            "    async fn r#type(&mut self) -> zlink::Result<Result<(), KeywordsError>>;\n",
-            "    async fn r#try(&mut self) -> zlink::Result<Result<(), KeywordsError>>;\n",
-            "    async fn self_(&mut self) -> zlink::Result<Result<(), KeywordsError>>;\n",
+            "    async fn super_(&mut self) -> zlink::Result<()>;\n",
+            "    async fn crate_(&mut self) -> zlink::Result<()>;\n",
+            "    async fn r#type(&mut self) -> zlink::Result<()>;\n",
+            "    async fn r#try(&mut self) -> zlink::Result<()>;\n",
+            "    async fn self_(&mut self) -> zlink::Result<()>;\n",
             "    /// Calls the method with the `more` flag, streaming its replies.\n",
             "    #[zlink(more, rename = \"Self\")]\n",
             "    async fn self_more(&mut self) -> ",
@@ -767,6 +762,8 @@ fn keyword_trait_name() {
     let idl = r#"
 interface org.example.Self
 
+error Failed()
+
 method Ping() -> ()
 "#;
     let interface = Interface::try_from(idl).unwrap();
@@ -774,7 +771,7 @@ method Ping() -> ()
 
     assert_contains(&code, "#[proxy(\"org.example.Self\")]\npub trait Self_ {\n");
     // The name of the error type is made of the name of the interface, not of the trait.
-    assert_contains(&code, "pub enum SelfError {}\n");
+    assert_contains(&code, "pub enum SelfError {\n");
     assert_contains(&code, "zlink::Result<Result<(), SelfError>>;\n");
 }
 
@@ -848,13 +845,13 @@ method Get2Things() -> ()
     assert_contains(
         &code,
         concat!(
-            "    async fn get_uuid(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
+            "    async fn get_uuid(&mut self) -> zlink::Result<()>;\n",
             "    #[zlink(rename = \"HTTPGet\")]\n",
-            "    async fn http_get(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
-            "    async fn i_pv4_address(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
+            "    async fn http_get(&mut self) -> zlink::Result<()>;\n",
+            "    async fn i_pv4_address(&mut self) -> zlink::Result<()>;\n",
             "    #[zlink(rename = \"ListUUIDs\")]\n",
-            "    async fn list_uui_ds(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
-            "    async fn get2_things(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
+            "    async fn list_uui_ds(&mut self) -> zlink::Result<()>;\n",
+            "    async fn get2_things(&mut self) -> zlink::Result<()>;\n",
         ),
     );
 }
@@ -875,9 +872,9 @@ method SELF() -> ()
         &code,
         concat!(
             "    #[zlink(rename = \"TYPE\")]\n",
-            "    async fn r#type(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
+            "    async fn r#type(&mut self) -> zlink::Result<()>;\n",
             "    #[zlink(rename = \"SELF\")]\n",
-            "    async fn self_(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
+            "    async fn self_(&mut self) -> zlink::Result<()>;\n",
         ),
     );
 }
@@ -901,14 +898,14 @@ method OpenFD() -> ()
         &code,
         concat!(
             "    #[zlink(rename = \"GetUUID\")]\n",
-            "    async fn get_uuid(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
+            "    async fn get_uuid(&mut self) -> zlink::Result<()>;\n",
             "    /// Calls the method with the `more` flag, streaming its replies.\n",
             "    #[zlink(more, rename = \"GetUUID\")]\n",
             "    async fn get_uuid_more(&mut self) -> ",
             "zlink::Result<impl zlink::futures_util::Stream<",
-            "Item = zlink::Result<Result<(), MethodsError>>>>;\n",
+            "Item = zlink::Result<()>>>;\n",
             "    #[zlink(upgrade, rename = \"OpenFD\")]\n",
-            "    async fn open_fd(&mut self) -> zlink::Result<Result<(), MethodsError>>;\n",
+            "    async fn open_fd(&mut self) -> zlink::Result<()>;\n",
         ),
     );
 }
@@ -1021,6 +1018,84 @@ type Kind (
             "}\n",
         ),
     );
+}
+
+#[test]
+fn interface_without_errors() {
+    let code = fixture_code("counter.idl");
+
+    // The methods can't fail, so they return their outputs alone, however they're called.
+    assert_contains(
+        &code,
+        concat!(
+            "pub trait Counter {\n",
+            "    /// Counts up to the limit.\n",
+            "    async fn count(&mut self, limit: i64) -> zlink::Result<CountOutput>;\n",
+            "    /// Counts up to the limit.\n",
+            "    ///\n",
+            "    /// Calls the method with the `more` flag, streaming its replies.\n",
+            "    #[zlink(more, rename = \"Count\")]\n",
+            "    async fn count_more(&mut self, limit: i64) -> ",
+            "zlink::Result<impl zlink::futures_util::Stream<Item = zlink::Result<CountOutput>>>;\n",
+            "    /// Dumps the counts over the upgraded connection.\n",
+            "    #[zlink(upgrade)]\n",
+            "    async fn dump(&mut self) -> zlink::Result<DumpOutput>;\n",
+            "    /// Ticks the counter.\n",
+            "    async fn tick(&mut self) -> zlink::Result<()>;\n",
+            "    /// Ticks the counter.\n",
+            "    ///\n",
+            "    /// Calls the method with the `more` flag, streaming its replies.\n",
+            "    #[zlink(more, rename = \"Tick\")]\n",
+            "    async fn tick_more(&mut self) -> ",
+            "zlink::Result<impl zlink::futures_util::Stream<Item = zlink::Result<()>>>;\n",
+            "    /// Ticks the counter.\n",
+            "    ///\n",
+            "    /// Calls the method with the `upgrade` flag, so a successful reply upgrades the ",
+            "connection.\n",
+            "    #[zlink(upgrade, rename = \"Tick\")]\n",
+            "    async fn tick_upgrade(&mut self) -> zlink::Result<()>;\n",
+            "}\n",
+        ),
+    );
+
+    // There's no error type.
+    assert!(!code.contains("enum"), "error type found in:\n{code}");
+    assert!(!code.contains("Error"), "error type found in:\n{code}");
+}
+
+#[test]
+fn imports() {
+    let interface = |idl: &'static str| Interface::try_from(idl).unwrap();
+    let a = interface("interface org.example.a\nmethod A() -> (a: int)\n");
+    let b = interface("interface org.example.b\nmethod B() -> (b: int)\n");
+    let c = interface("interface org.example.c\nerror Failed()\nmethod C() -> (c: int)\n");
+    let imports = "\nuse serde::{Deserialize, Serialize};\nuse zlink::proxy;\n\n";
+    let derive = "#[derive(Debug, Clone, PartialEq, zlink::ReplyError)]\n";
+
+    // The code of an interface imports the same, whether it has errors or not: the derive of the
+    // errors is named by its path.
+    let code = generate_interface(&a).unwrap();
+    assert_contains(&code, imports);
+    assert!(
+        !code.contains("ReplyError"),
+        "`ReplyError` found in:\n{code}"
+    );
+    let code = generate_interface(&c).unwrap();
+    assert_contains(&code, imports);
+    assert_contains(&code, derive);
+
+    // So does the code of several interfaces, whether any of them has errors or not.
+    let code = generate_interfaces(&[a.clone(), b]).unwrap();
+    assert_contains(&code, imports);
+    assert!(
+        !code.contains("ReplyError"),
+        "`ReplyError` found in:\n{code}"
+    );
+    let code = generate_interfaces(&[a, c]).unwrap();
+    assert_contains(&code, imports);
+    assert_contains(&code, derive);
+    let imports = code.lines().filter(|line| line.starts_with("use ")).count();
+    assert_eq!(imports, 2, "unexpected imports in:\n{code}");
 }
 
 /// Generate the code for the `file`, one of the IDL files of the integration test, which the tests

@@ -93,9 +93,11 @@ zlink-codegen io.systemd.Resolve.varlink > src/resolve.rs
 
 For each interface, the generated code contains a `#[proxy]` trait with one method per IDL method,
 structs for the custom types (and for multi-value method returns), and a `ReplyError` enum covering
-the interface's errors. IDL types map the way you'd expect: `?T` → `Option<T>`, `[]T` → `Vec<T>`,
-`[string]T` → `HashMap<String, T>`; input parameters use borrowed types (`&str`, `&[T]`) for
-zero-copy calls.
+the interface's errors. An interface without errors gets no such enum, as its methods can't fail:
+they return just `zlink::Result<ReplyParams>`, or a stream of those for the streaming ones, and any
+error reply to them comes as a `zlink::Error`. IDL types map the way you'd expect: `?T` →
+`Option<T>`, `[]T` → `Vec<T>`, `[string]T` → `HashMap<String, T>`; input parameters use borrowed
+types (`&str`, `&[T]`) for zero-copy calls.
 
 The IDL can't express which flags a method can or must be called with, so systemd marks its methods
 with comments right before them, and so do zlink services: `[Supports 'more' flag]`,
