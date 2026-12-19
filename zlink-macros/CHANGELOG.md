@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.10.1 - 2026-12-19
+
+### ✨ Added
+- Let proxy methods that cannot fail omit the error type. #408
+
+### 📝 Documentation
+- Document that proxy method types must implement `Debug`.
+
+### 🐛 Fixed
+- Accept proxy return types that `macro_rules` macros pass on.
+- Accept several `zlink` attributes on proxy methods.
+- Reject unknown or duplicate keys and non-string `rename` values in a proxy's `zlink` attributes.
+- Accept `rename` values that `macro_rules` macros pass on.
+- Recognize `()` reply types from `macro_rules` macros.
+- Accept `{}` parameters in replies to `()` methods.
+
 ## 0.10.0 - 2026-12-10
 
 ### ✨ Added

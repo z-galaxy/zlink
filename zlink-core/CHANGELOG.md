@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.10.1 - 2026-12-19
+
+### ✨ Added
+- Let proxy methods that cannot fail omit the error type. #408
+- Allow `Infallible`, now in the `reply` module too, as the reply error type of method calls.
+
+### 🐛 Fixed
+- Accept `{}` parameters in replies to `()` methods.
+
 ## 0.10.0 - 2026-12-10
 
 ### ✨ Added
