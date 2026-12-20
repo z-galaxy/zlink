@@ -1337,8 +1337,7 @@ pub fn proxy(
 /// This macro automatically generates both `Serialize` and `Deserialize` implementations for error
 /// types that are used in Varlink service replies.
 ///
-/// The macro works in both `std` and `no_std` environments and requires the "error" field
-/// to appear before "parameters" field in JSON for efficient parsing.
+/// The macro works in both `std` and `no_std` environments.
 ///
 /// # Supported Enum Variants
 ///
@@ -1411,13 +1410,13 @@ pub fn proxy(
 ///
 /// ```json
 /// // Unit variant:
-/// {"error": "NotFound"}
+/// {"error": "com.example.MyService.NotFound"}
 /// // or with empty parameters:
-/// {"error": "NotFound", "parameters": null}
+/// {"error": "com.example.MyService.NotFound", "parameters": null}
 ///
 /// // Variant with fields:
 /// {
-///   "error": "InvalidInput",
+///   "error": "com.example.MyService.InvalidInput",
 ///   "parameters": {
 ///     "field": "username",
 ///     "reason": "too short"
