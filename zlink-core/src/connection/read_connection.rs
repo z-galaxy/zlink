@@ -96,11 +96,8 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// use zlink_core::ReplyError;
     ///
     /// #[derive(Debug, ReplyError)]
-    /// #[zlink(
-    ///     interface = "org.example.ftl",
-    ///     // Not needed in the real code because you'll use `ReplyError` through `zlink` crate.
-    ///     crate = "zlink_core",
-    /// )]
+    /// #[zlink(interface = "org.example.ftl")]
+    /// # #[zlink(crate = "zlink_core")]
     /// enum MyError {
     ///     Alpha { param1: u32, param2: String },
     ///     Bravo,
