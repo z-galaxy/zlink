@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.10.2 - 2026-12-20
+
+### 📝 Documentation
+- Correct the `ReplyError` docs on the JSON it reads.
+
+### 🐛 Fixed
+- Accept parameter objects for unit `ReplyError` variants. Without the `zlink` crate, add `#[zlink(crate = "zlink_core")]` to `ReplyError` enums with unit variants.
+
 ## 0.10.1 - 2026-12-19
 
 ### ✨ Added

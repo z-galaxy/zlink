@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "zlink"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "clap",
  "colored 3.0.0",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-core"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "base64",
  "bytes",
@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-macros"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "futures-util",
  "proc-macro2",
@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-smol"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "async-broadcast",
  "async-io",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-tokio"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "futures-util",
  "pin-project-lite",
@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-zruntime"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "futures-core",
  "futures-util",
