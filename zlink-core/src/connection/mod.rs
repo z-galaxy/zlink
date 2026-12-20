@@ -455,7 +455,7 @@ where
     /// # #[derive(Debug, Deserialize)]
     /// # struct User { name: String }
     /// # #[derive(Debug, zlink_core::ReplyError)]
-    /// #[zlink(interface = "org.example")]
+    /// # #[zlink(interface = "org.example")]
     /// # #[zlink(crate = "zlink_core")]
     /// # enum ApiError {
     /// #     UserNotFound { code: i32 },
