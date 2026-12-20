@@ -507,7 +507,7 @@ where
     ///
     /// Instead of multiple write operations, the chain sends all calls in a single
     /// write operation, reducing context switching and therefore minimizing latency.
-    pub fn chain_call<'c, 'f, Method>(
+    pub fn chain_call<'c, #[cfg(feature = "std")] 'f, Method>(
         &'c mut self,
         call: &Call<Method>,
         #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,

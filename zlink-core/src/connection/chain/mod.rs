@@ -32,7 +32,7 @@ where
     S: Socket,
 {
     /// Create a new chain with the first call.
-    pub(super) fn new<'f, Method>(
+    pub(super) fn new<#[cfg(feature = "std")] 'f, Method>(
         connection: &'c mut Connection<S>,
         call: &Call<Method>,
         #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
@@ -69,7 +69,7 @@ where
     /// In std mode, fails if a borrowed file descriptor can't be duplicated. The calls appended to
     /// the chain before stay queued then: the connection sends them before the next message that it
     /// sends, and their replies come before the reply to that message.
-    pub fn append<'f, Method>(
+    pub fn append<#[cfg(feature = "std")] 'f, Method>(
         mut self,
         call: &Call<Method>,
         #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
