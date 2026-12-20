@@ -32,6 +32,13 @@ are `std`-only) and disable default features:
 zlink-core = { version = "0.10", default-features = false, features = ["proxy", "idl-parse", "defmt"] }
 ```
 
+zlink's macros reach zlink's items through the `zlink` crate by default. Without that crate, point
+them to `zlink-core`: pass `crate = "zlink_core"` to the `proxy` macro, and add
+`#[zlink(crate = "zlink_core")]` to every type that derives `ReplyError` or another zlink trait. An
+enum with a unit variant fails to derive `ReplyError` without that attribute. Alternatively, put
+`extern crate zlink_core as zlink;` at the root of your crate, so that the macros find `zlink-core`
+under the `zlink` name.
+
 Note that either `tracing` or `defmt` must be enabled — for `no_std`, that means `defmt`. This
 configuration is exercised by zlink's CI, so it is guaranteed to keep building:
 

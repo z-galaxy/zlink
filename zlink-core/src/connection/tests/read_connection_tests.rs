@@ -921,7 +921,7 @@ async fn receive_reply_names_the_mismatched_field() {
 }
 
 #[derive(Debug, PartialEq, ReplyError)]
-#[zlink(interface = "org.example")]
+#[zlink(interface = "org.example", crate = "crate")]
 enum TestError {
     NotFound,
 }

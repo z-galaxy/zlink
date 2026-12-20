@@ -4,7 +4,7 @@ use syn::{Data, DataEnum, DeriveInput, Error, Fields, FieldsNamed, parse_quote};
 
 use crate::{
     naming::{self, RenameAll},
-    utils::{convert_type_lifetimes, has_zlink_bool_attr},
+    utils::{self, convert_type_lifetimes, has_zlink_bool_attr},
 };
 
 /// Main entry point for the `ReplyError` derive macro that generates serde implementations.
@@ -13,7 +13,7 @@ use crate::{
 /// 1. Generates manual `serde::Serialize` implementation for qualified error names
 /// 2. Generates `serde::Deserialize` via helper enum with adjacently tagged format
 /// 3. Requires `#[zlink(interface = "...")]` to automatically generate qualified error names
-/// 4. Handles unit variants without `parameters` field and named variants with `parameters`
+/// 4. Handles unit variants, with or without `parameters`, and named variants with `parameters`
 pub(crate) fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let ast = syn::parse_macro_input!(input as DeriveInput);
 
@@ -267,6 +267,8 @@ fn generate_deserialize_with_derive(
         })
         .collect::<Result<Vec<_>, Error>>()?;
 
+    let crate_path = utils::parse_crate_path(&input.attrs)?;
+
     // Clone and modify the enum to add serde attributes.
     let mut modified_enum = data_enum.clone();
 
@@ -284,6 +286,19 @@ fn generate_deserialize_with_derive(
         variant
             .attrs
             .push(parse_quote!(#[serde(rename = #qualified_name)]));
+
+        // An error without parameters can still come with an object as its parameters: an empty
+        // one, as systemd before v259 sends, or one with parameters that the client doesn't know.
+        // serde can't deserialize a unit variant from an object, so the helper's variant takes
+        // the parameters, if they're an object, and ignores them. A unit variant can have an
+        // explicit discriminant, which a variant with fields can't without a `repr`, and which the
+        // helper doesn't need.
+        if let Fields::Unit = variant.fields {
+            variant.fields = Fields::Unnamed(parse_quote!(
+                (::core::option::Option<#crate_path::reply::NoParameters>)
+            ));
+            variant.discriminant = None;
+        }
 
         // Add serde attributes to fields based on their zlink attributes.
         if let (Fields::Named(fields), Some(field_info)) = (&mut variant.fields, field_info) {
@@ -332,7 +347,7 @@ fn generate_deserialize_with_derive(
             let variant_name = &variant.ident;
             match &variant.fields {
                 Fields::Unit => quote! {
-                    __ZlinkDeserHelper::#variant_name => #name::#variant_name
+                    __ZlinkDeserHelper::#variant_name(_) => #name::#variant_name
                 },
                 Fields::Named(fields) => {
                     let field_names: Vec<_> = fields
