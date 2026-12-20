@@ -85,7 +85,7 @@ impl<'a> From<Reply<'a>> for OwnedReply {
 #[derive(Debug, Clone, PartialEq, ReplyError)]
 #[cfg_attr(feature = "introspection", derive(introspect::ReplyError))]
 #[zlink(interface = "org.varlink.service")]
-#[cfg_attr(feature = "introspection", zlink(crate = "crate"))]
+#[zlink(crate = "crate")]
 #[non_exhaustive]
 pub enum Error<'a> {
     /// The requested interface was not found.

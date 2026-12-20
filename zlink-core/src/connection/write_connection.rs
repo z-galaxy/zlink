@@ -179,7 +179,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     /// batch.
     ///
     /// The `fds` parameter contains file descriptors to send along with the call.
-    pub fn enqueue_call<'f, Method>(
+    pub fn enqueue_call<#[cfg(feature = "std")] 'f, Method>(
         &mut self,
         call: &Call<Method>,
         #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
@@ -298,7 +298,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.flush().await
     }
 
-    pub(super) fn enqueue<'f, T>(
+    pub(super) fn enqueue<#[cfg(feature = "std")] 'f, T>(
         &mut self,
         value: &T,
         #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,

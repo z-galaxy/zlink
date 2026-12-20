@@ -1,10 +1,8 @@
-#[cfg(any(feature = "introspection", feature = "proxy"))]
 use proc_macro2::TokenStream as TokenStream2;
-#[cfg(any(feature = "introspection", feature = "proxy"))]
 use quote::quote;
-use syn::{Attribute, Type};
+use syn::{Attribute, Error, Type};
 #[cfg(feature = "introspection")]
-use syn::{Error, GenericArgument, PathArguments};
+use syn::{GenericArgument, PathArguments};
 
 /// Parse the crate path from attributes, defaulting to `::zlink`.
 ///
@@ -18,7 +16,6 @@ use syn::{Error, GenericArgument, PathArguments};
 /// #[zlink(crate = "crate")]
 /// struct MyStruct;
 /// ```
-#[cfg(feature = "introspection")]
 pub(crate) fn parse_crate_path(attrs: &[Attribute]) -> Result<TokenStream2, Error> {
     for attr in attrs {
         if attr.path().is_ident("zlink") {

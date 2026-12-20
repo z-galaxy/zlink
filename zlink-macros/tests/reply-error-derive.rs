@@ -33,6 +33,14 @@ enum TestError<'a> {
     },
 }
 
+// Unit variants with explicit discriminants, as services with numeric error codes can have.
+#[derive(ReplyError, Debug, PartialEq)]
+#[zlink(interface = "com.example.Numbered")]
+enum NumberedError {
+    NotFound = 2,
+    PermissionDenied = 13,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +50,53 @@ mod tests {
         let error = TestError::NotFound;
         let json = serde_json::to_string(&error).unwrap();
         assert_eq!(json, r#"{"error":"com.example.Test.NotFound"}"#);
+    }
+
+    #[test]
+    fn unit_variant_deserialization() {
+        // Services may send an error that has no parameters with an empty object as its
+        // parameters, as systemd before v259 does, or with parameters that the client doesn't
+        // know.
+        for json in [
+            r#"{"error":"com.example.Test.NotFound"}"#,
+            r#"{"error":"com.example.Test.NotFound","parameters":null}"#,
+            r#"{"error":"com.example.Test.NotFound","parameters":{}}"#,
+            r#"{"error":"com.example.Test.NotFound","parameters":{"unknown":1}}"#,
+            r#"{"parameters":{},"error":"com.example.Test.NotFound"}"#,
+        ] {
+            let error: TestError = serde_json::from_str(json).unwrap();
+            assert_eq!(error, TestError::NotFound, "{json}");
+        }
+
+        // The parameters of an error are an object, if there are any.
+        for json in [
+            r#"{"error":"com.example.Test.NotFound","parameters":false}"#,
+            r#"{"error":"com.example.Test.NotFound","parameters":[]}"#,
+        ] {
+            serde_json::from_str::<TestError>(json).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn numbered_unit_variants() {
+        for (error, json) in [
+            (
+                NumberedError::NotFound,
+                r#"{"error":"com.example.Numbered.NotFound"}"#,
+            ),
+            (
+                NumberedError::PermissionDenied,
+                r#"{"error":"com.example.Numbered.PermissionDenied"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&error).unwrap(), json);
+            assert_eq!(serde_json::from_str::<NumberedError>(json).unwrap(), error);
+        }
+        let json = r#"{"error":"com.example.Numbered.NotFound","parameters":{}}"#;
+        assert_eq!(
+            serde_json::from_str::<NumberedError>(json).unwrap(),
+            NumberedError::NotFound
+        );
     }
 
     #[test]

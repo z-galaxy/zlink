@@ -1337,8 +1337,7 @@ pub fn proxy(
 /// This macro automatically generates both `Serialize` and `Deserialize` implementations for error
 /// types that are used in Varlink service replies.
 ///
-/// The macro works in both `std` and `no_std` environments and requires the "error" field
-/// to appear before "parameters" field in JSON for efficient parsing.
+/// The macro works in both `std` and `no_std` environments.
 ///
 /// # Supported Enum Variants
 ///
@@ -1355,6 +1354,7 @@ pub fn proxy(
 /// - `interface` - This mandatory attribute specifies the Varlink interface name (e.g.,
 ///   "org.varlink.service")
 /// - `rename_all = "..."` - Applies a case convention to every variant name
+/// - `crate = "path"` - Specifies the crate path to use for zlink types. Defaults to `::zlink`.
 ///
 /// ## Variant-level attributes
 ///
@@ -1411,13 +1411,14 @@ pub fn proxy(
 ///
 /// ```json
 /// // Unit variant:
-/// {"error": "NotFound"}
-/// // or with empty parameters:
-/// {"error": "NotFound", "parameters": null}
+/// {"error": "com.example.MyService.NotFound"}
+/// // which deserializes from these too, as services send them for errors without parameters:
+/// {"error": "com.example.MyService.NotFound", "parameters": null}
+/// {"error": "com.example.MyService.NotFound", "parameters": {}}
 ///
 /// // Variant with fields:
 /// {
-///   "error": "InvalidInput",
+///   "error": "com.example.MyService.InvalidInput",
 ///   "parameters": {
 ///     "field": "username",
 ///     "reason": "too short"

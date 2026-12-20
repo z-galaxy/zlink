@@ -19,11 +19,8 @@
 //! }
 //!
 //! #[derive(Debug, zlink_core::ReplyError)]
-//! #[zlink(
-//!     interface = "org.example.Calculator",
-//!     // Not needed in the real code because you'll use `ReplyError` through `zlink` crate.
-//!     crate = "zlink_core",
-//! )]
+//! #[zlink(interface = "org.example.Calculator")]
+//! # #[zlink(crate = "zlink_core")]
 //! enum CalcError {}
 //! ```
 //!
@@ -392,11 +389,8 @@ where
     /// struct Project { title: String }
     ///
     /// #[derive(Debug, zlink_core::ReplyError)]
-    /// #[zlink(
-    ///     interface = "org.example",
-    ///     // Not needed in the real code because you'll use `ReplyError` through `zlink` crate.
-    ///     crate = "zlink_core",
-    /// )]
+    /// #[zlink(interface = "org.example")]
+    /// # #[zlink(crate = "zlink_core")]
     /// enum ApiError {
     ///     UserNotFound { code: i32 },
     ///     ProjectNotFound { code: i32 },
@@ -461,11 +455,8 @@ where
     /// # #[derive(Debug, Deserialize)]
     /// # struct User { name: String }
     /// # #[derive(Debug, zlink_core::ReplyError)]
-    /// #[zlink(
-    ///     interface = "org.example",
-    ///     // Not needed in the real code because you'll use `ReplyError` through `zlink` crate.
-    ///     crate = "zlink_core",
-    /// )]
+    /// # #[zlink(interface = "org.example")]
+    /// # #[zlink(crate = "zlink_core")]
     /// # enum ApiError {
     /// #     UserNotFound { code: i32 },
     /// #     ProjectNotFound { code: i32 },
@@ -516,7 +507,7 @@ where
     ///
     /// Instead of multiple write operations, the chain sends all calls in a single
     /// write operation, reducing context switching and therefore minimizing latency.
-    pub fn chain_call<'c, 'f, Method>(
+    pub fn chain_call<'c, #[cfg(feature = "std")] 'f, Method>(
         &'c mut self,
         call: &Call<Method>,
         #[cfg(feature = "std")] fds: impl IntoIterator<Item = Fd<'f>>,
@@ -565,7 +556,8 @@ where
     /// struct User { name: String }
     ///
     /// #[derive(Debug, zlink_core::ReplyError)]
-    /// #[zlink(interface = "org.example", crate = "zlink_core")]
+    /// #[zlink(interface = "org.example")]
+    /// # #[zlink(crate = "zlink_core")]
     /// enum ApiError {
     ///     UserNotFound { code: i32 },
     /// }
@@ -654,7 +646,8 @@ where
     /// struct FileResult { success: bool }
     ///
     /// #[derive(Debug, zlink_core::ReplyError)]
-    /// #[zlink(interface = "org.example", crate = "zlink_core")]
+    /// #[zlink(interface = "org.example")]
+    /// # #[zlink(crate = "zlink_core")]
     /// enum ApiError {
     ///     SendFailed { reason: String },
     /// }
