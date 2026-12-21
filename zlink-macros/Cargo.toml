@@ -46,7 +46,7 @@ zlink = { path = "../zlink", default-features = false, features = [
 ] }
 serde = "1.0"
 serde_json = "1.0"
-serde-json-core = { version = "0.6.0", default-features = false, features = [
+serde-json-core = { version = "0.7.0", default-features = false, features = [
     "heapless",
 ] }
 serde-prefix-all = "0.1.0"
