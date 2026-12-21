@@ -438,12 +438,8 @@ where
     let reply = service.handle(&call, conn.peer_info()).await;
 
     let (params, state) = match reply {
-        // Don't send replies or errors for oneway calls.
-        MethodReply::Single(_) | MethodReply::Error(_) | MethodReply::Upgrade(..)
-            if call.oneway() =>
-        {
-            return Ok(NextStep::Receive);
-        }
+        // Oneway calls get no reply at all, not even from a stream, which is dropped.
+        _ if call.oneway() => return Ok(NextStep::Receive),
         MethodReply::Single(params) => (params, None),
         MethodReply::Upgrade(params, state) => (params, Some(state)),
         MethodReply::Error(err) => {
@@ -633,6 +629,35 @@ mod tests {
         let state = state.borrow();
         assert_eq!(state.handled, 2);
         assert!(state.upgraded.is_empty());
+    }
+
+    #[test]
+    fn oneway_call_gets_no_replies_from_a_stream() {
+        // The stream, whose replies never come, is dropped, so the next call is handled.
+        let reads: [&[u8]; 1] = [
+            b"{\"method\":\"org.example.Stream\",\"oneway\":true}\0{\"method\":\"org.example.Count\"}\0",
+        ];
+        let socket = MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        );
+        let calls = Rc::new(Calls::stopping_after(0));
+        let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));
+
+        // Nothing has to wait, so the server is done in as many polls as it takes, or never.
+        let mut run = pin!(server.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
+                result.unwrap();
+                assert_eq!(calls.handled.get(), 2);
+                assert_eq!(calls.counted.get(), 1);
+
+                return;
+            }
+        }
+        panic!("the server didn't get to the call after the oneway one");
     }
 
     #[tokio::test]

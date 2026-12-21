@@ -1796,9 +1796,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   final one so that the client knows when the stream ends.
 ///
 /// The server sends the items of the stream up to the final one, and drops the stream then. A
-/// call that didn't set `more` gets the first item alone, without `continues`. A stream that ends
-/// before its final item leaves the client waiting for it, so the server closes the connection
-/// then.
+/// call that didn't set `more` gets the first item alone, without `continues`, and a `oneway` call
+/// gets none. A stream that ends before its final item leaves the client waiting for it, so the
+/// server closes the connection then.
 ///
 /// Like systemd does, the interface description marks such a method with a
 /// `[Supports 'more' flag]` comment right before it.

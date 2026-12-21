@@ -393,7 +393,8 @@ counterpart of what D-Bus offers through signals and property-change notificatio
 
 For a call with the `more` flag, the server sends the replies of the stream up to the final one: an
 error reply, or the first reply whose `continues` isn't `Some(true)`. A call without the flag gets
-the first reply alone, without `continues`, as the Varlink specification requires.
+the first reply alone, without `continues`, and a `oneway` call none, as the Varlink specification
+requires.
 
 The `notified::State` helper makes the most common case — "let clients monitor a value" — a
 one-liner. Here's the relevant part of the FTL (faster-than-light drive 🚀) example from zlink's
