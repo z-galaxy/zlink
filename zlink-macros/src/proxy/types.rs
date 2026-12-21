@@ -1,3 +1,5 @@
+use proc_macro2::TokenStream;
+use quote::quote;
 use syn::{Attribute, Error, FnArg, Meta, Pat};
 
 use super::utils::{
@@ -138,5 +140,23 @@ impl<'a> ArgInfo<'a> {
                 }))
             })
             .collect()
+    }
+
+    /// The serde attributes of the field that the argument goes in: the name of the parameter,
+    /// where it isn't that of the field, and, for an optional argument, that the parameter is left
+    /// out of the call while it's `None`, as a service that doesn't have it, such as one of an
+    /// earlier version of its interface, refuses it, even as `null`.
+    pub(super) fn serde_attrs(&self) -> TokenStream {
+        if let Some(ref renamed) = self.serialized_name {
+            if self.is_optional {
+                quote! { #[serde(rename = #renamed, skip_serializing_if = "Option::is_none")] }
+            } else {
+                quote! { #[serde(rename = #renamed)] }
+            }
+        } else if self.is_optional {
+            quote! { #[serde(skip_serializing_if = "Option::is_none")] }
+        } else {
+            quote! {}
+        }
     }
 }
