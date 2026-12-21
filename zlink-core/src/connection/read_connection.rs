@@ -30,10 +30,17 @@ type RecvResult<T> = T;
 
 /// A connection that can only be used for reading.
 ///
+/// A connection receives nothing after a message that breaks the Varlink protocol, such as one
+/// that isn't valid UTF-8, or a call or a reply that isn't well-formed (see
+/// [`ReadConnection::receive_call`] and [`ReadConnection::receive_reply`]): each receive after it
+/// fails with [`Error::ProtocolViolation`], and the connection has to be dropped.
+///
 /// # Cancel safety
 ///
 /// All async methods of this type are cancel safe unless explicitly stated otherwise in its
 /// documentation.
+///
+/// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
 #[derive(Debug)]
 pub struct ReadConnection<Read: ReadHalf> {
     socket: Read,
@@ -54,6 +61,8 @@ pub struct ReadConnection<Read: ReadHalf> {
     pub(super) fd_recvs: usize,
     #[cfg(all(feature = "std", target_os = "linux"))]
     received_credentials: Option<std::sync::Arc<PassedCredentials>>,
+    // Whether a message that broke the protocol was received, after which none is.
+    broken: bool,
 }
 
 impl<Read: ReadHalf> ReadConnection<Read> {
@@ -72,6 +81,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             fd_recvs: 0,
             #[cfg(all(feature = "std", target_os = "linux"))]
             received_credentials: None,
+            broken: false,
         }
     }
 
@@ -108,8 +118,10 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// other errors that `ReplyError` can't be deserialized from, e.g. ones that the client doesn't
     /// know, as [`Error::UnknownErrorReply`].
     ///
-    /// A reply with a member that the Varlink specification doesn't define fails to deserialize,
-    /// unless it's a vendor extension, whose name has a `.`: those are ignored.
+    /// A reply that isn't well-formed breaks the Varlink protocol, and the connection receives
+    /// nothing after it (see [`ReadConnection`]), e.g. one that isn't valid JSON, or that has a
+    /// member that the specification doesn't define. Vendor extensions, the members whose names
+    /// have a `.`, are ignored.
     ///
     /// Returns the reply and any file descriptors received (std only).
     ///
@@ -147,17 +159,19 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     Ok(Received {
                         error: Some(error), ..
                     }) => error,
-                    // Not an error reply, or a malformed one, so `e` tells what's wrong with it.
-                    _ => return Err(e.into()),
+                    // The parameters aren't of the type they're received as.
+                    Ok(_) => return Err(Fault::Message(e.into())),
+                    // A malformed reply, so `e` tells what's wrong with it.
+                    Err(_) => return Err(Fault::Protocol(e.into())),
                 },
             };
 
             match serde_json::from_str(json) {
                 // Varlink service interface error need to be returned as the top-level error.
-                Ok(KnownError::Varlink(e)) => Err(crate::Error::VarlinkService(e.into())),
+                Ok(KnownError::Varlink(e)) => Err(crate::Error::VarlinkService(e.into()).into()),
                 Ok(KnownError::Error(e)) => Ok(Err(e)),
                 // So do the errors that the client doesn't know.
-                Err(_) => Err(crate::Error::UnknownErrorReply(error)),
+                Err(_) => Err(crate::Error::UnknownErrorReply(error).into()),
             }
         })
         .await
@@ -171,12 +185,30 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// `serde::Deserialize` derive (See the code snippet in [`super::WriteConnection::send_call`]
     /// documentation for an example).
     ///
+    /// A call that isn't well-formed breaks the Varlink protocol, whatever `Method` is, and the
+    /// connection receives nothing after it (see [`ReadConnection`]), e.g. one that isn't valid
+    /// JSON, that has no `method` or one that isn't a string, that has a member that the
+    /// specification doesn't define, or that sets more than one of `oneway`, `more` and `upgrade`.
+    /// `Method` gets the vendor extensions, the members whose names have a `.`, along with `method`
+    /// and `parameters`, and should ignore those that it doesn't know, as the specification
+    /// recommends. A call that doesn't fit `Method`, e.g. one of a method that it doesn't have,
+    /// breaks no protocol, so the calls after it are still received.
+    ///
     /// Returns the call and any file descriptors received (std only).
     pub async fn receive_call<'m, Method>(&'m mut self) -> Result<RecvResult<Call<Method>>>
     where
         Method: Deserialize<'m> + Debug,
     {
-        self.read_message(|call, _| Ok(call?)).await
+        self.read_message(|call, json| match call {
+            Ok(call) => Ok(call),
+            // A malformed call, as it isn't even one of any method and parameters, so `e` tells
+            // what's wrong with it.
+            Err(e) if serde_json::from_str::<Call<IgnoredAny>>(json).is_err() => {
+                Err(Fault::Protocol(e.into()))
+            }
+            Err(e) => Err(Fault::Message(e.into())),
+        })
+        .await
     }
 
     /// Make sure a complete message is buffered, reading from the socket until one is.
@@ -193,14 +225,17 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     // Receives the next message, reading from the socket first if no complete one is buffered.
     //
     // `f` is passed the result of deserializing the message as `M`, along with the message to
-    // deserialize it again as needed, e.g. as another type when it isn't an `M`.
+    // deserialize it again as needed, e.g. as another type when it isn't an `M`. The connection
+    // receives nothing after a message that isn't valid UTF-8, or that `f` finds to break the
+    // protocol.
     async fn read_message<'m, M, T>(
         &'m mut self,
-        f: impl FnOnce(serde_json::Result<M>, &'m str) -> Result<T>,
+        f: impl FnOnce(serde_json::Result<M>, &'m str) -> core::result::Result<T, Fault>,
     ) -> Result<RecvResult<T>>
     where
         M: Deserialize<'m> + Debug,
     {
+        self.fail_if_broken()?;
         self.fill().await?;
 
         let start = self.msg_pos;
@@ -220,10 +255,25 @@ impl<Read: ReadHalf> ReadConnection<Read> {
 
         // The whole message has to be valid UTF-8, and not only the values that `M` reads, which
         // are the only ones that the deserializer would check.
-        let json = from_utf8(&self.buffer[start..null_index]).map_err(crate::Error::InvalidUtf8)?;
+        let json = match from_utf8(&self.buffer[start..null_index]) {
+            Ok(json) => json,
+            Err(e) => {
+                self.broken = true;
+
+                return Err(crate::Error::InvalidUtf8(e));
+            }
+        };
         trace!("connection {}: received a message: {}", self.id, json);
 
-        let msg = f(serde_json::from_str(json), json)?;
+        let msg = match f(serde_json::from_str(json), json) {
+            Ok(msg) => msg,
+            Err(Fault::Message(e)) => return Err(e),
+            Err(Fault::Protocol(e)) => {
+                self.broken = true;
+
+                return Err(e);
+            }
+        };
 
         #[cfg(feature = "std")]
         {
@@ -231,6 +281,15 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         }
         #[cfg(not(feature = "std"))]
         Ok(msg)
+    }
+
+    // Fails once a message that broke the protocol was received.
+    pub(super) fn fail_if_broken(&self) -> Result<()> {
+        if self.broken {
+            return Err(crate::Error::ProtocolViolation);
+        }
+
+        Ok(())
     }
 
     // The index of the NUL byte terminating the message that `pos` is in.
@@ -431,6 +490,21 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.buffer.drain(..self.msg_pos);
         #[cfg(feature = "std")]
         self.move_pending_fds_to_start();
+    }
+}
+
+/// Why a message wasn't received.
+enum Fault {
+    /// The message is wrong, but the connection receives the messages after it, e.g. a reply whose
+    /// parameters aren't of the type it's received as.
+    Message(crate::Error),
+    /// The message breaks the protocol, and the connection receives nothing after it.
+    Protocol(crate::Error),
+}
+
+impl From<crate::Error> for Fault {
+    fn from(e: crate::Error) -> Self {
+        Fault::Message(e)
     }
 }
 

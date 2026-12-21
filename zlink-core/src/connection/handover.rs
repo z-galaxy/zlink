@@ -79,11 +79,14 @@ where
     /// process goes on with it through [`Connection::take_over`]. The credentials of the peer, and
     /// those to send, are left behind, for the other process to fetch or to set anew.
     ///
-    /// It fails as [`Socket::join`] and [`IntoStd::into_std`] do.
+    /// It fails with [`crate::Error::ProtocolViolation`] once the connection has received a message
+    /// that broke the protocol (see [`ReadConnection`]), as the other process would receive what
+    /// came after it otherwise, and as [`Socket::join`] and [`IntoStd::into_std`] do.
     pub fn hand_over(self) -> crate::Result<Handover>
     where
         S: IntoStd,
     {
+        self.read.fail_if_broken()?;
         let (mut read, write) = self.split();
         let received_credentials = read.take_received_credentials();
         let (read, unreceived, unreceived_fds) = read.into_unreceived();

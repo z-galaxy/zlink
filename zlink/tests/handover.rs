@@ -147,6 +147,26 @@ async fn credentials_of_calls_read_but_not_received_go_over() {
     assert_eq!((creds.process_id(), creds.unix_user_id()), sender);
 }
 
+/// A connection that received a message that broke the protocol doesn't go over, as the next
+/// instance would receive what came after it.
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn a_connection_that_broke_the_protocol_doesnt_go_over() {
+    let (mut peer, conn_end) = StdUnixStream::pair().unwrap();
+    let mut conn = Connection::new(Stream::try_from(conn_end).unwrap());
+    // A reply with a member that no vendor added, and a valid one, which the connection reads at
+    // once.
+    peer.write_all(b"{\"parameters\":{\"count\":1},\"extra\":1}\0{\"parameters\":{\"count\":2}}\0")
+        .unwrap();
+    let result = conn.receive_reply::<Count, CounterError>().await;
+    assert!(matches!(result, Err(zlink::Error::Json(_))), "{result:?}");
+
+    let result = conn.hand_over();
+    assert!(
+        matches!(result, Err(zlink::Error::ProtocolViolation)),
+        "{result:?}"
+    );
+}
+
 /// A reply larger than the socket buffer, to a client that doesn't read it, is interrupted as the
 /// first instance stops, and the next instance writes the rest of it once the client reads: the
 /// client gets the reply, and its file descriptor, exactly once.

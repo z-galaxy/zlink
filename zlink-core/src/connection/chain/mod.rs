@@ -40,6 +40,7 @@ where
     where
         Method: Serialize + Debug,
     {
+        connection.read.fail_if_broken()?;
         #[cfg(feature = "std")]
         connection.write.enqueue_call(call, fds)?;
         #[cfg(not(feature = "std"))]

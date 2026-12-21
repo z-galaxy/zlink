@@ -223,7 +223,11 @@ where
 
     /// Sends a method call.
     ///
-    /// Convenience wrapper around [`WriteConnection::send_call`].
+    /// Convenience wrapper around [`WriteConnection::send_call`], except that it sends nothing
+    /// once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]): it fails with [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn send_call<Method>(
         &mut self,
         call: &Call<Method>,
@@ -232,6 +236,7 @@ where
     where
         Method: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(feature = "std")]
         {
             self.write.send_call(call, fds).await
@@ -289,7 +294,12 @@ where
 
     /// Send a reply over the socket.
     ///
-    /// Convenience wrapper around [`WriteConnection::send_reply`].
+    /// Convenience wrapper around [`WriteConnection::send_reply`], except that it sends nothing
+    /// once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]), not even what was enqueued before it: it fails with
+    /// [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn send_reply<ReplyParams>(
         &mut self,
         reply: &Reply<ReplyParams>,
@@ -298,6 +308,7 @@ where
     where
         ReplyParams: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(all(feature = "std", target_os = "macos"))]
         self.drain_held_fds();
         #[cfg(feature = "std")]
@@ -312,7 +323,12 @@ where
 
     /// Send an error reply over the socket.
     ///
-    /// Convenience wrapper around [`WriteConnection::send_error`].
+    /// Convenience wrapper around [`WriteConnection::send_error`], except that it sends nothing
+    /// once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]), not even what was enqueued before it: it fails with
+    /// [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn send_error<ReplyError>(
         &mut self,
         error: &ReplyError,
@@ -321,6 +337,7 @@ where
     where
         ReplyError: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(all(feature = "std", target_os = "macos"))]
         self.drain_held_fds();
         #[cfg(feature = "std")]
@@ -335,11 +352,16 @@ where
 
     /// Enqueue a call to the server.
     ///
-    /// Convenience wrapper around [`WriteConnection::enqueue_call`].
+    /// Convenience wrapper around [`WriteConnection::enqueue_call`], except that it enqueues
+    /// nothing once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]): it fails with [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub fn enqueue_call<Method>(&mut self, method: &Call<Method>) -> Result<()>
     where
         Method: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(feature = "std")]
         {
             self.write.enqueue_call(method, vec![])
@@ -352,8 +374,14 @@ where
 
     /// Flush the connection.
     ///
-    /// Convenience wrapper around [`WriteConnection::flush`].
+    /// Convenience wrapper around [`WriteConnection::flush`], except that it writes nothing once
+    /// the connection has received a message that broke the protocol (see [`ReadConnection`]), not
+    /// even the calls and replies enqueued before it: it fails with [`Error::ProtocolViolation`]
+    /// instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn flush(&mut self) -> Result<()> {
+        self.read.fail_if_broken()?;
         self.write.flush().await
     }
 
@@ -507,6 +535,13 @@ where
     ///
     /// Instead of multiple write operations, the chain sends all calls in a single
     /// write operation, reducing context switching and therefore minimizing latency.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::ProtocolViolation`] once the connection has received a message that
+    /// broke the protocol (see [`ReadConnection`]).
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub fn chain_call<'c, #[cfg(feature = "std")] 'f, Method>(
         &'c mut self,
         call: &Call<Method>,
@@ -532,7 +567,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyChain`] if the iterator is empty.
+    /// Returns [`Error::EmptyChain`] if the iterator is empty, and fails with
+    /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
+    /// protocol (see [`ReadConnection`]).
     ///
     /// # Examples
     ///
@@ -581,6 +618,7 @@ where
     /// ```
     ///
     /// [`Error::EmptyChain`]: crate::Error::EmptyChain
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub fn chain_from_iter<'c, Method, MethodCall, MethodCalls>(
         &'c mut self,
         calls: MethodCalls,
@@ -621,8 +659,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyChain`] if the iterator is empty, and fails like
-    /// [`Chain::append`] if a borrowed file descriptor can't be duplicated.
+    /// Returns [`Error::EmptyChain`] if the iterator is empty, fails with
+    /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
+    /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a borrowed file
+    /// descriptor can't be duplicated.
     ///
     /// # Examples
     ///
@@ -666,6 +706,7 @@ where
     /// ```
     ///
     /// [`Error::EmptyChain`]: crate::Error::EmptyChain
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     #[cfg(feature = "std")]
     pub fn chain_from_iter_with_fds<'c, 'f, Method, MethodCall, MethodCalls, Fds>(
         &'c mut self,

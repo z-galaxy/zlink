@@ -41,6 +41,15 @@ pub enum Error {
     UnknownErrorReply(alloc::string::String),
     /// Empty chain creation attempt.
     EmptyChain,
+    /// The peer broke the Varlink protocol.
+    ///
+    /// The Varlink specification has a connection closed after a message that breaks the protocol,
+    /// so a connection receives nothing after one: each receive after it fails with this error, and
+    /// the connection has to be dropped. A [`Connection`] sends neither calls nor replies after it,
+    /// nor writes what was enqueued before it, but the halves that one is split into can't tell.
+    ///
+    /// [`Connection`]: crate::Connection
+    ProtocolViolation,
 }
 
 /// The Result type for the zlink crate.
@@ -125,6 +134,7 @@ impl core::fmt::Display for Error {
             Error::VarlinkService(e) => write!(f, "{e}"),
             Error::UnknownErrorReply(name) => write!(f, "Unknown error reply: {name}"),
             Error::EmptyChain => write!(f, "Cannot create a chain from an empty iterator or slice"),
+            Error::ProtocolViolation => write!(f, "The peer broke the Varlink protocol"),
         }
     }
 }
@@ -158,6 +168,7 @@ impl defmt::Format for Error {
             Error::EmptyChain => {
                 defmt::write!(fmt, "Cannot create a chain from an empty iterator or slice")
             }
+            Error::ProtocolViolation => defmt::write!(fmt, "The peer broke the Varlink protocol"),
         }
     }
 }
