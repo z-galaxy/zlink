@@ -95,6 +95,11 @@ impl crate::Listener for Listener {
 
         unix_utils::set_entrypoint_xattr(path, name, value.as_ref()).map_err(Into::into)
     }
+
+    #[cfg(target_os = "linux")]
+    fn set_pass_fds(&self, pass: bool) -> Result<()> {
+        unix_utils::set_pass_fds(&self.listener, pass).map_err(Into::into)
+    }
 }
 
 impl From<tokio::net::UnixListener> for Listener {
@@ -155,6 +160,30 @@ mod tests {
         assert_eq!(changes.first(), Some(&(name.clone(), Change::Created)));
         assert_eq!(changes.last(), Some(&(name, Change::Attributes)));
         std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+    }
+
+    /// The peers of the connections that a listener accepts fail to send file descriptors over
+    /// them once it refuses them, where the kernel can refuse them, and send them again once it
+    /// takes them again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn listener_refuses_fds_once_set_to() {
+        use crate::test_utils::fds::{check_refused, send_fd};
+
+        let temp_dir = TempDir::new().unwrap();
+        let socket_path = temp_dir.path().join("refusing.sock");
+        let mut listener = bind(&socket_path).unwrap();
+        for pass in [false, true] {
+            listener.set_pass_fds(pass).unwrap();
+            let client = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+            let _conn = listener.accept().await.unwrap().unwrap();
+            let sent = send_fd(&client);
+            if pass {
+                sent.unwrap();
+            } else {
+                check_refused(sent);
+            }
+        }
     }
 
     #[tokio::test]

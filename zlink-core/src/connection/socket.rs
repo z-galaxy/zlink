@@ -73,6 +73,22 @@ pub trait ReadHalf: core::fmt::Debug {
             Ok(result)
         }
     }
+
+    /// Set whether the peer can pass file descriptors over the socket, which it can by default.
+    ///
+    /// A peer that can't fails to send them, rather than have them queued up for the reads to
+    /// close (see [`ReadHalf::read_without_fds`]). That's for a reader that expects none for as
+    /// long as the setting holds, such as a service that takes none, as the Varlink specification
+    /// recommends.
+    ///
+    /// The default does nothing, as does an implementation for sockets that can't refuse file
+    /// descriptors, which only reading without them keeps out. Implementations for Unix domain
+    /// sockets can use the hidden `zlink_core::unix_utils::set_pass_fds` helper on Linux, which
+    /// sets the `SO_PASSRIGHTS` option of the socket, and does nothing before Linux 6.16.
+    #[cfg(feature = "std")]
+    fn set_pass_fds(&self, _pass: bool) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// The write half of a socket.

@@ -32,3 +32,26 @@ pub fn peer_closed(mut kept: &UnixStream) -> bool {
         Err(e) => panic!("failed to read from a socket: {e}"),
     }
 }
+
+/// Check that a send of file descriptors to a socket that refuses them failed, where the kernel can
+/// refuse them, as Linux 6.16 and later can, and went through otherwise.
+#[cfg(target_os = "linux")]
+pub fn check_refused<T>(sent: io::Result<T>) {
+    match sent {
+        Err(e) if can_refuse_fds() => assert_eq!(e.raw_os_error(), Some(libc::EPERM)),
+        Err(e) => panic!("failed to send a file descriptor: {e}"),
+        Ok(_) => assert!(!can_refuse_fds(), "a refused file descriptor went through"),
+    }
+}
+
+/// Whether a socket can refuse the file descriptors that its peer sends, which takes the
+/// `SO_PASSRIGHTS` option of Linux 6.16 and later.
+#[cfg(target_os = "linux")]
+fn can_refuse_fds() -> bool {
+    let (socket, _) = UnixStream::pair().unwrap();
+    match zocket::set_pass_rights(&socket, true) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => false,
+        Err(e) => panic!("failed to set `SO_PASSRIGHTS`: {e}"),
+    }
+}

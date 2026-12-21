@@ -474,6 +474,18 @@ async fn rewind_reads_without_fds_close_them() {
     assert!(peer_closed(&kept));
 }
 
+/// The read half that a connection is consumed into has the socket refuse file descriptors, or take
+/// them again.
+#[test]
+fn rewind_sets_whether_the_socket_passes_fds() {
+    for pass in [false, true] {
+        let read = Rewind::new(PassFds::default(), Vec::new(), VecDeque::new());
+        read.set_pass_fds(pass).unwrap();
+        let ((socket, _), _) = read.into_parts();
+        assert_eq!(socket.0.get(), Some(pass));
+    }
+}
+
 /// A call to `org.example.Test` with `value`, as it's sent over the socket.
 fn call(value: u32) -> Vec<u8> {
     let mut call =
@@ -521,5 +533,21 @@ impl ReadHalf for ScriptedReadHalf {
         buf[..data.len()].copy_from_slice(&data);
 
         Ok(ReadResult::new(data.len()).set_fds(fds))
+    }
+}
+
+/// A read half that keeps what it was last set to pass, and reads nothing.
+#[derive(Debug, Default)]
+struct PassFds(core::cell::Cell<Option<bool>>);
+
+impl ReadHalf for PassFds {
+    async fn read(&mut self, _buf: &mut [u8]) -> crate::Result<ReadResult> {
+        Ok(ReadResult::new(0))
+    }
+
+    fn set_pass_fds(&self, pass: bool) -> crate::Result<()> {
+        self.0.set(Some(pass));
+
+        Ok(())
     }
 }

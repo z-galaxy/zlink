@@ -76,6 +76,21 @@ pub fn recvmsg_without_fds(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResu
     Ok(result)
 }
 
+/// Set whether the peer of a Unix socket can pass file descriptors over it, or for a listening
+/// socket, the peers of the connections that it accepts.
+///
+/// This sets the `SO_PASSRIGHTS` option of the socket: while it's off, the sends of file
+/// descriptors to the socket fail with `EPERM`. Linux has the option since 6.16, and this does
+/// nothing on earlier versions.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn set_pass_fds(fd: impl AsFd, pass: bool) -> io::Result<()> {
+    match zocket::set_pass_rights(fd, pass) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
+        result => result,
+    }
+}
+
 /// Enable receiving of peer credentials (`SO_PASSCRED`) on the given unix socket.
 ///
 /// Without this, the kernel discards any `SCM_CREDENTIALS` ancillary data sent by the peer.
@@ -530,6 +545,19 @@ mod tests {
 
     use super::*;
     use crate::connection::{Gid, Uid};
+
+    /// The peer of a socket that refuses file descriptors fails to send them, where the kernel can
+    /// refuse them, until the socket takes them again.
+    #[test]
+    fn sockets_refuse_fds_once_set_to() {
+        use crate::test_utils::fds::{check_refused, send_fd};
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        set_pass_fds(&ours, false).unwrap();
+        check_refused(send_fd(&theirs));
+        set_pass_fds(&ours, true).unwrap();
+        send_fd(&theirs).unwrap();
+    }
 
     #[test]
     fn socket_role_tags_round_trip() {

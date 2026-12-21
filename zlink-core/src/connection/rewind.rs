@@ -104,6 +104,11 @@ where
 
         Ok(result)
     }
+
+    #[cfg(feature = "std")]
+    fn set_pass_fds(&self, pass: bool) -> crate::Result<()> {
+        self.socket.set_pass_fds(pass)
+    }
 }
 
 impl<Read> Rewind<Read> {

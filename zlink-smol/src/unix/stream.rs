@@ -120,6 +120,11 @@ impl socket::ReadHalf for ReadHalf {
         })
         .await
     }
+
+    #[cfg(target_os = "linux")]
+    fn set_pass_fds(&self, pass: bool) -> Result<()> {
+        unix_utils::set_pass_fds(self, pass).map_err(Into::into)
+    }
 }
 
 impl ReadHalf {
@@ -255,6 +260,21 @@ mod tests {
         assert_eq!(&buf[..result.bytes_read()], b"ping");
         assert!(result.fds().is_empty());
         assert!(peer_closed(&kept));
+    }
+
+    /// The peer of a read half that refuses file descriptors fails to send them, where the kernel
+    /// can refuse them, until the read half takes them again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_half_refuses_fds_once_set_to() {
+        use crate::test_utils::fds::check_refused;
+
+        let (ours, theirs) = StdUnixStream::pair().unwrap();
+        let (read, _write) = Stream::try_from(ours).unwrap().split();
+        socket::ReadHalf::set_pass_fds(&read, false).unwrap();
+        check_refused(send_fd(&theirs));
+        socket::ReadHalf::set_pass_fds(&read, true).unwrap();
+        send_fd(&theirs).unwrap();
     }
 
     /// Check that `ours` and `theirs`, the two ends of a connected pair, are both open both ways.

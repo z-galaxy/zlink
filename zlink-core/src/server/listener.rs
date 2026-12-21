@@ -38,6 +38,24 @@ pub trait Listener: core::fmt::Debug {
         )
         .into())
     }
+
+    /// Set whether the peers of the connections that the listener accepts can pass file
+    /// descriptors over them, which they can by default.
+    ///
+    /// The Varlink specification recommends that a service that takes no file descriptors have
+    /// its listening socket refuse them, so that their sends fail rather than have them queued up
+    /// (see [`ReadHalf::set_pass_fds`]). A connection keeps what the listener was set to when its
+    /// peer connected: the setting doesn't change for those that wait to be accepted.
+    ///
+    /// The default does nothing, as does an implementation whose sockets can't refuse file
+    /// descriptors. The Unix domain socket listeners of the runtime crates set the
+    /// `SO_PASSRIGHTS` option of the listening socket on Linux 6.16 and later.
+    ///
+    /// [`ReadHalf::set_pass_fds`]: crate::connection::socket::ReadHalf::set_pass_fds
+    #[cfg(feature = "std")]
+    fn set_pass_fds(&self, _pass: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A listener that already has a socket.
