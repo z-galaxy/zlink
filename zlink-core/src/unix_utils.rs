@@ -277,7 +277,7 @@ pub fn socket_xattr_supported() -> bool {
 
 /// Send a message to a Unix socket, including any file descriptors.
 ///
-/// This is a low-level helper that performs the `sendmsg` syscall.
+/// This makes a single write, which may send only part of `buf`.
 #[doc(hidden)]
 pub fn sendmsg(
     fd: impl AsFd,
