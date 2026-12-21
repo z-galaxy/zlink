@@ -59,27 +59,18 @@ where
                         K: DeserializeSeed<'de>,
                     {
                         while let Some(key) = self.inner.next_key::<&str>()? {
-                            match key {
-                                "oneway" => {
-                                    let v = self.inner.next_value()?;
-                                    self.oneway.set(Some(v));
-                                    continue;
-                                }
-                                "more" => {
-                                    let v = self.inner.next_value()?;
-                                    self.more.set(Some(v));
-                                    continue;
-                                }
-                                "upgrade" => {
-                                    let v = self.inner.next_value()?;
-                                    self.upgrade.set(Some(v));
-                                    continue;
-                                }
+                            let flag = match key {
+                                "oneway" => self.oneway,
+                                "more" => self.more,
+                                "upgrade" => self.upgrade,
                                 other => {
                                     let de = other.into_deserializer();
                                     return seed.deserialize(de).map(Some);
                                 }
-                            }
+                            };
+                            // The flags are nullable, and a `null` one is the same as an absent
+                            // one.
+                            flag.set(self.inner.next_value()?);
                         }
                         Ok(None)
                     }

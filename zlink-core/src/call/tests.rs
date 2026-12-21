@@ -211,6 +211,34 @@ mod std {
     }
 
     #[test]
+    fn deserialize_call_with_null_flags() {
+        // The flags are nullable, and a `null` one is the same as an absent one.
+        let json =
+            r#"{"method":"org.example.test.Simple","oneway":null,"more":null,"upgrade":null}"#;
+        let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
+
+        assert!(matches!(call.method(), TestServiceMethods::Simple));
+        assert!(!call.oneway());
+        assert!(!call.more());
+        assert!(!call.upgrade());
+    }
+
+    #[test]
+    fn deserialize_call_with_non_boolean_flags() {
+        for flag in ["oneway", "more", "upgrade"] {
+            for value in ["1", "\"true\"", "{}", "[]"] {
+                let json =
+                    alloc::format!(r#"{{"method":"org.example.test.Simple","{flag}":{value}}}"#);
+                let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(&json).unwrap_err();
+                assert!(
+                    err.to_string().contains("expected a boolean"),
+                    "{json}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn deserialize_call_with_extra_fields() {
         let json =
             r#"{"method":"org.example.test.Simple","extra":"ignored","oneway":true,"unknown":42}"#;
