@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use serde::{Serialize, de::DeserializeOwned};
 use zoter::{Restored, RestoredItem, Store, Stored};
 
-use super::{MakeService, MultiServer, MultiStopped, Server, Stopped, Unsaved, listener};
+use super::{MakeService, MultiServer, MultiStopped, Server, SetUp, Stopped, Unsaved, listener};
 use crate::{
     Connection,
     connection::{
@@ -248,7 +248,8 @@ where
     /// that `make_service` makes for it.
     ///
     /// So `make_service` makes the service of each connection taken over, as it makes that of one
-    /// that the listener accepts, after it resumed and before the service resumes. What it counts
+    /// that the listener accepts, with the connection set up the same way (see
+    /// [`MultiServer::new`]), after it resumed and before the service resumes. What it counts
     /// or registers of the connections, in the state that it shares with the services, it counts
     /// or registers anew for those taken over: leave that out of the state that it saves, lest they
     /// count twice.
@@ -285,6 +286,7 @@ where
             let id = item.id;
             match taken_over(item) {
                 Ok((mut conn, state)) => {
+                    Make::Service::take_in(&mut conn);
                     let mut service = self.make_service.make_service(&mut conn);
                     if let Some(state) = state {
                         service.resume(state);

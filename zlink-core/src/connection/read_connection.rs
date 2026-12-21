@@ -37,6 +37,10 @@ type RecvResult<T> = T;
 /// [`ReadConnection::receive_call`] and [`ReadConnection::receive_reply`]): each receive after it
 /// fails with [`Error::ProtocolViolation`], and the connection has to be dropped.
 ///
+/// A connection receives no file descriptors unless it's set to (see
+/// `ReadConnection::set_receive_fds`), or the call whose reply it receives expects them (see
+/// `Call::return_fds`), `std` only.
+///
 /// # Cancel safety
 ///
 /// All async methods of this type are cancel safe unless explicitly stated otherwise in its
@@ -63,6 +67,9 @@ pub struct ReadConnection<Read: ReadHalf> {
     pub(super) fd_recvs: usize,
     #[cfg(all(feature = "std", target_os = "linux"))]
     received_credentials: Option<std::sync::Arc<PassedCredentials>>,
+    // Whether the messages received come with the file descriptors that the peer sent with them.
+    #[cfg(feature = "std")]
+    receive_fds: bool,
     // Whether a message that broke the protocol was received, after which none is.
     broken: bool,
 }
@@ -83,6 +90,8 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             fd_recvs: 0,
             #[cfg(all(feature = "std", target_os = "linux"))]
             received_credentials: None,
+            #[cfg(feature = "std")]
+            receive_fds: false,
             broken: false,
         }
     }
@@ -91,6 +100,36 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     #[inline]
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    /// Set whether the messages received come with the file descriptors that the peer sent with
+    /// them, which they don't by default.
+    ///
+    /// The Varlink specification has services receive file descriptors only if they implement an
+    /// interface that makes use of them, and clients only for the methods that return them. A
+    /// connection that doesn't receive them reads from the socket without room for them, so that
+    /// they're closed before they reach the process, as far as the socket can tell (see
+    /// [`ReadHalf::read_without_fds`]), and closes any that come all the same. A server sets its
+    /// connections to receive them if its service does (see `Service::RECEIVES_FDS`), and a
+    /// client receives those of the replies to a call that returns them (see
+    /// [`Call::return_fds`]), whatever this is set to. Set this for a connection whose receives
+    /// can't tell which call a reply is to, such as [`ReadConnection::receive_reply`], or that
+    /// receives method calls that take file descriptors without a server.
+    ///
+    /// This doesn't change whether the peer can send file descriptors over the socket (see
+    /// [`ReadHalf::set_pass_fds`]).
+    ///
+    /// [`ReadHalf::set_pass_fds`]: super::socket::ReadHalf::set_pass_fds
+    #[cfg(feature = "std")]
+    pub fn set_receive_fds(&mut self, receive: bool) {
+        self.receive_fds = receive;
+    }
+
+    /// Whether the messages received come with the file descriptors that the peer sent with them
+    /// (see [`ReadConnection::set_receive_fds`]).
+    #[cfg(feature = "std")]
+    pub fn receives_fds(&self) -> bool {
+        self.receive_fds
     }
 
     /// Receives a method call reply.
@@ -128,7 +167,8 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// Only the replies to a call that set `more` may continue (see [`Call::more`]), which this
     /// method can't tell, unlike [`Connection::call_method`] and [`Chain::send`].
     ///
-    /// Returns the reply and any file descriptors received (std only).
+    /// Returns the reply and the file descriptors that came with it (std only), if the connection
+    /// receives them (see `ReadConnection::set_receive_fds`).
     ///
     /// [`Error::VarlinkService`]: crate::Error::VarlinkService
     /// [`Error::UnknownErrorReply`]: crate::Error::UnknownErrorReply
@@ -141,16 +181,22 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         ReplyParams: Deserialize<'r> + Debug,
         ReplyError: Deserialize<'r> + Debug,
     {
-        self.receive_reply_to(true).await
+        self.receive_reply_to(
+            true,
+            #[cfg(feature = "std")]
+            ExpectedFds::NONE,
+        )
+        .await
     }
 
-    /// Receives the reply to a call, which set `more` or not.
+    /// Receives the reply to a call, which set `more` or not, and which expects `fds`.
     ///
     /// A reply that continues breaks the protocol where the call didn't set `more`, as the replies
     /// after it would be taken for those to the next calls.
     pub(super) async fn receive_reply_to<'r, ReplyParams, ReplyError>(
         &'r mut self,
         more: bool,
+        #[cfg(feature = "std")] fds: ExpectedFds,
     ) -> Result<RecvResult<reply::Result<ReplyParams, ReplyError>>>
     where
         ReplyParams: Deserialize<'r> + Debug,
@@ -174,40 +220,46 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             _ => Ok(()),
         };
 
-        self.read_message(|reply: serde_json::Result<Received<ReplyParams>>, json| {
-            let error = match reply {
-                Ok(reply) => match reply.error {
-                    Some(error) => error,
-                    None => {
-                        check_continues(reply.continues)?;
-                        let reply = Reply::new(reply.parameters).set_continues(reply.continues);
+        self.read_message(
+            #[cfg(feature = "std")]
+            fds,
+            |reply: serde_json::Result<Received<ReplyParams>>, json| {
+                let error = match reply {
+                    Ok(reply) => match reply.error {
+                        Some(error) => error,
+                        None => {
+                            check_continues(reply.continues)?;
+                            let reply = Reply::new(reply.parameters).set_continues(reply.continues);
 
-                        return Ok(Ok(reply));
+                            return Ok(Ok(reply));
+                        }
+                    },
+                    Err(e) => match serde_json::from_str::<Received<IgnoredAny>>(json) {
+                        Ok(Received {
+                            error: Some(error), ..
+                        }) => error,
+                        // The parameters aren't of the type they're received as.
+                        Ok(Received { continues, .. }) => {
+                            check_continues(continues)?;
+
+                            return Err(Fault::Message(e.into()));
+                        }
+                        // A malformed reply, so `e` tells what's wrong with it.
+                        Err(_) => return Err(Fault::Protocol(e.into())),
+                    },
+                };
+
+                match serde_json::from_str(json) {
+                    // Varlink service interface error need to be returned as the top-level error.
+                    Ok(KnownError::Varlink(e)) => {
+                        Err(crate::Error::VarlinkService(e.into()).into())
                     }
-                },
-                Err(e) => match serde_json::from_str::<Received<IgnoredAny>>(json) {
-                    Ok(Received {
-                        error: Some(error), ..
-                    }) => error,
-                    // The parameters aren't of the type they're received as.
-                    Ok(Received { continues, .. }) => {
-                        check_continues(continues)?;
-
-                        return Err(Fault::Message(e.into()));
-                    }
-                    // A malformed reply, so `e` tells what's wrong with it.
-                    Err(_) => return Err(Fault::Protocol(e.into())),
-                },
-            };
-
-            match serde_json::from_str(json) {
-                // Varlink service interface error need to be returned as the top-level error.
-                Ok(KnownError::Varlink(e)) => Err(crate::Error::VarlinkService(e.into()).into()),
-                Ok(KnownError::Error(e)) => Ok(Err(e)),
-                // So do the errors that the client doesn't know.
-                Err(_) => Err(crate::Error::UnknownErrorReply(error).into()),
-            }
-        })
+                    Ok(KnownError::Error(e)) => Ok(Err(e)),
+                    // So do the errors that the client doesn't know.
+                    Err(_) => Err(crate::Error::UnknownErrorReply(error).into()),
+                }
+            },
+        )
         .await
     }
 
@@ -228,20 +280,25 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// recommends. A call that doesn't fit `Method`, e.g. one of a method that it doesn't have,
     /// breaks no protocol, so the calls after it are still received.
     ///
-    /// Returns the call and any file descriptors received (std only).
+    /// Returns the call and the file descriptors that came with it (std only), if the connection
+    /// receives them (see `ReadConnection::set_receive_fds`).
     pub async fn receive_call<'m, Method>(&'m mut self) -> Result<RecvResult<Call<Method>>>
     where
         Method: Deserialize<'m> + Debug,
     {
-        self.read_message(|call, json| match call {
-            Ok(call) => Ok(call),
-            // A malformed call, as it isn't even one of any method and parameters, so `e` tells
-            // what's wrong with it.
-            Err(e) if serde_json::from_str::<Call<IgnoredAny>>(json).is_err() => {
-                Err(Fault::Protocol(e.into()))
-            }
-            Err(e) => Err(Fault::Message(e.into())),
-        })
+        self.read_message(
+            #[cfg(feature = "std")]
+            ExpectedFds::NONE,
+            |call, json| match call {
+                Ok(call) => Ok(call),
+                // A malformed call, as it isn't even one of any method and parameters, so `e` tells
+                // what's wrong with it.
+                Err(e) if serde_json::from_str::<Call<IgnoredAny>>(json).is_err() => {
+                    Err(Fault::Protocol(e.into()))
+                }
+                Err(e) => Err(Fault::Message(e.into())),
+            },
+        )
         .await
     }
 
@@ -254,16 +311,34 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     where
         Method: Deserialize<'m> + Debug,
     {
-        self.read_message(|call, json| Ok(Incoming::new(call, json)?))
-            .await
+        self.read_message(
+            #[cfg(feature = "std")]
+            ExpectedFds::NONE,
+            |call, json| Ok(Incoming::new(call, json)?),
+        )
+        .await
     }
 
     /// Make sure a complete message is buffered, reading from the socket until one is.
     ///
     /// Dropping the future loses nothing that was read, which stays buffered for the next receive.
+    #[cfg(feature = "server")]
     pub(crate) async fn fill(&mut self) -> Result<()> {
+        self.fill_for(
+            #[cfg(feature = "std")]
+            ExpectedFds::NONE,
+        )
+        .await
+    }
+
+    // Makes sure a complete message is buffered, as `fill` does, for a receive that expects `fds`.
+    async fn fill_for(&mut self, #[cfg(feature = "std")] fds: ExpectedFds) -> Result<()> {
         if self.msg_pos == self.msgs_end {
-            self.read_from_socket().await?;
+            self.read_from_socket(
+                #[cfg(feature = "std")]
+                fds,
+            )
+            .await?;
         }
 
         Ok(())
@@ -274,21 +349,37 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     // `f` is passed the result of deserializing the message as `M`, along with the message to
     // deserialize it again as needed, e.g. as another type when it isn't an `M`. The connection
     // receives nothing after a message that isn't valid UTF-8, or that `f` finds to break the
-    // protocol.
+    // protocol. The message comes with its file descriptors if the connection receives them or
+    // `expected` has it expect them, and without them otherwise, which are closed then.
     async fn read_message<'m, M, T>(
         &'m mut self,
+        #[cfg(feature = "std")] expected: ExpectedFds,
         f: impl FnOnce(serde_json::Result<M>, &'m str) -> core::result::Result<T, Fault>,
     ) -> Result<RecvResult<T>>
     where
         M: Deserialize<'m> + Debug,
     {
         self.fail_if_broken()?;
-        self.fill().await?;
+        self.fill_for(
+            #[cfg(feature = "std")]
+            expected,
+        )
+        .await?;
 
         let start = self.msg_pos;
         let null_index = self.null_index_from(start);
         #[cfg(feature = "std")]
-        let fds = take_fds(&mut self.pending_fds, start..=null_index);
+        let mut fds = take_fds(&mut self.pending_fds, start..=null_index);
+        #[cfg(feature = "std")]
+        if !fds.is_empty() && !self.receive_fds && !expected.message {
+            // A read made room for them, for another message.
+            debug!(
+                "connection {}: closing the {} file descriptors of a message that expects none",
+                self.id,
+                fds.len()
+            );
+            fds.clear();
+        }
         self.msg_pos = null_index + 1;
         if self.msg_pos == self.read_pos {
             // Everything read was received, so the buffer can be reused from its start.
@@ -348,8 +439,12 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             .map_or(self.msgs_end - 1, |i| pos + i)
     }
 
-    // Reads from the socket until at least one complete message is buffered.
-    async fn read_from_socket(&mut self) -> Result<()> {
+    // Reads from the socket until at least one complete message is buffered, with room for file
+    // descriptors if the connection receives them or `expected` has the receive expect them.
+    async fn read_from_socket(
+        &mut self,
+        #[cfg(feature = "std")] expected: ExpectedFds,
+    ) -> Result<()> {
         if self.msg_pos > 0 {
             // Move the start of the next message to the start of the buffer, making room for the
             // rest of it.
@@ -371,7 +466,15 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             }
 
             let read_start = self.read_pos;
-            let result = self.socket.read(&mut self.buffer[read_start..]).await?;
+            let buf = &mut self.buffer[read_start..];
+            #[cfg(feature = "std")]
+            let result = if self.receive_fds || expected.message || expected.later {
+                self.socket.read(buf).await?
+            } else {
+                self.socket.read_without_fds(buf).await?
+            };
+            #[cfg(not(feature = "std"))]
+            let result = self.socket.read(buf).await?;
             #[cfg(all(feature = "std", target_os = "linux"))]
             let mut result = result;
 
@@ -558,6 +661,38 @@ impl From<crate::Error> for Fault {
 impl From<serde_json::Error> for Fault {
     fn from(e: serde_json::Error) -> Self {
         Fault::Message(e.into())
+    }
+}
+
+/// The file descriptors that a receive expects, beyond those of a connection that receives them
+/// all (see [`ReadConnection::set_receive_fds`]).
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExpectedFds {
+    /// The message received can come with file descriptors, which it then comes with.
+    pub(super) message: bool,
+    /// What the peer sends after the message can come with file descriptors, which the connection
+    /// then keeps for it, such as the data of the protocol that a call's reply upgrades the
+    /// connection to, or the replies to the next calls of a chain.
+    pub(super) later: bool,
+}
+
+#[cfg(feature = "std")]
+impl ExpectedFds {
+    /// Expecting no file descriptors.
+    pub(super) const NONE: Self = Self {
+        message: false,
+        later: false,
+    };
+
+    /// What the receive of the reply to `call` expects: the file descriptors of the reply if the
+    /// method returns some, and those of the protocol that follows if the call asks for an upgrade,
+    /// as the reply and the data of that protocol may come in the same read.
+    pub(super) fn of<Method>(call: &Call<Method>) -> Self {
+        Self {
+            message: call.return_fds(),
+            later: call.upgrade(),
+        }
     }
 }
 

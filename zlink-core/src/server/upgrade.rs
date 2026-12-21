@@ -24,8 +24,21 @@ use crate::{
 /// `()` closes the connection: a service that doesn't support upgrades has no other protocol to
 /// speak. Such a service should refuse the calls asking for an upgrade with an error reply instead.
 ///
+/// # File descriptors
+///
+/// The socket of the upgraded connection stays as the server set it for the service: it passes
+/// file descriptors if the service receives them (see `Service::RECEIVES_FDS`), and refuses them
+/// otherwise, where the kernel can. So the new protocol of a service that receives them gets those
+/// that its peer sends with no further step, and reads them with [`ReadHalf::read`]. On a socket
+/// that refuses them, a protocol that takes file descriptors has the socket pass them, through
+/// `ReadHalf::set_pass_fds` on its read half, before its peer sends any. The Varlink specification
+/// puts the new protocol under the same opt-in rules for file descriptors as Varlink itself (see
+/// the [`connection`] module documentation).
+///
 /// [`Call::upgrade`]: crate::Call::upgrade
 /// [`MethodReply::Upgrade`]: super::service::MethodReply::Upgrade
+/// [`connection`]: crate::connection
+/// [`ReadHalf::read`]: crate::connection::socket::ReadHalf::read
 pub trait TakeOver<Sock>
 where
     Sock: Socket,
@@ -56,7 +69,8 @@ where
 /// that came with the reply (see [`TakeOver`]). The client doesn't have to wait for that reply
 /// before it starts sending the data of the new protocol, so the server may have read some of that
 /// data along with the method call that asked for the upgrade. The read half of this socket returns
-/// that data first (see [`Rewind`]).
+/// that data first (see [`Rewind`]), along with the file descriptors that came with it if the
+/// service receives them (see [`TakeOver`]).
 #[derive(Debug)]
 pub struct Upgraded<Sock>
 where

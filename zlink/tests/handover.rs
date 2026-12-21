@@ -174,6 +174,9 @@ async fn a_connection_that_broke_the_protocol_doesnt_go_over() {
 async fn a_reply_cut_off_by_the_stop_goes_on_in_the_next_instance() {
     let (server_end, client_end) = StdUnixStream::pair().unwrap();
     let mut client = Connection::new(Stream::try_from(client_end).unwrap());
+    // The reply comes with a file descriptor, which a receive that can't tell its call gets only
+    // from a connection that receives them.
+    client.read_mut().set_receive_fds(true);
     client
         .send_call(&Call::new(Methods::Large), Vec::new())
         .await
@@ -619,6 +622,38 @@ async fn sessions_go_on_if_a_maker_that_replaces_unsaved_reads_its_null() {
     let (stopped, calls) = tokio::join!(server.run_until(shared.stop.raised()), calls);
     assert_eq!(calls, Calls { calls: 3, total: 1 });
     assert_eq!(stopped.unwrap().connections.len(), 1);
+}
+
+/// A `MultiServer` sets each connection that it takes over up before it makes the service of the
+/// connection, as it does one that it accepts: the connection of a service that takes file
+/// descriptors receives them by then.
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn sessions_taken_over_are_set_up_before_their_services_are_made() {
+    let manager = Manager::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (server_end, _client_end) = StdUnixStream::pair().unwrap();
+    // The hand-over ends with its scope, so that only the store keeps the socket open.
+    {
+        let conn = Connection::new(Stream::try_from(server_end).unwrap());
+        let handovers = [conn.hand_over().unwrap()];
+        store(&manager)
+            .hand_over(&[][..], (0..).zip(&handovers))
+            .unwrap();
+    }
+
+    let receives_fds = Rc::new(Cell::new(None));
+    let make_service = {
+        let receives_fds = receives_fds.clone();
+        Unsaved(move |conn: &mut Connection<Stream>| {
+            receives_fds.set(Some(conn.read().receives_fds()));
+
+            CounterService(Counter::new(0, Rc::default()))
+        })
+    };
+    let _server =
+        MultiServer::from_make_service(bind(dir.path().join("next")).unwrap(), make_service)
+            .take_over(taken_over(&manager));
+    assert_eq!(receives_fds.get(), Some(true));
 }
 
 /// A connection on a local zruntime runtime is taken over on the local runtime of the thread that

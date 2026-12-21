@@ -2,9 +2,9 @@
 
 mod reply_stream;
 
-#[cfg(feature = "std")]
-use crate::Fd;
 use crate::{Call, Connection, Result, connection::Socket};
+#[cfg(feature = "std")]
+use crate::{Fd, connection::ExpectedFds};
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use futures_util::stream::Stream;
@@ -26,8 +26,8 @@ pub struct Chain<'c, S: Socket> {
     pub(super) connection: &'c mut Connection<S>,
     pub(super) call_count: usize,
     pub(super) reply_count: usize,
-    // The indices of the calls that set `more`, among those that get replies.
-    more_calls: Vec<usize>,
+    // The calls that get replies of their own kind.
+    calls: Calls,
 }
 
 impl<'c, S> Chain<'c, S>
@@ -53,7 +53,7 @@ where
             connection,
             call_count: 0,
             reply_count: 0,
-            more_calls: Vec::new(),
+            calls: Calls::default(),
         };
         chain.count(call);
 
@@ -103,7 +103,9 @@ where
     /// This will flush all enqueued calls in a single write operation and then return a stream
     /// that allows reading the replies.
     ///
-    /// In std mode, each reply includes any file descriptors received.
+    /// In std mode, each reply includes the file descriptors that came with it, if its call returns
+    /// them (see `Call::return_fds`) or the connection receives them (see
+    /// `ReadConnection::set_receive_fds`).
     ///
     /// Only the replies to a call that set `more` may continue (see [`Call::more`]). Any other
     /// reply that continues breaks the Varlink protocol, as the replies after it would be taken for
@@ -137,7 +139,7 @@ where
         Ok(reply_stream::new(
             self.connection.read_mut(),
             self.reply_count,
-            self.more_calls,
+            self.calls,
         ))
     }
 
@@ -165,11 +167,56 @@ where
     fn count<Method>(&mut self, call: &Call<Method>) {
         if !call.oneway() {
             if call.more() {
-                self.more_calls.push(self.reply_count);
+                self.calls.more_calls.push(self.reply_count);
+            }
+            #[cfg(feature = "std")]
+            if call.return_fds() {
+                self.calls.fds_calls.push(self.reply_count);
+            }
+            #[cfg(feature = "std")]
+            if call.upgrade() {
+                self.calls.last_upgrade = Some(self.reply_count);
             }
             self.reply_count += 1;
         }
         self.call_count += 1;
+    }
+}
+
+/// The calls of a chain that get replies of their own kind, by their indices among those that get
+/// replies.
+#[derive(Debug, Default)]
+struct Calls {
+    /// The calls that set `more`.
+    more_calls: Vec<usize>,
+    /// The calls whose replies come with file descriptors (see [`Call::return_fds`]).
+    #[cfg(feature = "std")]
+    fds_calls: Vec<usize>,
+    /// The last call that asks for an upgrade (see [`Call::upgrade`]), after whose reply the peer
+    /// can send file descriptors.
+    #[cfg(feature = "std")]
+    last_upgrade: Option<usize>,
+}
+
+#[cfg(feature = "std")]
+impl Calls {
+    /// The file descriptors that the receive of the replies to the call at `index` expects: those
+    /// of its replies, and those that come after them, up to the replies to the last call whose
+    /// replies, or what follows them, can come with some.
+    ///
+    /// A read can return the replies to the calls after the one that it's made for, and what
+    /// follows the reply to a call that asks for an upgrade, which belongs to the protocol that the
+    /// call upgrades the connection to, so the reads make room for file descriptors up to the
+    /// replies to the last call in `fds_calls` or to the call at `last_upgrade`, and not after
+    /// them.
+    fn expected_fds(&self, index: usize) -> ExpectedFds {
+        let before_last_fds = self.fds_calls.last().is_some_and(|last| index < *last);
+        let up_to_last_upgrade = self.last_upgrade.is_some_and(|last| index <= last);
+
+        ExpectedFds {
+            message: self.fds_calls.binary_search(&index).is_ok(),
+            later: before_last_fds || up_to_last_upgrade,
+        }
     }
 }
 

@@ -1043,8 +1043,8 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// confirms the upgrade.
 ///
 /// File descriptors that arrive along with the reply are returned by the method if it's also marked
-/// with `#[zlink(return_fds)]`. The ones that arrive after the reply are returned by that read
-/// half, along with the data they arrived with.
+/// with `#[zlink(return_fds)]`, and closed otherwise. The ones that arrive after the reply are
+/// returned by that read half, along with the data they arrived with.
 ///
 /// Upgrade methods cannot be combined with `#[zlink(more)]` since a single reply confirms an
 /// upgrade, nor with `#[zlink(oneway)]` since an upgrade needs a reply. They don't get a `chain_`
@@ -1117,6 +1117,9 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// both the method result and the received file descriptors - or `Result<(ReplyType,
 /// Vec<OwnedFd>)>` for a method that cannot fail. The FDs are available regardless of whether the
 /// method succeeded or failed, unless it failed with the outer error.
+///
+/// As the Varlink specification has it, the connection receives file descriptors only for the
+/// methods marked so: those that come with the replies to the other methods are closed.
 ///
 /// ## Example: File Descriptor Passing
 ///
@@ -1784,6 +1787,11 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// }
 /// ```
 ///
+/// As the Varlink specification has it, a service receives file descriptors only if one of its
+/// interfaces has a method that takes them (see `Service::RECEIVES_FDS`): the server of any other
+/// service has its connections read without them, and their sockets refuse them where the kernel
+/// can.
+///
 /// # Streaming Methods
 ///
 /// Methods that send multiple replies (the Varlink `more` flag) are marked with `#[zlink(more)]`.
@@ -1938,6 +1946,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   takes the connection over. Do the checks that the upgrade depends on, e.g. of the credentials
 ///   of the peer, in the upgrade method instead, using a `#[zlink(peer_info)]` parameter, and
 ///   return an error to refuse the upgrade.
+/// * The socket of the upgraded connection refuses file descriptors where the kernel can, unless
+///   the service receives them. A protocol that takes them has it pass them first, through
+///   `set_pass_fds` on its read half (see the documentation of `TakeOver`).
 ///
 /// ```rust
 /// use serde::Serialize;
@@ -2426,6 +2437,12 @@ pub fn service(
 /// zlink::zruntime::block_on(zlink::Server::new(listener, home).run())?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// # File Descriptors
+///
+/// The service receives the file descriptors that calls come with if one of its interfaces does,
+/// such as one with a method that takes them (see `Service::RECEIVES_FDS`). Otherwise, its server
+/// has the connections read without them, and their sockets refuse them where the kernel can.
 ///
 /// # Introspection
 ///

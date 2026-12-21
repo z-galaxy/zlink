@@ -275,6 +275,14 @@ pub(super) fn generate_trait_impls(
     let handle_fds_param = quote! { __zlink_fds: ::std::vec::Vec<::std::os::fd::OwnedFd>, };
     #[cfg(not(feature = "std"))]
     let handle_fds_param = quote! {};
+    // The calls come with file descriptors only if a method takes them (std only).
+    #[cfg(feature = "std")]
+    let receives_fds = methods_info
+        .iter()
+        .any(MethodInfo::has_fds_param)
+        .then(|| quote! { const RECEIVES_FDS: bool = true; });
+    #[cfg(not(feature = "std"))]
+    let receives_fds: Option<TokenStream> = None;
 
     // Suppress the unused warning of the peer info where no method uses it.
     let peer_info_suppression = if methods_info.iter().any(|m| m.has_peer_info_param()) {
@@ -320,6 +328,8 @@ pub(super) fn generate_trait_impls(
                     #state_ty: 'ser;
                 type Upgrade = #upgrade_type;
 
+                #receives_fds
+
                 async fn handle<'__zlink_ser>(
                     &'__zlink_ser mut self,
                     __zlink_state: &'__zlink_ser mut #state_ty,
@@ -355,6 +365,8 @@ pub(super) fn generate_trait_impls(
                 type ReplyStreamError = #reply_stream_error_ty;
                 type ReplyError<'ser> = #error_type where Self: 'ser;
                 type Upgrade = #upgrade_type;
+
+                #receives_fds
 
                 async fn handle<'__zlink_ser>(
                     &'__zlink_ser mut self,

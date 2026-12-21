@@ -91,6 +91,10 @@ impl MockSocket {
                 pos_in_msg: 0,
                 #[cfg(feature = "std")]
                 fds,
+                #[cfg(feature = "std")]
+                reads: 0,
+                #[cfg(feature = "std")]
+                reads_without_fds: Vec::new(),
             },
             write: MockWriteHalf::new(),
         }
@@ -135,6 +139,10 @@ pub struct MockReadHalf {
     pos_in_msg: usize,
     #[cfg(feature = "std")]
     fds: Vec<Vec<OwnedFd>>,
+    #[cfg(feature = "std")]
+    reads: usize,
+    #[cfg(feature = "std")]
+    reads_without_fds: Vec<usize>,
 }
 
 impl MockReadHalf {
@@ -148,11 +156,19 @@ impl MockReadHalf {
     pub fn fds_consumed(&self) -> usize {
         self.msg_index
     }
+
+    /// The indices of the reads made without room for file descriptors, which closed those that
+    /// came along, counting from 0 (std only, see [`ReadHalf::read_without_fds`]).
+    #[cfg(feature = "std")]
+    pub fn reads_without_fds(&self) -> &[usize] {
+        &self.reads_without_fds
+    }
 }
 
 impl ReadHalf for MockReadHalf {
     #[cfg(feature = "std")]
     async fn read(&mut self, buf: &mut [u8]) -> crate::Result<ReadResult> {
+        self.reads += 1;
         // No more messages - EOF.
         if self.msg_index >= self.messages.len() {
             return Ok(ReadResult::new(0));
@@ -179,6 +195,15 @@ impl ReadHalf for MockReadHalf {
         };
 
         Ok(ReadResult::new(to_read).set_fds(fds))
+    }
+
+    #[cfg(feature = "std")]
+    async fn read_without_fds(&mut self, buf: &mut [u8]) -> crate::Result<ReadResult> {
+        self.reads_without_fds.push(self.reads);
+        let mut result = self.read(buf).await?;
+        let _ = result.take_fds();
+
+        Ok(result)
     }
 
     #[cfg(not(feature = "std"))]

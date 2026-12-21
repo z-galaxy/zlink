@@ -268,6 +268,7 @@ mod tests {
 
         let (_, mut write_a) = conn_a.split();
         let (mut read_b, _) = conn_b.split();
+        read_b.set_receive_fds(true);
 
         // Send 3 FDs one at a time, closing the sender's copy after each sendmsg.
         for name in ["alpha", "beta", "gamma"] {

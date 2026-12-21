@@ -1,8 +1,11 @@
-//! File descriptors passed over Unix sockets, for the tests of the sockets of the runtime crates.
+//! File descriptors passed over Unix sockets, for the tests of zlink and of its runtime crates.
 
 use std::{
     io::{self, Read},
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
 };
 
 /// Send `ping` over `socket` along with one end of a pair of sockets, and return the other end.
@@ -42,6 +45,13 @@ pub fn check_refused<T>(sent: io::Result<T>) {
         Err(e) => panic!("failed to send a file descriptor: {e}"),
         Ok(_) => assert!(!can_refuse_fds(), "a refused file descriptor went through"),
     }
+}
+
+/// A file descriptor to pass: one end of a pair of sockets, whose other end is closed.
+pub fn fd() -> OwnedFd {
+    let (fd, _) = UnixStream::pair().unwrap();
+
+    fd.into()
 }
 
 /// Whether a socket can refuse the file descriptors that its peer sends, which takes the

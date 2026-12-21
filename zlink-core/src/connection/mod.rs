@@ -38,29 +38,39 @@
 //!
 //! # File descriptor passing
 //!
-//! Over Unix domain sockets, messages can carry file descriptors (with the `std` feature). This is
-//! not part of the Varlink protocol but a feature of the transport: the file descriptors travel out
-//! of band, as `SCM_RIGHTS` ancillary data alongside the bytes of the message. Sockets declare
-//! whether they support this through [`Socket::CAN_TRANSFER_FDS`]. The methods sending messages
-//! take the file descriptors to pass along, and the ones receiving messages return the file
-//! descriptors that came with them. The file descriptors to send can be owned, shared or borrowed
-//! (see [`Fd`]).
+//! Over Unix domain sockets, messages can carry file descriptors (with the `std` feature), which
+//! travel out of band, as `SCM_RIGHTS` ancillary data alongside the bytes of the message. Sockets
+//! declare whether they support this through [`Socket::CAN_TRANSFER_FDS`]. The methods sending
+//! messages take the file descriptors to pass along, and the ones receiving messages return the
+//! file descriptors that came with them. The file descriptors to send can be owned, shared or
+//! borrowed (see [`Fd`]).
 //!
-//! The Varlink specification doesn't cover file descriptor passing, so zlink follows the convention
-//! systemd's `sd-varlink` established, and interoperates with it. The convention is the model D-Bus
-//! has used to pass file descriptors for more than a decade:
+//! Varlink recommends sending data in-band when feasible, since file descriptors don't cross the
+//! other transports that Varlink can be carried over. Interfaces may pass file descriptors when
+//! sending the data in-band would be impossible, unreasonably inefficient or insecure, such as to
+//! transfer large amounts of data through a pipe or a memory file. The Varlink specification sets
+//! the rules for passing them, those that systemd's `sd-varlink` established. zlink follows them,
+//! and so interoperates with `sd-varlink`. They're the model D-Bus has used to pass file
+//! descriptors for more than a decade:
 //!
 //! * The file descriptors of a message are sent along with its first byte, and the file descriptors
 //!   received belong to the message whose first byte came with them.
 //! * The peers don't negotiate the capability. Whether a method call or reply comes with file
 //!   descriptors, and what they are, is part of the interface. Since the Varlink IDL has no type
-//!   for file descriptors, parameters typically refer to them by their index in the list of file
-//!   descriptors of the message.
-//! * The receiver has to accept the file descriptors. Since Linux 6.16, a socket can refuse them by
-//!   turning off the `SO_PASSRIGHTS` socket option (on by default), which makes sending file
-//!   descriptors to it fail with `EPERM`. A peer can also choose to not receive them, in which case
-//!   they are dropped. `sd-varlink`, for example, only receives them on connections set up to
-//!   accept file descriptors. zlink always receives them and leaves `SO_PASSRIGHTS` on.
+//!   for file descriptors, parameters refer to them by their index in the list of file descriptors
+//!   of the message.
+//! * Receiving file descriptors is opt-in, so that a peer can't make another take in file
+//!   descriptors that it never asked for. A connection receives none unless it's set to (see
+//!   `ReadConnection::set_receive_fds`) or the call whose reply it receives returns some (see
+//!   `Call::return_fds`): it reads from the socket without room for them, so that they're closed
+//!   before they reach the process, as far as the socket can tell, and closes those that reach it
+//!   all the same. A server has the connections of its service receive them only if the service
+//!   takes some (see `Service::RECEIVES_FDS`), and has its listener and their sockets refuse them
+//!   otherwise, where the kernel can: since Linux 6.16, a socket can turn its `SO_PASSRIGHTS`
+//!   option off, which makes sending file descriptors to it fail with `EPERM` (see
+//!   `ReadHalf::set_pass_fds`). The socket of a connection upgraded to another protocol stays as
+//!   the server set it (see `TakeOver`). Clients leave their sockets as they are, as whether a
+//!   client expects file descriptors changes from call to call.
 //! * A message gets all of its file descriptors or none. Linux drops them from the first that the
 //!   receiving process can't take, such as when it has as many open as its limit (`RLIMIT_NOFILE`)
 //!   allows or when a security module refuses it one, and hands out the message all the same. zlink
@@ -93,6 +103,8 @@ mod read_connection;
 pub use credentials::Credentials;
 #[cfg(feature = "std")]
 pub use credentials::PassedCredentials;
+#[cfg(feature = "std")]
+use read_connection::ExpectedFds;
 pub use read_connection::ReadConnection;
 mod rewind;
 pub use rewind::Rewind;
@@ -287,7 +299,13 @@ where
         #[cfg(not(feature = "std"))]
         self.send_call(call).await?;
 
-        self.read.receive_reply_to(call.more()).await
+        self.read
+            .receive_reply_to(
+                call.more(),
+                #[cfg(feature = "std")]
+                ExpectedFds::of(call),
+            )
+            .await
     }
 
     /// Receive a method call over the socket.

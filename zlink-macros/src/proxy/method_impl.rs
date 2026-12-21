@@ -444,12 +444,13 @@ fn generate_streaming_method(
     let call_args = quote! { &call, #fds_init };
     #[cfg(not(feature = "std"))]
     let call_args = quote! { &call };
+    let set_return_fds = set_return_fds(return_fds);
 
     // The call is sent as a chain of one, so that its replies come in the stream that
     // `Chain::send` returns.
     let send_and_receive = quote! {
         #method_call_setup
-        let call = #crate_path::Call::new(method_call).set_more(true);
+        let call = #crate_path::Call::new(method_call).set_more(true)#set_return_fds;
         let stream = self
             .chain_call(#call_args)?
             .send::<#reply_params, #reply_error>()
@@ -577,10 +578,11 @@ fn generate_regular_method(
     } else {
         quote! {}
     };
+    let set_return_fds = set_return_fds(return_fds);
 
     let implementation = quote! {
         #method_call_setup
-        let call = #crate_path::Call::new(method_call)#set_upgrade;
+        let call = #crate_path::Call::new(method_call) #set_upgrade #set_return_fds;
         #receive_result self
             .call_method::<_, #reply_params, #reply_error>(#call_method_args)
             .await?;
@@ -591,6 +593,19 @@ fn generate_regular_method(
     };
 
     (return_type, implementation)
+}
+
+/// The setter of the call of a method that returns file descriptors, which has the connection
+/// receive those of its replies (see `Call::return_fds`). Without `std`, no method returns any.
+fn set_return_fds(return_fds: bool) -> TokenStream {
+    #[cfg(feature = "std")]
+    if return_fds {
+        return quote! { .set_return_fds(true) };
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = return_fds;
+
+    quote! {}
 }
 
 /// The type of the result of a call as the method returns it, and the error type to receive the

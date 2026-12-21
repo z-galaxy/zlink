@@ -108,6 +108,13 @@ where
     /// but not received is received first, and what was enqueued but not written goes ahead of
     /// what is sent next, or flushed.
     ///
+    /// The connection receives no file descriptors, whatever the one that was handed over was set
+    /// to. Where it's used directly, set it to receive them (see
+    /// [`ReadConnection::set_receive_fds`]) before it receives messages that come with some, those
+    /// that were read but not received included, as their file descriptors are closed otherwise.
+    /// `Server::take_over` and `MultiServer::take_over` set each connection that they take over to
+    /// receive them if its service does (see `Service::RECEIVES_FDS`).
+    ///
     /// The socket becomes an `S` through its `TryFrom` impl, as those of the runtime crates make
     /// one on the runtime of the calling thread: tokio's panics outside of a runtime.
     pub fn take_over(handover: Handover) -> crate::Result<Self>

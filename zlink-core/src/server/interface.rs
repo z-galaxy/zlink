@@ -85,6 +85,16 @@ where
     /// [`Service::Upgrade`]: super::service::Service::Upgrade
     type Upgrade: TakeOver<Sock>;
 
+    /// Whether the interface receives file descriptors, which the calls to its methods can come
+    /// with (`std` only).
+    ///
+    /// A service that is made up of interfaces receives them if any of its interfaces does. See
+    /// [`Service::RECEIVES_FDS`].
+    ///
+    /// [`Service::RECEIVES_FDS`]: super::service::Service::RECEIVES_FDS
+    #[cfg(feature = "std")]
+    const RECEIVES_FDS: bool = false;
+
     /// Handle a call to a method of this interface.
     ///
     /// `state` is what the interfaces of the service share, and `peer_info` is what is known of the

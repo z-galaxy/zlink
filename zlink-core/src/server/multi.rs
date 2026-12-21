@@ -12,7 +12,7 @@ use core::{
 use futures_util::StreamExt;
 
 use super::{
-    NextStep, Replies, handle_call, listener,
+    NextStep, Replies, SetUp, handle_call, listener,
     service::{self, TakeOver, Upgraded},
 };
 use crate::{Connection, connection::Socket};
@@ -80,6 +80,10 @@ where
     /// A closure that's bound to a variable before it's passed needs the type of its argument, as
     /// in `|_conn: &mut _| ...`, for the compiler to infer that it takes a reference of any
     /// lifetime. Without it, the compiler finds no `run` or `run_until` method on the server.
+    ///
+    /// As it runs, the server has its listener and the connections that it serves take file
+    /// descriptors only if the services receive them (see `Service::RECEIVES_FDS`, `std` only),
+    /// and sets each connection up so before it makes the service of the connection.
     ///
     /// [`PeerInfo`]: crate::connection::PeerInfo
     pub fn new(listener: Listener, make_service: Make) -> Self
@@ -180,14 +184,19 @@ where
             connections,
         } = self;
         let mut stop = pin!(stop);
+        Make::Service::set_up_listener(&listener);
         // Each connection that comes with the server first writes what it still has to write, such
         // as the rest of a reply that a server that stopped interrupted.
         let mut slots: Vec<Slot<Listener::Socket, Make::Service, _, _>> = connections
             .into_iter()
-            .map(|(conn, service)| Slot::Writing {
-                conn,
-                service,
-                next: NextStep::Receive,
+            .map(|(mut conn, service)| {
+                Make::Service::take_in(&mut conn);
+
+                Slot::Writing {
+                    conn,
+                    service,
+                    next: NextStep::Receive,
+                }
             })
             .collect();
         let mut stopped = false;
@@ -293,6 +302,7 @@ where
             // What the round accepted is taken care of whether `stop` cut it short or not.
             match accepted {
                 Some(Ok(Some(mut conn))) => {
+                    Make::Service::take_in(&mut conn);
                     let service = make_service.make_service(&mut conn);
                     slots.push(Slot::Reading { conn, service });
                     // The server yields once it has accepted a connection, as it does after a

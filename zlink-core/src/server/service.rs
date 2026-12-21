@@ -122,6 +122,27 @@ where
     /// upgrades can set this to `()`.
     type Upgrade: TakeOver<Sock>;
 
+    /// Whether the service receives file descriptors, which its method calls can come with (`std`
+    /// only).
+    ///
+    /// The Varlink specification has a service receive file descriptors only if it implements an
+    /// interface that makes use of them, so it receives none by default, and has the listening
+    /// socket refuse them. A server sets its listener (see [`Listener::set_pass_fds`]) and each
+    /// connection that it serves (see [`ReadConnection::set_receive_fds`] and
+    /// [`ReadHalf::set_pass_fds`]) to what this says: a service whose methods take none can't be
+    /// made to take in file descriptors that it never asked for. The same goes for the protocol
+    /// that a connection is upgraded to (see [`TakeOver`]).
+    ///
+    /// The `Service` derive macro sets this if any of its interfaces receives them (see
+    /// `Interface::RECEIVES_FDS`), and the `interface` attribute macro if any of its methods takes
+    /// them. A service that wraps another has to set it as the service that it wraps does.
+    ///
+    /// [`Listener::set_pass_fds`]: crate::Listener::set_pass_fds
+    /// [`ReadConnection::set_receive_fds`]: crate::connection::ReadConnection::set_receive_fds
+    /// [`ReadHalf::set_pass_fds`]: crate::connection::socket::ReadHalf::set_pass_fds
+    #[cfg(feature = "std")]
+    const RECEIVES_FDS: bool = false;
+
     /// Handle a method call.
     ///
     /// `peer_info` is what is known of the peer that made the call, such as its credentials. The

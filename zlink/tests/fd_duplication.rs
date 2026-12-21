@@ -29,6 +29,7 @@ async fn failing_to_duplicate_queues_nothing() {
     let mut listener = unix::bind(&path).unwrap();
     let mut client = unix::connect(&path).await.unwrap();
     let mut server = listener.accept().await.unwrap().unwrap();
+    server.read_mut().set_receive_fds(true);
     let file = File::open("/dev/null").unwrap();
 
     // Let the process open only one more file descriptor, so that the first of the two borrowed

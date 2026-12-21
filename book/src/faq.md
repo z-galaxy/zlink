@@ -67,9 +67,11 @@ receive them as `OwnedFd`s (see [the client chapter](client.html#other-method-at
 service chapter](service.html#passing-file-descriptors) and the `fds` parameters throughout the
 low-level API). The ones you send can be owned, borrowed or shared, so you can keep them (see
 [`Fd`]). Note that the Varlink IDL has no file-descriptor type, so the convention is for JSON
-parameters to carry *indexes* into the accompanying descriptor array. This zlink extension
-interoperates with systemd's use of the same convention; it requires `std`. The [`connection`
-module documentation][fd-passing] describes the convention in detail.
+parameters to carry *indexes* into the accompanying descriptor array. The Varlink specification
+sets the rules of that convention, which systemd follows too, and has receiving file descriptors
+opt-in: a service receives them only if one of its methods takes some, and a client only from the
+methods that return some. It requires `std`. The [`connection` module documentation][fd-passing]
+describes the convention in detail.
 
 ## Why doesn't my proxy method get a `chain_` variant?
 

@@ -45,6 +45,12 @@ async fn single_interface() {
     );
 }
 
+#[test]
+fn receives_fds_if_a_method_takes_them() {
+    const { assert!(!<Greeter as Service<MockSocket>>::RECEIVES_FDS) };
+    const { assert!(<FdTaker as Service<MockSocket>>::RECEIVES_FDS) };
+}
+
 #[test_log::test(tokio::test)]
 async fn several_interfaces_in_one_block() {
     let mut service = CaseDistinct;
@@ -184,6 +190,16 @@ impl Greeter {
         Text {
             text: format!("hello {name}"),
         }
+    }
+}
+
+// A service with a method that takes file descriptors.
+struct FdTaker;
+
+#[zlink::service(interface = "org.example.fds")]
+impl FdTaker {
+    async fn take(&self, #[zlink(fds)] fds: Vec<std::os::fd::OwnedFd>) {
+        let _ = fds;
     }
 }
 

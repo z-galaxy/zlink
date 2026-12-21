@@ -51,6 +51,9 @@ where
     Service: service::Service<Listener::Socket>,
 {
     /// Create a new server that serves `service` to incoming connections from `listener`.
+    ///
+    /// As it runs, the server has its listener and the connections that it serves take file
+    /// descriptors only if the service receives them (see `Service::RECEIVES_FDS`, `std` only).
     pub fn new(listener: Listener, service: Service) -> Self {
         Self {
             listener: Some(listener),
@@ -64,7 +67,8 @@ where
     /// These are connections that something else served before, such as a server that stopped
     /// (see [`Server::run_until`]), which may have read method calls off them that it didn't
     /// handle: the server handles those first. Before anything else, it writes what they still have
-    /// to write, such as the rest of a reply that a stopped server interrupted.
+    /// to write, such as the rest of a reply that a stopped server interrupted. It sets them up to
+    /// take file descriptors as the service does, whatever they were set up for before.
     pub fn with_connections<Connections>(mut self, connections: Connections) -> Self
     where
         Connections: IntoIterator<Item = Connection<Listener::Socket>>,
@@ -143,8 +147,10 @@ where
         let mut stop = stop.fuse();
         let mut stopped = false;
         let mut listener = self.listener.take().unwrap();
+        Service::set_up_listener(&listener);
         let mut connections = Vec::with_capacity(self.connections.len());
         for mut conn in core::mem::take(&mut self.connections) {
+            Service::take_in(&mut conn);
             // Once stopped, the server returns the remaining connections as they are.
             if !stopped {
                 match unless_stopped(conn.flush(), &mut stop).await {
@@ -233,7 +239,10 @@ where
                 conn = listener.accept().fuse() => {
                     read_futures.clear();
                     match conn? {
-                        Some(conn) => connections.push(conn),
+                        Some(mut conn) => {
+                            Service::take_in(&mut conn);
+                            connections.push(conn);
+                        }
                         None => listener_closed = true,
                     }
                 },
@@ -414,6 +423,64 @@ where
     /// calls that the server read but didn't handle, and the unwritten part of an interrupted
     /// reply (see [`Server::run_until`]).
     pub connections: Vec<Connection<Listener::Socket>>,
+}
+
+/// How a server sets its listener and the connections that it serves up for a service: their peers
+/// can pass file descriptors only if the service receives them (see `Service::RECEIVES_FDS`, `std`
+/// only).
+trait SetUp<Sock>: service::Service<Sock>
+where
+    Sock: Socket,
+{
+    /// Set `listener` up for the connections of the service.
+    ///
+    /// A listener that fails to refuse file descriptors is no reason not to serve: the connections
+    /// receive none all the same (see [`SetUp::take_in`]).
+    fn set_up_listener<Listener>(listener: &Listener)
+    where
+        Listener: listener::Listener<Socket = Sock>,
+    {
+        #[cfg(feature = "std")]
+        if let Err(e) = listener.set_pass_fds(Self::RECEIVES_FDS) {
+            warn!(
+                "Failed to set whether clients can pass file descriptors to the listener: {:?}",
+                e
+            );
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = listener;
+    }
+
+    /// Set `conn`, which the server takes in to serve with the service, to receive file
+    /// descriptors only if the service does, and its peer to pass them only then, as far as its
+    /// socket can tell.
+    ///
+    /// The server takes in the connections that it accepts and those that it's given, which another
+    /// server or another process may have set otherwise.
+    fn take_in(conn: &mut Connection<Sock>) {
+        #[cfg(feature = "std")]
+        {
+            use crate::connection::socket::ReadHalf;
+
+            conn.read_mut().set_receive_fds(Self::RECEIVES_FDS);
+            if let Err(e) = conn.read().read_half().set_pass_fds(Self::RECEIVES_FDS) {
+                warn!(
+                    "Failed to set whether client {} can pass file descriptors: {:?}",
+                    conn.id(),
+                    e
+                );
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = conn;
+    }
+}
+
+impl<Sock, Service> SetUp<Sock> for Service
+where
+    Sock: Socket,
+    Service: service::Service<Sock>,
+{
 }
 
 /// Handle `call`, which came over `conn`, with `service`, enqueuing its reply, if any, for the

@@ -454,6 +454,11 @@ method marked with `#[zlink(return_fds)]` returns the ones to send along with it
 reply in a tuple. Since the Varlink IDL has no type for file descriptors, the convention is for the
 parameters to refer to them by their index in the list.
 
+Receiving file descriptors is opt-in, as the Varlink specification has it, so that clients can't
+make a service take in file descriptors that it never asked for. A service receives them only if one
+of its methods takes some: the server of any other service reads from its connections without them,
+and has their sockets refuse them, on Linux 6.16 and later.
+
 A method can return file descriptors that it owns, such as a `Vec<OwnedFd>`, which zlink closes once
 it has sent them, or ones that the service keeps, borrowed from the interface or from the service's
 state:
@@ -576,6 +581,12 @@ Some things to note:
   can't refuse the upgrade anymore. Do the checks that the upgrade depends on, e.g. of the peer's
   credentials, in the upgrade method instead, using a `#[zlink(peer_info)]` parameter, and return an
   error to refuse the upgrade.
+* The socket of the upgraded connection stays as the server set it up for the service: it passes
+  file descriptors if a method of the service takes some, and refuses them otherwise, where the
+  kernel can. So the new protocol of such a service gets file descriptors with no further step. On
+  a socket that refuses them, a protocol that takes them has the socket pass them, with
+  `set_pass_fds(true)` on the read half, before the client sends any. The specification puts the
+  new protocol under the same opt-in rules for file descriptors as Varlink itself.
 * The `interface` macro refuses what wouldn't make sense, without calling the method: a call to an
   upgrade method that doesn't ask for an upgrade gets the `ExpectedUpgrade` error that systemd's
   services reply with as well, and a call that asks for an upgrade of any other method gets the
@@ -716,16 +727,18 @@ The `zlink::Service` trait is what a `Server` serves. Its `handle` method receiv
 `Call` and returns a `MethodReply` (single reply, error, stream, or upgrade). An upgrade reply comes
 with a value of the trait's `Upgrade` type, which implements `TakeOver` to take the connection over
 once the reply is sent. You can implement the trait by hand for maximum control — the generated
-introspection then becomes your responsibility — but for nearly all services, the two macros are the
-way to go.
+introspection then becomes your responsibility, and so does `RECEIVES_FDS`, which a service with
+methods that take file descriptors sets to `true`, for its server to have its connections receive
+them — but for nearly all services, the two macros are the way to go.
 
 `service::Interface` is the `Service` trait for a single interface, which also gets the state that
 the interfaces share. The `interface` macro implements it for the type of the `impl` block: it
 generates the call type that the methods deserialize from, the dispatch to the methods, the IDL
 description, and the `Upgrade` type, which it sets to the state that the upgrade methods return, and
-to `()`, which just closes the connection, if there are none. `#[derive(Service)]` implements
-`Service` for the struct that holds the interfaces, by handing every call to the field it is for,
-and answering the calls of `org.varlink.service` itself.
+to `()`, which just closes the connection, if there are none. It also sets `RECEIVES_FDS` if a
+method takes file descriptors. `#[derive(Service)]` implements `Service` for the struct that holds
+the interfaces, by handing every call to the field it is for, and answering the calls of
+`org.varlink.service` itself.
 
 [rustc-100013]: https://github.com/rust-lang/rust/issues/100013
 [`LocalSet`]: https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html

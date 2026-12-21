@@ -138,6 +138,8 @@ where
                     oneway,
                     more,
                     upgrade,
+                    #[cfg(feature = "std")]
+                    return_fds: false,
                 })
             }
         }

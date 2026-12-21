@@ -202,6 +202,15 @@ fn tuple_structs_are_services() {
     assert_eq!(method_of(&call), "Lines");
 }
 
+#[test]
+fn services_receive_fds_if_an_interface_does() {
+    // None of the interfaces of these takes any.
+    const { assert!(!<Svc as Service<MockSocket>>::RECEIVES_FDS) };
+    const { assert!(!<Generated as Service<MockSocket>>::RECEIVES_FDS) };
+    // A method of the second interface of this one takes some.
+    const { assert!(<TakesFds as Service<MockSocket>>::RECEIVES_FDS) };
+}
+
 #[tokio::test]
 async fn tuple_structs_route_calls() {
     let mut pair = Pair(
@@ -472,6 +481,10 @@ struct Pair(Log, Greeter);
 // A service whose interfaces the `interface` macro implements.
 #[derive(zlink::Service)]
 struct Generated(First, Second);
+
+// A service the second interface of which has a method that takes file descriptors.
+#[derive(zlink::Service)]
+struct TakesFds(First, Fds);
 
 // The JSON of a call asking for the description of `interface`.
 fn description_call(interface: &str) -> String {
@@ -841,5 +854,14 @@ impl Second {
 
     async fn name(&self, name: &str) {
         let _ = name;
+    }
+}
+
+struct Fds;
+
+#[zlink::interface("org.example.fds")]
+impl Fds {
+    async fn take(&self, #[zlink(fds)] fds: Vec<OwnedFd>) {
+        let _ = fds;
     }
 }

@@ -423,6 +423,12 @@ impl MethodInfo {
         self.params.iter().any(|p| p.is_peer_info)
     }
 
+    /// Whether this method has a `#[zlink(fds)]` parameter.
+    #[cfg(feature = "std")]
+    pub(super) fn has_fds_param(&self) -> bool {
+        self.params.iter().any(|p| p.is_fds)
+    }
+
     /// Get parameters that are serialized (excludes peer info, more, fds and state parameters).
     pub(super) fn serialized_params(&self) -> impl Iterator<Item = &ParamInfo> {
         self.params.iter().filter(|p| p.is_serialized())
