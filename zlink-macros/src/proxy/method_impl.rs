@@ -1,37 +1,26 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::HashSet;
-use syn::{Error, FnArg, Pat, Type, punctuated::Punctuated};
+use syn::{Error, Type, punctuated::Punctuated};
 
 use super::{
     types::{ArgInfo, MethodAttrs},
     utils::{
-        ParamAttrs, collect_used_type_params, convert_to_single_lifetime, parse_return_type,
-        predicate_without_removed_lifetimes, removed_lifetimes, resolve_serialized_name,
-        type_contains_lifetime, without_removed_lifetimes,
+        collect_used_type_params, parse_return_type, predicate_without_removed_lifetimes,
+        removed_lifetimes, type_contains_lifetime, without_removed_lifetimes,
     },
 };
-use crate::utils::{convert_fds, is_option_type};
+use crate::utils::convert_fds;
 
 pub(super) fn generate_method_impl(
-    method: &mut syn::TraitItemFn,
+    method: &syn::TraitItemFn,
+    arg_infos: &[ArgInfo<'_>],
     method_path: &str,
     trait_generics: &syn::Generics,
     method_attrs: &MethodAttrs,
     crate_path: &TokenStream,
-    param_attrs_map: &std::collections::HashMap<String, ParamAttrs>,
-    rename_all: Option<crate::naming::RenameAll>,
 ) -> Result<TokenStream, Error> {
-    // Parse method arguments (skip &mut self)
     let has_explicit_lifetimes = method.sig.generics.lifetimes().next().is_some();
-
-    // Extract data before mutable borrow
-    let method_generics = method.sig.generics.clone();
-    let method_output = method.sig.output.clone();
-
-    // Process all method arguments in a single pass
-    let arg_infos =
-        parse_method_arguments(method, has_explicit_lifetimes, param_attrs_map, rename_all)?;
 
     // Whether the regular parameters have lifetimes: the struct that holds them, which the FD
     // parameter isn't part of, needs those alone.
@@ -92,7 +81,7 @@ pub(super) fn generate_method_impl(
         (syn::parse_quote!(()), None)
     } else {
         parse_return_type(
-            &method_output,
+            &method.sig.output,
             method_attrs.is_streaming,
             method_attrs.return_fds,
         )?
@@ -114,8 +103,8 @@ pub(super) fn generate_method_impl(
     // Generate the method parameters as an Option
     #[cfg(feature = "std")]
     let (params_struct_def, params_init, fds_init) = generate_method_params(
-        &arg_infos,
-        &method_generics,
+        arg_infos,
+        &method.sig.generics,
         trait_generics,
         has_any_lifetime,
         has_explicit_lifetimes,
@@ -123,8 +112,8 @@ pub(super) fn generate_method_impl(
     );
     #[cfg(not(feature = "std"))]
     let (params_struct_def, params_init, _fds_init) = generate_method_params(
-        &arg_infos,
-        &method_generics,
+        arg_infos,
+        &method.sig.generics,
         trait_generics,
         has_any_lifetime,
         has_explicit_lifetimes,
@@ -219,61 +208,6 @@ pub(super) fn generate_method_impl(
             #implementation
         }
     })
-}
-
-fn parse_method_arguments<'a>(
-    method: &'a mut syn::TraitItemFn,
-    has_explicit_lifetimes: bool,
-    param_attrs_map: &std::collections::HashMap<String, ParamAttrs>,
-    rename_all: Option<crate::naming::RenameAll>,
-) -> Result<Vec<ArgInfo<'a>>, Error> {
-    method
-        .sig
-        .inputs
-        .iter_mut()
-        .skip(1)
-        .filter_map(|arg| {
-            let FnArg::Typed(pat_type) = arg else {
-                return None;
-            };
-            let Pat::Ident(pat_ident) = &*pat_type.pat else {
-                return None;
-            };
-
-            let name = &pat_ident.ident;
-            let ty = &pat_type.ty;
-
-            // Get pre-extracted parameter attributes
-            let param_attrs = param_attrs_map.get(&name.to_string());
-            let serialized_name = match resolve_serialized_name(name, param_attrs, rename_all) {
-                Ok(serialized_name) => serialized_name,
-                Err(err) => return Some(Err(err)),
-            };
-            let is_fds = param_attrs.map(|attrs| attrs.is_fds).unwrap_or(false);
-
-            // Check if the type is optional
-            let is_optional = is_option_type(ty);
-
-            // Only convert to single lifetime if there are no explicit lifetimes
-            let ty_for_params = if has_explicit_lifetimes {
-                (**ty).clone()
-            } else {
-                convert_to_single_lifetime(ty)
-            };
-
-            // Check if this argument has lifetimes
-            let has_lifetime = type_contains_lifetime(&ty_for_params);
-
-            Some(Ok(ArgInfo {
-                name,
-                ty_for_params,
-                is_optional,
-                has_lifetime,
-                serialized_name,
-                is_fds,
-            }))
-        })
-        .collect()
 }
 
 fn generate_method_params(

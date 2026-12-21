@@ -1,6 +1,10 @@
-use syn::{Attribute, Error, Meta};
+use syn::{Attribute, Error, FnArg, Meta, Pat};
 
-use super::utils::{extract_zlink_attrs, parse_rename_value};
+use super::utils::{
+    ParamAttrs, convert_to_single_lifetime, extract_zlink_attrs, parse_rename_value,
+    resolve_serialized_name, type_contains_lifetime,
+};
+use crate::utils::is_option_type;
 
 /// Attributes that can be applied to proxy methods via #[zlink(...)].
 #[derive(Default)]
@@ -75,4 +79,64 @@ pub(super) struct ArgInfo<'a> {
     pub is_optional: bool,
     pub serialized_name: Option<String>,
     pub is_fds: bool,
+}
+
+impl<'a> ArgInfo<'a> {
+    /// Extract the information about the arguments of `method`, all but its receiver, given the
+    /// attributes of its parameters, by name, which `extract_param_attrs` took out of them.
+    pub(super) fn extract(
+        method: &'a syn::TraitItemFn,
+        param_attrs_map: &std::collections::HashMap<String, ParamAttrs>,
+        rename_all: Option<crate::naming::RenameAll>,
+    ) -> Result<Vec<Self>, Error> {
+        let has_explicit_lifetimes = method.sig.generics.lifetimes().next().is_some();
+
+        method
+            .sig
+            .inputs
+            .iter()
+            .skip(1)
+            .filter_map(|arg| {
+                let FnArg::Typed(pat_type) = arg else {
+                    return None;
+                };
+                let Pat::Ident(pat_ident) = &*pat_type.pat else {
+                    return None;
+                };
+
+                let name = &pat_ident.ident;
+                let ty = &pat_type.ty;
+
+                // Get pre-extracted parameter attributes
+                let param_attrs = param_attrs_map.get(&name.to_string());
+                let serialized_name = match resolve_serialized_name(name, param_attrs, rename_all) {
+                    Ok(serialized_name) => serialized_name,
+                    Err(err) => return Some(Err(err)),
+                };
+                let is_fds = param_attrs.map(|attrs| attrs.is_fds).unwrap_or(false);
+
+                // Check if the type is optional
+                let is_optional = is_option_type(ty);
+
+                // Only convert to single lifetime if there are no explicit lifetimes
+                let ty_for_params = if has_explicit_lifetimes {
+                    (**ty).clone()
+                } else {
+                    convert_to_single_lifetime(ty)
+                };
+
+                // Check if this argument has lifetimes
+                let has_lifetime = type_contains_lifetime(&ty_for_params);
+
+                Some(Ok(ArgInfo {
+                    name,
+                    ty_for_params,
+                    is_optional,
+                    has_lifetime,
+                    serialized_name,
+                    is_fds,
+                }))
+            })
+            .collect()
+    }
 }
