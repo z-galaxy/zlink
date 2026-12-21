@@ -3,4 +3,6 @@
 //! This module provides mock implementations and testing utilities that are shared
 //! across different test modules in the crate.
 
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub mod inotify;
 pub mod mock_socket;
