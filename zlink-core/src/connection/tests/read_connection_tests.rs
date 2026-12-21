@@ -751,21 +751,35 @@ async fn rewind_into_parts_returns_unreturned_data() {
     assert_eq!(read_all(&mut socket, 64).await, [b"rest"]);
 }
 
-// Deserializing a message doesn't check that the values its type ignores are valid UTF-8, so a
-// message can be received even if it isn't valid UTF-8. It must be logged nonetheless.
-#[test_log::test(tokio::test)]
-#[test_log(default_log_filter = "trace")]
-async fn receive_message_with_invalid_utf8_in_ignored_value() {
-    let msg =
-        b"{\"method\":\"org.example.Test\",\"parameters\":{\"value\":42,\"note\":\"\xff\"}}\0";
-    let mut conn = ReadConnection::new(BytesReadHalf(msg), 0);
+// A message has to be valid UTF-8 as a whole, even in the values that its type ignores, which
+// deserializing it doesn't check.
+#[tokio::test]
+async fn receive_call_with_invalid_utf8_in_ignored_value() {
+    let reads: [&'static [u8]; 2] = [
+        b"{\"method\":\"org.example.Test\",\"parameters\":{\"value\":42,\"note\":\"\xff\"}}\0",
+        b"{\"method\":\"org.example.Test\",\"parameters\":{\"value\":42},\"org.example\":\"\xff\"}\0",
+    ];
+    for read in reads {
+        let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
 
-    let result = conn.receive_call::<TestMethod>().await.unwrap();
-    #[cfg(feature = "std")]
-    let (call, _) = result;
-    #[cfg(not(feature = "std"))]
-    let call = result;
-    assert_eq!(call.method(), &TestMethod::Test { value: 42 });
+        let result = conn.receive_call::<TestMethod>().await;
+        assert!(
+            matches!(result, Err(crate::Error::InvalidUtf8(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn receive_reply_with_invalid_utf8_in_ignored_value() {
+    let read = b"{\"parameters\":{\"result\":\"ok\",\"note\":\"\xff\"}}\0";
+    let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+    let result = conn.receive_reply::<TestReply, TestReply>().await;
+    assert!(
+        matches!(result, Err(crate::Error::InvalidUtf8(_))),
+        "{result:?}"
+    );
 }
 
 // Unknown Error Reply Tests.

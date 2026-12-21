@@ -18,7 +18,6 @@ use super::{
 use alloc::collections::VecDeque;
 use alloc::{string::String, vec::Vec};
 use serde::Deserialize;
-use serde_json::Deserializer;
 
 #[cfg(feature = "std")]
 use std::os::fd::OwnedFd;
@@ -147,14 +146,14 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     Some(error) => error,
                     None => return Ok(Ok(Reply::new(msg.parameters).set_continues(msg.continues))),
                 },
-                Err(e) => match serde_json::from_slice::<ErrorName>(json) {
+                Err(e) => match serde_json::from_str::<ErrorName>(json) {
                     Ok(ErrorName { error: Some(error) }) => error,
                     // Not an error reply, so `e` tells what's wrong with it.
                     _ => return Err(e.into()),
                 },
             };
 
-            match serde_json::from_slice(json) {
+            match serde_json::from_str(json) {
                 // Varlink service interface error need to be returned as the top-level error.
                 Ok(KnownError::Varlink(e)) => Err(crate::Error::VarlinkService(e.into())),
                 Ok(KnownError::Error(e)) => Ok(Err(e)),
@@ -194,11 +193,11 @@ impl<Read: ReadHalf> ReadConnection<Read> {
 
     // Receives the next message, reading from the socket first if no complete one is buffered.
     //
-    // `f` is passed the result of deserializing the message as `M`, along with the bytes of the
-    // message to deserialize it again as needed, e.g. as another type when it isn't an `M`.
+    // `f` is passed the result of deserializing the message as `M`, along with the message to
+    // deserialize it again as needed, e.g. as another type when it isn't an `M`.
     async fn read_message<'m, M, T>(
         &'m mut self,
-        f: impl FnOnce(serde_json::Result<M>, &'m [u8]) -> Result<T>,
+        f: impl FnOnce(serde_json::Result<M>, &'m str) -> Result<T>,
     ) -> Result<RecvResult<T>>
     where
         M: Deserialize<'m> + Debug,
@@ -206,13 +205,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.fill().await?;
 
         let start = self.msg_pos;
-        let mut stream =
-            Deserializer::from_slice(&self.buffer[start..self.msgs_end]).into_iter::<M>();
-        let msg = stream.next();
-        // The deserializer tells where the JSON value ends, so the NUL byte terminating a
-        // well-formed message is found right away.
-        let json_end = start + stream.byte_offset();
-        let null_index = self.null_index_from(json_end);
+        let null_index = self.null_index_from(start);
         #[cfg(feature = "std")]
         let fds = take_fds(&mut self.pending_fds, start..=null_index);
         self.msg_pos = null_index + 1;
@@ -226,25 +219,12 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             self.pending_fds.clear();
         }
 
-        let msg = match msg {
-            Some(Ok(_)) if !is_json_whitespace(&self.buffer[json_end..null_index]) => {
-                return Err(crate::Error::Json(serde::de::Error::custom(
-                    "trailing characters after the message",
-                )));
-            }
-            Some(msg) => msg,
-            None => return Err(crate::Error::UnexpectedEof),
-        };
-        let buffer = &self.buffer[start..null_index];
-        // The message isn't necessarily valid UTF-8, even if it was deserialized: the
-        // deserializer doesn't check the values that the message type ignores.
-        trace!(
-            "connection {}: received a message: {}",
-            self.id,
-            from_utf8(buffer).unwrap_or("<invalid UTF-8>")
-        );
+        // The whole message has to be valid UTF-8, and not only the values that `M` reads, which
+        // are the only ones that the deserializer would check.
+        let json = from_utf8(&self.buffer[start..null_index]).map_err(crate::Error::InvalidUtf8)?;
+        trace!("connection {}: received a message: {}", self.id, json);
 
-        let msg = f(msg, buffer)?;
+        let msg = f(serde_json::from_str(json), json)?;
 
         #[cfg(feature = "std")]
         {
@@ -486,11 +466,4 @@ fn take_fds(pending_fds: &mut VecDeque<PendingFds>, msg: RangeInclusive<usize>) 
     }
 
     fds
-}
-
-// Whether `bytes` is only JSON whitespace.
-fn is_json_whitespace(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
 }
