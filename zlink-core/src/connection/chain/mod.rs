@@ -73,9 +73,14 @@ where
     ///
     /// # Errors
     ///
-    /// In std mode, fails if a borrowed file descriptor can't be duplicated. The calls appended to
-    /// the chain before stay queued then: the connection sends them before the next message that it
-    /// sends, and their replies come before the reply to that message.
+    /// Fails with [`Error::Json`] if the call can't be serialized, as one with a float that is NaN
+    /// or infinite can't (see [`WriteConnection`]). In std mode, it also fails with `Error::Io` if
+    /// a borrowed file descriptor can't be duplicated. The calls appended to the chain before
+    /// stay queued either way: the connection sends them before the next message that it sends,
+    /// and their replies come before the reply to that message.
+    ///
+    /// [`Error::Json`]: crate::Error::Json
+    /// [`WriteConnection`]: crate::connection::WriteConnection
     pub fn append<#[cfg(feature = "std")] 'f, Method>(
         mut self,
         call: &Call<Method>,

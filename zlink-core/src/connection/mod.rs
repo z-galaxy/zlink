@@ -586,9 +586,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyChain`] if the iterator is empty, and fails with
+    /// Returns [`Error::EmptyChain`] if the iterator is empty, fails with
     /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
-    /// protocol (see [`ReadConnection`]).
+    /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a call can't be
+    /// serialized, which leaves the calls before it queued.
     ///
     /// # Examples
     ///
@@ -680,8 +681,9 @@ where
     ///
     /// Returns [`Error::EmptyChain`] if the iterator is empty, fails with
     /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
-    /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a borrowed file
-    /// descriptor can't be duplicated.
+    /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a call can't be
+    /// serialized or a borrowed file descriptor can't be duplicated, which leaves the calls before
+    /// it queued.
     ///
     /// # Examples
     ///

@@ -7,9 +7,7 @@
 
 use core::{
     fmt::{self, Display},
-    hint,
-    num::FpCategory,
-    str,
+    hint, str,
 };
 use serde::ser::{self, Impossible, Serialize};
 
@@ -32,6 +30,9 @@ pub enum Error {
     KeyMustBeAString,
     /// Buffer is too small to hold the serialized value.
     BufferTooSmall,
+    /// A float is NaN or infinite, which JSON can't represent, and the Varlink specification
+    /// forbids sending.
+    NonFiniteFloat,
 }
 
 impl Display for Error {
@@ -39,6 +40,7 @@ impl Display for Error {
         match self {
             Error::KeyMustBeAString => write!(f, "key must be a string"),
             Error::BufferTooSmall => write!(f, "buffer too small"),
+            Error::NonFiniteFloat => write!(f, "NaN and infinite floats can't be sent"),
         }
     }
 }
@@ -166,20 +168,26 @@ where
         self.formatter.write_u128(&mut self.writer, value)
     }
 
+    // Unlike serde_json, which writes `null` for them, a non-finite float fails to be serialized,
+    // even in a field that can be `null`: it's for the interface to map such floats to `null`, or
+    // to some other value.
+
     #[inline]
     fn serialize_f32(self, value: f32) -> Result<()> {
-        match value.classify() {
-            FpCategory::Nan | FpCategory::Infinite => self.formatter.write_null(&mut self.writer),
-            _ => self.formatter.write_f32(&mut self.writer, value),
+        if !value.is_finite() {
+            return Err(Error::NonFiniteFloat);
         }
+
+        self.formatter.write_f32(&mut self.writer, value)
     }
 
     #[inline]
     fn serialize_f64(self, value: f64) -> Result<()> {
-        match value.classify() {
-            FpCategory::Nan | FpCategory::Infinite => self.formatter.write_null(&mut self.writer),
-            _ => self.formatter.write_f64(&mut self.writer, value),
+        if !value.is_finite() {
+            return Err(Error::NonFiniteFloat);
         }
+
+        self.formatter.write_f64(&mut self.writer, value)
     }
 
     #[inline]
@@ -1343,6 +1351,21 @@ mod tests {
         let mut buf = [0u8; 128];
         let n = to_slice(&arr, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"[1,2,3,4,5]");
+    }
+
+    #[test]
+    fn non_finite_floats() {
+        let mut buf = [0u8; 128];
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(to_slice(&value, &mut buf), Err(Error::NonFiniteFloat));
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(to_slice(&value, &mut buf), Err(Error::NonFiniteFloat));
+        }
+        assert_eq!(
+            to_slice(&Some(f64::NAN), &mut buf),
+            Err(Error::NonFiniteFloat)
+        );
     }
 
     #[test]
