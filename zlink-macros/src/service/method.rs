@@ -113,7 +113,7 @@ impl MethodInfo {
         for (idx, arg) in method.sig.inputs.iter().skip(1).enumerate() {
             // Extract the zlink attributes of the parameter.
             let param_attrs = match arg {
-                syn::FnArg::Typed(pat_type) => extract_param_attrs(&pat_type.attrs),
+                syn::FnArg::Typed(pat_type) => extract_param_attrs(&pat_type.attrs)?,
                 syn::FnArg::Receiver(_) => ParamAttrs::default(),
             };
             if param_attrs.is_connection {
@@ -560,7 +560,7 @@ impl ParamAttrs {
 }
 
 /// Extract zlink attributes from parameter attributes.
-fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
+fn extract_param_attrs(attrs: &[Attribute]) -> Result<ParamAttrs, Error> {
     let mut result = ParamAttrs::default();
 
     for attr in attrs {
@@ -572,11 +572,9 @@ fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
             continue;
         };
 
-        let Ok(nested) = list
-            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
+        let nested = list.parse_args_with(
+            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+        )?;
 
         for meta in nested {
             match &meta {
@@ -604,7 +602,7 @@ fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
         }
     }
 
-    result
+    Ok(result)
 }
 
 /// Check that a `#[zlink(state)]` parameter is a reference and receives nothing else.
@@ -858,6 +856,24 @@ mod tests {
                 err.to_string().contains("must be named by an identifier"),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn param_attributes_that_dont_parse_are_refused() {
+        for params in [
+            quote! { #[zlink(rename: "fileIndex")] file: u32 },
+            quote! { #[zlink(fds rename = "files")] fds: Vec<OwnedFd> },
+        ] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self, #params) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{params}` must be rejected");
+            };
+            assert!(err.to_string().contains("expected `,`"), "{err}");
         }
     }
 
