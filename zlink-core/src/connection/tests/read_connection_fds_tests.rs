@@ -4,10 +4,11 @@
 
 use crate::{
     connection::{
-        read_connection::ReadConnection,
+        read_connection::{PendingFds, ReadConnection},
+        rewind::Rewind,
         socket::{ReadHalf, ReadResult, Socket},
     },
-    test_utils::mock_socket::MockSocket,
+    test_utils::{fds::peer_closed, mock_socket::MockSocket},
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use serde::{Deserialize, Serialize};
@@ -429,6 +430,48 @@ async fn rewind_into_parts_returns_unreturned_fds() {
     let ((_socket, data), fds) = conn.into_read_half().into_parts();
     assert_eq!(data, b"raw");
     assert_eq!(fds.len(), 2);
+}
+
+/// A read without file descriptors returns the data alone, and closes the file descriptors that
+/// come with it, which the default implementation reads with `ReadHalf::read`.
+#[tokio::test]
+async fn read_without_fds_closes_them() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let mut read = ScriptedReadHalf([(b"raw".to_vec(), vec![sent.into()])].into());
+
+    let mut buf = [0; 64];
+    let result = read.read_without_fds(&mut buf).await.unwrap();
+    assert_eq!(&buf[..result.bytes_read()], b"raw");
+    assert!(result.fds().is_empty());
+    assert!(peer_closed(&kept));
+}
+
+/// So does one of the data that a connection read but didn't receive.
+#[tokio::test]
+async fn rewind_reads_without_fds_close_them() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let pending = PendingFds {
+        pos: 1,
+        fds: vec![sent.into()],
+    };
+    let mut read = Rewind::new(
+        ScriptedReadHalf([(b"more".to_vec(), vec![fd()])].into()),
+        b"raw".to_vec(),
+        [pending].into(),
+    );
+
+    let mut buf = [0; 64];
+    let mut data = Vec::new();
+    loop {
+        let result = read.read_without_fds(&mut buf).await.unwrap();
+        if result.bytes_read() == 0 {
+            break;
+        }
+        assert!(result.fds().is_empty());
+        data.extend_from_slice(&buf[..result.bytes_read()]);
+    }
+    assert_eq!(data, b"rawmore");
+    assert!(peer_closed(&kept));
 }
 
 /// A call to `org.example.Test` with `value`, as it's sent over the socket.

@@ -100,14 +100,30 @@ pub struct ReadHalf(unix::OwnedReadHalf);
 
 impl socket::ReadHalf for ReadHalf {
     async fn read(&mut self, buf: &mut [u8]) -> Result<ReadResult> {
+        self.recv(buf, |stream, buf| crate::unix_utils::recvmsg(stream, buf))
+            .await
+    }
+
+    async fn read_without_fds(&mut self, buf: &mut [u8]) -> Result<ReadResult> {
+        self.recv(buf, |stream, buf| {
+            crate::unix_utils::recvmsg_without_fds(stream, buf)
+        })
+        .await
+    }
+}
+
+impl ReadHalf {
+    // Reads into `buf` with `recv`, once the socket is readable.
+    async fn recv<Recv>(&mut self, buf: &mut [u8], recv: Recv) -> Result<ReadResult>
+    where
+        Recv: Fn(&UnixStream, &mut [u8]) -> std::io::Result<ReadResult>,
+    {
         use std::{future::poll_fn, task::Poll};
 
         poll_fn(|cx| {
             loop {
                 let stream: &UnixStream = self.0.as_ref();
-                match stream.try_io(tokio::io::Interest::READABLE, || {
-                    crate::unix_utils::recvmsg(stream, buf)
-                }) {
+                match stream.try_io(tokio::io::Interest::READABLE, || recv(stream, buf)) {
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         match stream.poll_read_ready(cx) {
                             Poll::Pending => return Poll::Pending,
@@ -185,6 +201,7 @@ impl socket::UnixSocket for WriteHalf {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::fds::{peer_closed, send_fd};
     use socket::IntoStd;
     use std::{
         io::Write,
@@ -270,6 +287,23 @@ mod tests {
             std::io::Read::read_to_string(&mut stream, &mut buf).unwrap();
             assert_eq!(buf, name, "FD data mismatch for {name:?}");
         }
+    }
+
+    /// A read without file descriptors takes the bytes alone, and closes the file descriptors that
+    /// come along with them.
+    #[tokio::test]
+    async fn read_without_fds_closes_those_that_come_along() {
+        let (ours, theirs) = StdUnixStream::pair().unwrap();
+        let (mut read, _write) = Stream::try_from(ours).unwrap().split();
+
+        let kept = send_fd(&theirs).unwrap();
+        let mut buf = [0; 8];
+        let result = socket::ReadHalf::read_without_fds(&mut read, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(&buf[..result.bytes_read()], b"ping");
+        assert!(result.fds().is_empty());
+        assert!(peer_closed(&kept));
     }
 
     /// Check that `ours` and `theirs`, the two ends of a connected pair, are both open both ways.

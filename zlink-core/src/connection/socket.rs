@@ -46,6 +46,33 @@ pub trait ReadHalf: core::fmt::Debug {
     ///   implementation that use `async fn`, which is undesirable for embedded use cases. See [this
     ///   issue](https://github.com/rust-lang/rust/issues/82187) for details.
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = crate::Result<ReadResult>>;
+
+    /// Read from a socket, as [`ReadHalf::read`] does, but without the file descriptors that come
+    /// along with the bytes.
+    ///
+    /// This is for a reader that expects no file descriptors, as the Varlink specification has a
+    /// peer accept none unless it expects them. Those that come along are closed, if the kernel
+    /// put them in the process at all, and the result has none. The credentials that come along
+    /// are returned as `read` returns them.
+    ///
+    /// The default reads with [`ReadHalf::read`] and closes the file descriptors that it returns.
+    /// Implementations for Unix domain sockets can use the hidden
+    /// `zlink_core::unix_utils::recvmsg_without_fds` helper instead, with which the kernel closes
+    /// them on Linux.
+    ///
+    /// The returned future has the same requirements as that of [`ReadHalf::read`].
+    #[cfg(feature = "std")]
+    fn read_without_fds(
+        &mut self,
+        buf: &mut [u8],
+    ) -> impl Future<Output = crate::Result<ReadResult>> {
+        async move {
+            let mut result = self.read(buf).await?;
+            let _ = result.take_fds();
+
+            Ok(result)
+        }
+    }
 }
 
 /// The write half of a socket.

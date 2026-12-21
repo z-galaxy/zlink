@@ -57,6 +57,25 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
     Ok(result)
 }
 
+/// Receive a message from a Unix socket, without the file descriptors that come along.
+///
+/// This is [`recvmsg`] for a reader that expects no file descriptors. On Linux, where the socket
+/// passes credentials, as those of zlink's runtime crates do, the kernel closes the file
+/// descriptors rather than put them in the process. Elsewhere, they are closed once read. Unlike
+/// `recvmsg`, this doesn't warn of the file descriptors that it closes, as any peer can send some.
+#[doc(hidden)]
+pub fn recvmsg_without_fds(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
+    let received = zocket::recvmsg_without_fds(fd, buf)?;
+    if received.control_truncated {
+        trace!("Closed the file descriptors of a read that expected none");
+    }
+    let result = ReadResult::new(received.len);
+    #[cfg(target_os = "linux")]
+    let result = result.set_credentials(received.credentials.map(passed_credentials));
+
+    Ok(result)
+}
+
 /// Enable receiving of peer credentials (`SO_PASSCRED`) on the given unix socket.
 ///
 /// Without this, the kernel discards any `SCM_CREDENTIALS` ancillary data sent by the peer.
