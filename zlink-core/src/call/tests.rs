@@ -316,6 +316,55 @@ mod std {
     }
 
     #[test]
+    fn deserialize_call_without_method_name() {
+        // A call names its method, even where the method type takes any value.
+        let json = r#"{"parameters":{"name":"x","value":1}}"#;
+        let err = serde_json::from_str::<Call<Value>>(json).unwrap_err();
+        assert!(err.to_string().contains("missing field `method`"), "{err}");
+        for name in ["1", "null", "{}", r#"["org.example.test.Simple"]"#] {
+            let json = alloc::format!(r#"{{"method":{name}}}"#);
+            let err = serde_json::from_str::<Call<Value>>(&json).unwrap_err();
+            assert!(
+                err.to_string().contains("expected the name of a method"),
+                "{json}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn deserialize_call_with_escaped_method_name() {
+        // The name can't be borrowed from JSON that escapes any of its characters.
+        let json = r#"{"method":"org.example.test.Simp\u006ce"}"#;
+        let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
+        assert!(matches!(call.method(), TestServiceMethods::Simple));
+    }
+
+    #[test]
+    fn deserialize_call_with_method_name_as_option_or_newtype() {
+        // The method type gets the name as it would from the JSON itself, whatever it takes it as.
+        #[derive(Debug, Deserialize)]
+        struct Name<'a>(&'a str);
+
+        #[derive(Debug, Deserialize)]
+        struct WithNewtype<'a> {
+            #[serde(borrow)]
+            method: Name<'a>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct WithOption<'a> {
+            #[serde(borrow)]
+            method: Option<&'a str>,
+        }
+
+        let json = r#"{"method":"org.example.test.Simple"}"#;
+        let call: Call<WithNewtype<'_>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.method().method.0, "org.example.test.Simple");
+        let call: Call<WithOption<'_>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.method().method, Some("org.example.test.Simple"));
+    }
+
+    #[test]
     fn roundtrip_serialization() {
         let method = TestServiceMethods::Method {
             name: "roundtrip",

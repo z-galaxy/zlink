@@ -1,12 +1,13 @@
 use alloc::{borrow::Cow, string::String};
-use core::{cell::Cell, fmt, marker::PhantomData};
+use core::{cell::Cell, fmt, marker::PhantomData, mem};
 
 use serde::{
     Deserialize, Deserializer,
     de::{
         self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor,
-        value::{BorrowedStrDeserializer, MapAccessDeserializer},
+        value::{BorrowedStrDeserializer, MapAccessDeserializer, StrDeserializer},
     },
+    forward_to_deserialize_any,
 };
 
 use super::Call;
@@ -42,6 +43,7 @@ where
                 let oneway_cell = Cell::new(None);
                 let more_cell = Cell::new(None);
                 let upgrade_cell = Cell::new(None);
+                let method_cell = Cell::new(false);
 
                 // 2) Streaming adapter capturing booleans by Cell refs
                 struct FilterMap<'a, MAcc> {
@@ -49,6 +51,10 @@ where
                     oneway: &'a Cell<Option<bool>>,
                     more: &'a Cell<Option<bool>>,
                     upgrade: &'a Cell<Option<bool>>,
+                    // Whether the call has a `method`.
+                    method: &'a Cell<bool>,
+                    // Whether the value to read next is that of `method`.
+                    method_next: bool,
                 }
                 impl<'de, 'a, MAcc> MapAccess<'de> for FilterMap<'a, MAcc>
                 where
@@ -63,6 +69,7 @@ where
                         while let Some(member) = self.inner.next_key()? {
                             let flag = match member {
                                 Member::Method(name) => {
+                                    self.method_next = name == "method";
                                     return seed.deserialize(name.into_deserializer()).map(Some);
                                 }
                                 Member::Oneway => self.oneway,
@@ -90,7 +97,12 @@ where
                     where
                         V: DeserializeSeed<'de>,
                     {
-                        self.inner.next_value_seed(seed)
+                        if !mem::take(&mut self.method_next) {
+                            return self.inner.next_value_seed(seed);
+                        }
+                        self.method.set(true);
+
+                        self.inner.next_value_seed(MethodName(seed))
                     }
                 }
 
@@ -100,9 +112,16 @@ where
                     oneway: &oneway_cell,
                     more: &more_cell,
                     upgrade: &upgrade_cell,
+                    method: &method_cell,
+                    method_next: false,
                 };
                 let method = M::deserialize(MapAccessDeserializer::new(filter))
                     .map_err(de::Error::custom)?;
+                // Whatever the method type makes of the call, the specification has every call name
+                // its method.
+                if !method_cell.get() {
+                    return Err(de::Error::missing_field("method"));
+                }
 
                 // 4) Extract boolean fields from Cells
                 let oneway = oneway_cell.get().unwrap_or_default();
@@ -132,7 +151,8 @@ where
 /// Deserializing one fails on any other member, as the specification has servers close the
 /// connection on a call with such a member.
 enum Member<'de> {
-    /// `method` or `parameters`, which the method type reads.
+    /// `method` or `parameters`, which the method type reads. `method` has to be a string, whatever
+    /// the method type makes of it (see [`MethodName`]).
     Method(&'static str),
     Oneway,
     More,
@@ -199,5 +219,107 @@ impl Member<'static> {
         };
 
         Ok(Some(member))
+    }
+}
+
+/// The seed of the value of `method`, which hands the name of the method to the seed of the method
+/// type (see [`NameDeserializer`]).
+///
+/// Deserializing it fails on a value that isn't a string, even where the method type takes any
+/// value, as the specification has servers close the connection on a call without a method name.
+struct MethodName<S>(S);
+
+impl<'de, S> DeserializeSeed<'de> for MethodName<S>
+where
+    S: DeserializeSeed<'de>,
+{
+    type Value = S::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, S> Visitor<'de> for MethodName<S>
+where
+    S: DeserializeSeed<'de>,
+{
+    type Value = S::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the name of a method")
+    }
+
+    fn visit_borrowed_str<E>(self, name: &'de str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.0
+            .deserialize(NameDeserializer(BorrowedStrDeserializer::new(name)))
+    }
+
+    fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.0
+            .deserialize(NameDeserializer(StrDeserializer::new(name)))
+    }
+}
+
+/// The deserializer that hands the name of a method to the method type, through `D`, one of serde's
+/// deserializers of a string. An `Option` or a newtype struct gets the name as its content, as
+/// serde_json gives it, where `D` would give them a string, which they don't take.
+struct NameDeserializer<D>(D);
+
+impl<'de, D> Deserializer<'de> for NameDeserializer<D>
+where
+    D: Deserializer<'de>,
+{
+    type Error = D::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.0.deserialize_enum(name, variants, visitor)
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
+        unit_struct seq tuple tuple_struct map struct identifier ignored_any
     }
 }
