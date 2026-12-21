@@ -12,7 +12,7 @@ use core::{
 use futures_util::StreamExt;
 
 use super::{
-    NextStep, handle_call, listener,
+    NextStep, Replies, handle_call, listener,
     service::{self, TakeOver, Upgraded},
 };
 use crate::{Connection, connection::Socket};
@@ -480,7 +480,7 @@ where
     Streaming {
         conn: Connection<Sock>,
         service: Service,
-        stream: Service::ReplyStream,
+        stream: Replies<Service::ReplyStream>,
     },
     /// Upgraded to another protocol, and served by the future that took the connection over. The
     /// service is dropped once the future completes, as it is with the connection otherwise.
@@ -612,6 +612,15 @@ where
                         *self = Slot::Reading { conn, service };
 
                         continue;
+                    };
+                    let Ok(item) = item else {
+                        warn!(
+                            "The replies to client {} ended without the final one, closing it",
+                            conn.id()
+                        );
+                        *self = Slot::Closed;
+
+                        return self;
                     };
                     #[cfg(feature = "std")]
                     let (item, fds) = item;
@@ -836,10 +845,7 @@ mod tests {
         assert_eq!(calls.counted.get(), 1);
         let [(conn, service)] = <[_; 1]>::try_from(stopped.connections).unwrap();
         // The call under way got its reply before the server stopped.
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
 
         // Another server serves the connection on with its service, starting with the call that
         // the first one read, and makes no service for it.
@@ -904,10 +910,7 @@ mod tests {
             .expect("the server didn't stop once the call in progress completed");
         assert_eq!(gate.passed.get(), 1);
         let [(conn, _)] = <[_; 1]>::try_from(stopped.unwrap().connections).unwrap();
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     }
 
     #[tokio::test]
@@ -1197,24 +1200,21 @@ mod tests {
 
     #[tokio::test]
     async fn stop_cuts_off_a_reply_that_waits_for_its_client() {
-        // The client reads 4 bytes of the reply and makes room for more after a while, by which
+        // The client reads 1 byte of the reply and makes room for more after a while, by which
         // time the stop that the call raised has completed.
         let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Count\"}\0"];
         let calls = Rc::new(Calls::stopping_after(1));
         let server = MultiServer::new(
-            Sockets(Some([socket(&reads).writing_in_chunks(4)].into())),
+            Sockets(Some([socket(&reads).writing_in_chunks(1)].into())),
             |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
         );
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
         let [(mut conn, _)] = <[_; 1]>::try_from(stopped.connections).unwrap();
-        assert_eq!(conn.write().write_half().written_data(), b"{\"co");
+        assert_eq!(conn.write().write_half().written_data(), b"{");
 
         // The connection has the rest of the reply to write, which goes once.
         conn.flush().await.unwrap();
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     }
 
     #[test]
@@ -1281,14 +1281,14 @@ mod tests {
     #[tokio::test]
     async fn upgrade_is_taken_over_once_its_reply_went_in_full() {
         // The reply that confirms the upgrade goes in full, and the server then stops, closing the
-        // upgraded connection, or the client reads 4 bytes of it and makes room for more after a
+        // upgraded connection, or the client reads 1 byte of it and makes room for more after a
         // while, by which time the stop has completed, and the server closes the connection without
         // handing it over.
         for chunked in [false, true] {
             let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Upgrade\",\"upgrade\":true}\0"];
             let mut socket = socket(&reads);
             if chunked {
-                socket = socket.writing_in_chunks(4);
+                socket = socket.writing_in_chunks(1);
             }
             let calls = Rc::new(Calls::stopping_after(1));
             let server = MultiServer::new(

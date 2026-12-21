@@ -91,7 +91,7 @@ where
     type ReplyStreamError: Serialize + Debug;
     /// The type of the multi-reply stream.
     ///
-    /// If the client asks for multiple replies, this stream will be used to send them. Each
+    /// The replies of a method that can send more than one (see [`MethodReply::Multi`]). Each
     /// stream item is either a success [`Reply`] or an error of type [`Self::ReplyStreamError`].
     type ReplyStream: Stream<Item = ReplyStreamItem<Self::ReplyStreamParams, Self::ReplyStreamError>>
         + Unpin;
@@ -166,6 +166,12 @@ pub enum MethodReply<Params, ReplyStream, ReplyError, Upgrade = ()> {
     /// An error reply.
     Error(ReplyError),
     /// A multi-reply stream.
+    ///
+    /// A call that set `more` gets the replies of the stream up to the final one: the first that
+    /// doesn't set `continues`, or an error reply. Any other call gets the first reply alone,
+    /// without `continues`. The server drops the stream once it gave the final reply, and closes
+    /// the connection if the stream ends before then, as the client would wait for the final reply
+    /// forever.
     Multi(ReplyStream),
     /// A single reply confirming the upgrade that the call asked for (see [`Call::upgrade`]).
     ///

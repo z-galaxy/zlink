@@ -1795,6 +1795,11 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// - Set `Reply::set_continues(Some(true))` on every intermediate item and `Some(false)` on the
 ///   final one so that the client knows when the stream ends.
 ///
+/// The server sends the items of the stream up to the final one, and drops the stream then. A
+/// call that didn't set `more` gets the first item alone, without `continues`. A stream that ends
+/// before its final item leaves the client waiting for it, so the server closes the connection
+/// then.
+///
 /// Like systemd does, the interface description marks such a method with a
 /// `[Supports 'more' flag]` comment right before it.
 ///
@@ -1808,10 +1813,8 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// interface. Different streaming methods may use different error types; the macro combines them
 /// into a single type, `Interface::ReplyStreamError`.
 ///
-/// Note that, on the wire, an error reply terminates the stream — a client that receives an
-/// error reply should not expect any further items. The macro does not enforce this on the
-/// server side, so callers can still drain the rest of the stream if the server emits more items
-/// after an error.
+/// An error reply is final, as the Varlink specification has it: the server sends no item of the
+/// stream after it.
 ///
 /// ## Example
 ///

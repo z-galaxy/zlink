@@ -2,6 +2,7 @@
 mod handover;
 pub(crate) mod listener;
 mod multi;
+mod replies;
 mod select_all;
 pub mod service;
 
@@ -20,6 +21,7 @@ use core::{
 };
 use futures_util::{FutureExt, StreamExt};
 pub use multi::{MakeService, MultiServer, MultiStopped, Unsaved};
+use replies::{Replies, Unfinished};
 use select_all::SelectAll;
 use service::{MethodReply, TakeOver, Upgraded};
 
@@ -331,7 +333,7 @@ where
                     let id = reply_streams[idx].conn.id();
 
                     match item {
-                        Some(item) => {
+                        Some(Ok(item)) => {
                             #[cfg(feature = "std")]
                             let (item, fds) = item;
                             let conn = &mut reply_streams[idx].conn;
@@ -360,6 +362,13 @@ where
                                 }
                                 None => stopped = true,
                             }
+                        }
+                        Some(Err(Unfinished)) => {
+                            warn!(
+                                "The replies to client {} ended without the final one, closing it",
+                                id
+                            );
+                            reply_streams.swap_remove(idx);
                         }
                         None => {
                             trace!("Stream closed for client {}", id);
@@ -448,11 +457,12 @@ where
         MethodReply::Multi(s) => {
             trace!("Client {} now turning into a reply stream", conn.id());
 
-            return Ok(NextStep::Stream(s));
+            return Ok(NextStep::Stream(Replies::new(s, call.more())));
         }
     };
 
-    let reply = Reply::new(params).set_continues(Some(false));
+    // Only the replies to calls that set `more` can say whether more follow.
+    let reply = Reply::new(params);
     #[cfg(feature = "std")]
     conn.enqueue(&reply, reply_fds)?;
     #[cfg(not(feature = "std"))]
@@ -541,7 +551,7 @@ where
 /// Method reply stream and connection pair.
 #[derive(Debug)]
 struct ReplyStream<St, Sock: Socket> {
-    stream: St,
+    stream: Replies<St>,
     conn: Connection<Sock>,
 }
 
@@ -549,7 +559,7 @@ impl<St, Sock> ReplyStream<St, Sock>
 where
     Sock: Socket,
 {
-    fn new(stream: St, conn: Connection<Sock>) -> Self {
+    fn new(stream: Replies<St>, conn: Connection<Sock>) -> Self {
         Self { stream, conn }
     }
 }
@@ -559,7 +569,7 @@ enum NextStep<St, Upgrade> {
     /// Receive the next method call.
     Receive,
     /// Send the replies of the stream.
-    Stream(St),
+    Stream(Replies<St>),
     /// Hand the socket of the connection over to the state, since its upgrade was confirmed.
     Upgrade(Upgrade),
     /// Close the connection, since its upgrade was confirmed without any state to take it over
@@ -606,7 +616,7 @@ mod tests {
         let bytes_read = read.read(&mut buf).await.unwrap().bytes_read();
         assert_eq!(&buf[..bytes_read], b"\0raw");
         // The reply was sent before the socket was handed over.
-        assert_eq!(write.written_data(), b"{\"continues\":false}\0");
+        assert_eq!(write.written_data(), b"{}\0");
     }
 
     #[tokio::test]
@@ -762,10 +772,7 @@ mod tests {
         assert_eq!(calls.counted.get(), 1);
         let [conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
         // The call under way got its reply before the server stopped.
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
 
         // Another server serves the connection on, starting with the call that the first one read.
         Server::new(Sockets(Some(VecDeque::new())), stopped.service)
@@ -803,7 +810,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_cuts_off_a_reply_that_waits_for_its_client() {
-        // The client reads 4 bytes of the reply and makes room for more after a while, by which
+        // The client reads 1 byte of the reply and makes room for more after a while, by which
         // time the stop that the call raised has completed.
         let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Count\"}\0"];
         let socket = MockSocket::with_reads(
@@ -811,19 +818,16 @@ mod tests {
             #[cfg(feature = "std")]
             Vec::new(),
         )
-        .writing_in_chunks(4);
+        .writing_in_chunks(1);
         let calls = Rc::new(Calls::stopping_after(1));
         let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
         let [mut conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
-        assert_eq!(conn.write().write_half().written_data(), b"{\"co");
+        assert_eq!(conn.write().write_half().written_data(), b"{");
 
         // The connection has the rest of the reply to write, which goes once.
         conn.flush().await.unwrap();
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     }
 
     #[test]
@@ -893,7 +897,7 @@ mod tests {
     #[tokio::test]
     async fn upgrade_is_taken_over_once_its_reply_went_in_full() {
         // The reply that confirms the upgrade goes in full, and the server then stops, closing the
-        // upgraded connection, or the client reads 4 bytes of it and makes room for more after a
+        // upgraded connection, or the client reads 1 byte of it and makes room for more after a
         // while, by which time the stop has completed, and the server closes the connection without
         // handing it over.
         for chunked in [false, true] {
@@ -904,7 +908,7 @@ mod tests {
                 Vec::new(),
             );
             if chunked {
-                socket = socket.writing_in_chunks(4);
+                socket = socket.writing_in_chunks(1);
             }
             let calls = Rc::new(Calls::stopping_after(1));
             let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));
