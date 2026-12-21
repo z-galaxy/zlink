@@ -185,14 +185,6 @@ impl CodeGenerator {
         let field_name = field.name().to_snake_case();
         let rust_type = self.type_to_rust(field.ty())?;
 
-        // Check if the field type is optional.
-        let rust_type = if matches!(field.ty(), Type::Optional(_)) {
-            // The type_to_rust will already wrap in Option
-            rust_type
-        } else {
-            rust_type
-        };
-
         // Rename the field unless its identifier is spelled like its name. A raw identifier isn't,
         // although serde strips the `r#`.
         let safe_field_name = rust_ident(&field_name);
@@ -204,6 +196,13 @@ impl CodeGenerator {
 
         if !field_name_attr.is_empty() {
             self.writeln(&field_name_attr)?;
+        }
+
+        // A nullable field that's `None` is left out rather than sent as `null`, which a receiver
+        // takes for the same, so that a service of an older version of the interface, which doesn't
+        // have the field and may refuse it, can still be called.
+        if matches!(field.ty(), Type::Optional(_)) {
+            self.writeln("#[serde(skip_serializing_if = \"Option::is_none\")]")?;
         }
 
         self.writeln(&format!("pub {}: {},", safe_field_name, rust_type))?;

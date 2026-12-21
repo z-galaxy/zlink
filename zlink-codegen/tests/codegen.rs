@@ -116,9 +116,12 @@ method SetConfig(config: ?Config) -> ()
     let interface = Interface::try_from(idl).unwrap();
     let code = generate_interface(&interface).unwrap();
 
-    // Check that optional fields are handled.
-    assert!(code.contains("pub value: Option<String>"));
-    assert!(code.contains("pub enabled: Option<bool>"));
+    // Check that optional fields are handled, and left out of what's sent when they're `None`.
+    for field in ["pub value: Option<String>,", "pub enabled: Option<bool>,"] {
+        let skipped = format!("#[serde(skip_serializing_if = \"Option::is_none\")]\n    {field}");
+        assert!(code.contains(&skipped), "{code}");
+    }
+    assert_eq!(code.matches("skip_serializing_if").count(), 2, "{code}");
     assert!(code.contains("Option<Config>"));
 
     // Check that optional parameters are handled with references
@@ -573,12 +576,14 @@ fn keyword_struct_fields() {
             "    #[serde(rename = \"crate\")]\n",
             "    pub crate_: i64,\n",
             "    #[serde(rename = \"super\")]\n",
+            "    #[serde(skip_serializing_if = \"Option::is_none\")]\n",
             "    pub super_: Option<String>,\n",
             "    #[serde(rename = \"type\")]\n",
             "    pub r#type: String,\n",
             "    #[serde(rename = \"try\")]\n",
             "    pub r#try: bool,\n",
             "    #[serde(rename = \"gen\")]\n",
+            "    #[serde(skip_serializing_if = \"Option::is_none\")]\n",
             "    pub r#gen: Option<String>,\n",
             "}\n",
         ),
