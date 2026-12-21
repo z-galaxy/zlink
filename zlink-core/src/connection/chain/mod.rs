@@ -5,6 +5,7 @@ mod reply_stream;
 #[cfg(feature = "std")]
 use crate::Fd;
 use crate::{Call, Connection, Result, connection::Socket};
+use alloc::vec::Vec;
 use core::fmt::Debug;
 use futures_util::stream::Stream;
 use reply_stream::ChainResult;
@@ -25,6 +26,8 @@ pub struct Chain<'c, S: Socket> {
     pub(super) connection: &'c mut Connection<S>,
     pub(super) call_count: usize,
     pub(super) reply_count: usize,
+    // The indices of the calls that set `more`, among those that get replies.
+    more_calls: Vec<usize>,
 }
 
 impl<'c, S> Chain<'c, S>
@@ -46,12 +49,15 @@ where
         #[cfg(not(feature = "std"))]
         connection.write.enqueue_call(call)?;
 
-        let reply_count = if call.oneway() { 0 } else { 1 };
-        Ok(Chain {
+        let mut chain = Chain {
             connection,
-            call_count: 1,
-            reply_count,
-        })
+            call_count: 0,
+            reply_count: 0,
+            more_calls: Vec::new(),
+        };
+        chain.count(call);
+
+        Ok(chain)
     }
 
     /// Append another method call to the chain.
@@ -82,11 +88,8 @@ where
         self.connection.write.enqueue_call(call, fds)?;
         #[cfg(not(feature = "std"))]
         self.connection.write.enqueue_call(call)?;
+        self.count(call);
 
-        if !call.oneway() {
-            self.reply_count += 1;
-        };
-        self.call_count += 1;
         Ok(self)
     }
 
@@ -96,6 +99,11 @@ where
     /// that allows reading the replies.
     ///
     /// In std mode, each reply includes any file descriptors received.
+    ///
+    /// Only the replies to a call that set `more` may continue (see [`Call::more`]). Any other
+    /// reply that continues breaks the Varlink protocol, as the replies after it would be taken for
+    /// those to the next calls: the stream ends with [`Error::ProtocolViolation`] then, and the
+    /// connection receives nothing after it (see [`ReadConnection`]).
     ///
     /// The replies are of owned types (`DeserializeOwned`), as they can't borrow from the buffer
     /// that the connection reads into, which the next reply reuses. This limitation may be lifted
@@ -109,6 +117,8 @@ where
     ///
     /// [`StreamExt::boxed`]: futures_util::StreamExt::boxed
     /// [`StreamExt::boxed_local`]: futures_util::StreamExt::boxed_local
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
+    /// [`ReadConnection`]: super::ReadConnection
     pub async fn send<ReplyParams, ReplyError>(
         self,
     ) -> Result<impl Stream<Item = Result<ChainResult<ReplyParams, ReplyError>>> + Debug + 'c>
@@ -122,6 +132,7 @@ where
         Ok(reply_stream::new(
             self.connection.read_mut(),
             self.reply_count,
+            self.more_calls,
         ))
     }
 
@@ -143,6 +154,17 @@ where
         }
 
         Ok(())
+    }
+
+    // Counts an enqueued call.
+    fn count<Method>(&mut self, call: &Call<Method>) {
+        if !call.oneway() {
+            if call.more() {
+                self.more_calls.push(self.reply_count);
+            }
+            self.reply_count += 1;
+        }
+        self.call_count += 1;
     }
 }
 
@@ -421,6 +443,68 @@ mod tests {
         #[cfg(not(feature = "std"))]
         let user = conn.receive_reply::<User, ApiError>().await?;
         assert_eq!(user.unwrap().parameters().unwrap().id, 3);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replies_end_at_a_reply_that_continues_to_a_call_without_more() -> crate::Result<()> {
+        let responses = [
+            r#"{"parameters":{"id":1},"continues":true}"#,
+            r#"{"parameters":{"id":2}}"#,
+            r#"{"parameters":{"id":3},"continues":true}"#,
+            r#"{"parameters":{"id":4}}"#,
+        ];
+        let socket = MockSocket::with_responses(&responses);
+        let mut conn = Connection::new(socket);
+
+        // The oneway call gets no reply, so the replies are those of the other two.
+        let call1 = Call::new(GetUser { id: 0 }).set_oneway(true);
+        let call2 = Call::new(GetUser { id: 1 }).set_more(true);
+        let call3 = Call::new(GetUser { id: 3 });
+
+        {
+            #[cfg(feature = "std")]
+            let replies = conn
+                .chain_call::<GetUser>(&call1, vec![])?
+                .append(&call2, vec![])?
+                .append(&call3, vec![])?
+                .send::<User, ApiError>()
+                .await?;
+            #[cfg(not(feature = "std"))]
+            let replies = conn
+                .chain_call::<GetUser>(&call1)?
+                .append(&call2)?
+                .append(&call3)?
+                .send::<User, ApiError>()
+                .await?;
+
+            use futures_util::stream::StreamExt;
+            pin_mut!(replies);
+
+            for id in [1, 2] {
+                #[cfg(feature = "std")]
+                let (user, _fds) = replies.next().await.unwrap()?;
+                #[cfg(not(feature = "std"))]
+                let user = replies.next().await.unwrap()?;
+                assert_eq!(user.unwrap().parameters().unwrap().id, id);
+            }
+
+            // The call without `more` gets one reply, which can't continue.
+            let error = replies.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(error, crate::Error::ProtocolViolation),
+                "{error:?}"
+            );
+            assert!(replies.next().await.is_none());
+        }
+
+        // The connection receives nothing after it.
+        let result = conn.receive_reply::<User, ApiError>().await;
+        assert!(
+            matches!(result, Err(crate::Error::ProtocolViolation)),
+            "{result:?}"
+        );
 
         Ok(())
     }

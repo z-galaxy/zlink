@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::{
     fmt::{self, Debug},
     pin::Pin,
@@ -29,31 +30,34 @@ pub(crate) type ChainResult<Params, ReplyError> = reply::Result<Params, ReplyErr
 
 /// The stream of the replies to `reply_count` method calls, which `connection` receives.
 ///
-/// A call made with `more` gets replies until one doesn't continue. An error reply is the last
-/// reply to its call. The stream ends after any other error, as it can't tell which call the
+/// A call made with `more`, whose index among the calls is in `more_calls`, gets replies until one
+/// doesn't continue, and any other call one reply, which mustn't continue. An error reply is the
+/// last reply to its call. The stream ends after any other error, as it can't tell which call the
 /// replies after it belong to.
 pub(super) fn new<'c, Read, Params, ReplyError>(
     connection: &'c mut ReadConnection<Read>,
     reply_count: usize,
+    more_calls: Vec<usize>,
 ) -> ReplyStream<impl Stream<Item = Result<ChainResult<Params, ReplyError>>> + 'c>
 where
     Read: ReadHalf + 'c,
     Params: DeserializeOwned + Debug,
     ReplyError: DeserializeOwned + Debug,
 {
-    // State is (connection, current_index). The connection moves into the future that receives
-    // each reply, and back out with the reply, so that the read in flight stays in that future
-    // from one poll to the next: `ReadHalf::read` has to be cancel safe, but a read dropped while
-    // pending needn't have its task woken, so a stream that created the read afresh on each poll
-    // could wait for good.
+    // State is (connection, current_index, more_calls). The connection moves into the future that
+    // receives each reply, and back out with the reply, so that the read in flight stays in that
+    // future from one poll to the next: `ReadHalf::read` has to be cancel safe, but a read dropped
+    // while pending needn't have its task woken, so a stream that created the read afresh on each
+    // poll could wait for good.
     let replies = unfold(
-        (connection, 0),
-        move |(conn, mut current_index)| async move {
+        (connection, 0, more_calls),
+        move |(conn, mut current_index, more_calls)| async move {
             if current_index >= reply_count {
                 return None;
             }
 
-            let item = conn.receive_reply::<Params, ReplyError>().await;
+            let more = more_calls.binary_search(&current_index).is_ok();
+            let item = conn.receive_reply_to::<Params, ReplyError>(more).await;
             let item_ref = item.as_ref();
             #[cfg(feature = "std")]
             // In std mode, we need to ignore the FDs.
@@ -79,7 +83,7 @@ where
                 }
             }
 
-            Some((item, (conn, current_index)))
+            Some((item, (conn, current_index, more_calls)))
         },
     );
 

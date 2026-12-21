@@ -123,12 +123,32 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// member that the specification doesn't define. Vendor extensions, the members whose names
     /// have a `.`, are ignored.
     ///
+    /// Only the replies to a call that set `more` may continue (see [`Call::more`]), which this
+    /// method can't tell, unlike [`Connection::call_method`] and [`Chain::send`].
+    ///
     /// Returns the reply and any file descriptors received (std only).
     ///
     /// [`Error::VarlinkService`]: crate::Error::VarlinkService
     /// [`Error::UnknownErrorReply`]: crate::Error::UnknownErrorReply
+    /// [`Connection::call_method`]: super::Connection::call_method
+    /// [`Chain::send`]: super::Chain::send
     pub async fn receive_reply<'r, ReplyParams, ReplyError>(
         &'r mut self,
+    ) -> Result<RecvResult<reply::Result<ReplyParams, ReplyError>>>
+    where
+        ReplyParams: Deserialize<'r> + Debug,
+        ReplyError: Deserialize<'r> + Debug,
+    {
+        self.receive_reply_to(true).await
+    }
+
+    /// Receives the reply to a call, which set `more` or not.
+    ///
+    /// A reply that continues breaks the protocol where the call didn't set `more`, as the replies
+    /// after it would be taken for those to the next calls.
+    pub(super) async fn receive_reply_to<'r, ReplyParams, ReplyError>(
+        &'r mut self,
+        more: bool,
     ) -> Result<RecvResult<reply::Result<ReplyParams, ReplyError>>>
     where
         ReplyParams: Deserialize<'r> + Debug,
@@ -145,11 +165,19 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             Error(ReplyError),
         }
 
+        // An error reply ends its call whether it says that it continues or not, so only the others
+        // are checked.
+        let check_continues = |continues| match continues {
+            Some(true) if !more => Err(Fault::Protocol(crate::Error::ProtocolViolation)),
+            _ => Ok(()),
+        };
+
         self.read_message(|reply: serde_json::Result<Received<ReplyParams>>, json| {
             let error = match reply {
                 Ok(reply) => match reply.error {
                     Some(error) => error,
                     None => {
+                        check_continues(reply.continues)?;
                         let reply = Reply::new(reply.parameters).set_continues(reply.continues);
 
                         return Ok(Ok(reply));
@@ -160,7 +188,11 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                         error: Some(error), ..
                     }) => error,
                     // The parameters aren't of the type they're received as.
-                    Ok(_) => return Err(Fault::Message(e.into())),
+                    Ok(Received { continues, .. }) => {
+                        check_continues(continues)?;
+
+                        return Err(Fault::Message(e.into()));
+                    }
                     // A malformed reply, so `e` tells what's wrong with it.
                     Err(_) => return Err(Fault::Protocol(e.into())),
                 },

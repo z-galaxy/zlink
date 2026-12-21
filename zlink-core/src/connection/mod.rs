@@ -263,7 +263,13 @@ where
     /// Call a method and receive a reply.
     ///
     /// This is a convenience method that combines [`Connection::send_call`] and
-    /// [`Connection::receive_reply`].
+    /// [`Connection::receive_reply`]. Unlike the latter, it knows whether the reply may continue,
+    /// which only one to a call that set `more` may (see [`Call::more`]). Any other reply that
+    /// continues breaks the Varlink protocol, as the replies after it would be taken for those to
+    /// the next calls: the call fails with [`Error::ProtocolViolation`] then, and the connection
+    /// receives nothing after it (see [`ReadConnection`]).
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn call_method<'r, Method, ReplyParams, ReplyError>(
         &'r mut self,
         call: &Call<Method>,
@@ -279,7 +285,7 @@ where
         #[cfg(not(feature = "std"))]
         self.send_call(call).await?;
 
-        self.receive_reply().await
+        self.read.receive_reply_to(call.more()).await
     }
 
     /// Receive a method call over the socket.

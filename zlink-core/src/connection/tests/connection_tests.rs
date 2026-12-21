@@ -168,6 +168,92 @@ async fn no_call_goes_out_after_a_message_that_breaks_the_protocol() {
     assert_eq!(conn.write().write_half().written_data().len(), written);
 }
 
+#[tokio::test]
+async fn call_method_fails_on_a_reply_that_continues_to_a_call_without_more() {
+    use crate::{Call, Error};
+
+    for reply in [
+        r#"{"parameters":{"sum":3},"continues":true}"#,
+        // Whatever the parameters.
+        r#"{"parameters":{"total":3},"continues":true}"#,
+    ] {
+        let socket = MockSocket::with_responses(&[
+            reply,
+            r#"{"parameters":{"sum":4}}"#,
+            r#"{"parameters":{"sum":100}}"#,
+        ]);
+        let mut conn = Connection::new(socket);
+
+        let call = Call::new(Add { a: 1, b: 2 });
+        let result = conn.call_method::<_, Sum, AddError>(&call, []).await;
+        assert!(
+            matches!(result, Err(Error::ProtocolViolation)),
+            "{result:?}"
+        );
+        let written = conn.write().write_half().written_data().len();
+
+        // The replies after it aren't taken for those to the next calls, which aren't sent.
+        let call = Call::new(Add { a: 50, b: 50 });
+        let result = conn.call_method::<_, Sum, AddError>(&call, []).await;
+        assert!(
+            matches!(result, Err(Error::ProtocolViolation)),
+            "{result:?}"
+        );
+        assert_eq!(conn.write().write_half().written_data().len(), written);
+    }
+}
+
+#[tokio::test]
+async fn call_method_takes_replies_that_continue_to_a_call_with_more() {
+    use crate::Call;
+
+    let socket = MockSocket::with_responses(&[
+        r#"{"parameters":{"sum":3},"continues":true}"#,
+        r#"{"parameters":{"sum":4}}"#,
+    ]);
+    let mut conn = Connection::new(socket);
+
+    let call = Call::new(Add { a: 1, b: 2 }).set_more(true);
+    let (reply, _fds) = conn
+        .call_method::<_, Sum, AddError>(&call, [])
+        .await
+        .unwrap();
+    let reply = reply.unwrap();
+    assert_eq!(reply.parameters(), Some(&Sum { sum: 3 }));
+    assert_eq!(reply.continues(), Some(true));
+
+    let (reply, _fds) = conn.receive_reply::<Sum, AddError>().await.unwrap();
+    let reply = reply.unwrap();
+    assert_eq!(reply.parameters(), Some(&Sum { sum: 4 }));
+    assert_eq!(reply.continues(), None);
+}
+
+#[tokio::test]
+async fn call_method_takes_an_error_reply_for_the_last() {
+    use crate::Call;
+
+    // An error reply ends its call, even one that says that it continues, which it mustn't.
+    let socket = MockSocket::with_responses(&[
+        r#"{"error":"org.example.Overflow","continues":true}"#,
+        r#"{"parameters":{"sum":100}}"#,
+    ]);
+    let mut conn = Connection::new(socket);
+
+    let call = Call::new(Add { a: 1, b: u32::MAX });
+    let (reply, _fds) = conn
+        .call_method::<_, Sum, AddError>(&call, [])
+        .await
+        .unwrap();
+    assert_eq!(reply.unwrap_err(), AddError::Overflow);
+
+    let call = Call::new(Add { a: 50, b: 50 });
+    let (reply, _fds) = conn
+        .call_method::<_, Sum, AddError>(&call, [])
+        .await
+        .unwrap();
+    assert_eq!(reply.unwrap().parameters(), Some(&Sum { sum: 100 }));
+}
+
 #[derive(Debug, serde::Serialize)]
 struct Add {
     a: u32,
