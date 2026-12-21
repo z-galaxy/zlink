@@ -611,11 +611,9 @@ mod tests {
 
     #[tokio::test]
     async fn refused_upgrade_is_not_handed_over() {
-        let reads: [&[u8]; 3] = [
+        let reads: [&[u8]; 2] = [
             // An error reply refuses the upgrade.
             b"{\"method\":\"org.example.Refuse\",\"upgrade\":true}\0",
-            // A one-way call gets no reply that could confirm its upgrade.
-            b"{\"method\":\"org.example.Upgrade\",\"oneway\":true,\"upgrade\":true}\0",
             // The connection is still served after the above. A call that doesn't ask for an
             // upgrade doesn't get one either, even if the service confirms one.
             b"{\"method\":\"org.example.Upgrade\"}\0",
@@ -623,7 +621,22 @@ mod tests {
         let state = serve(&reads, TestService).await;
 
         let state = state.borrow();
-        assert_eq!(state.handled, 3);
+        assert_eq!(state.handled, 2);
+        assert!(state.upgraded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn call_with_conflicting_flags_closes_the_connection() {
+        // A call may set at most one of `oneway`, `more` and `upgrade`.
+        let reads: [&[u8]; 2] = [
+            b"{\"method\":\"org.example.Upgrade\",\"oneway\":true,\"upgrade\":true}\0",
+            // Not handled, since the connection is closed.
+            b"{\"method\":\"org.example.Upgrade\"}\0",
+        ];
+        let state = serve(&reads, TestService).await;
+
+        let state = state.borrow();
+        assert_eq!(state.handled, 0);
         assert!(state.upgraded.is_empty());
     }
 

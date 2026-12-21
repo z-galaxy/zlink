@@ -195,7 +195,7 @@ mod std {
 
     #[test]
     fn deserialize_call_with_all_flags() {
-        let json = r#"{"method":"org.example.test.Method","parameters":{"name":"test","value":42},"oneway":true,"more":false,"upgrade":true}"#;
+        let json = r#"{"method":"org.example.test.Method","parameters":{"name":"test","value":42},"oneway":true,"more":false,"upgrade":false}"#;
         let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
 
         match call.method() {
@@ -207,7 +207,22 @@ mod std {
         }
         assert!(call.oneway());
         assert!(!call.more());
-        assert!(call.upgrade());
+        assert!(!call.upgrade());
+    }
+
+    #[test]
+    fn deserialize_call_with_conflicting_flags() {
+        // A call may set at most one of its flags.
+        let jsons = [
+            r#"{"method":"org.example.test.Simple","oneway":true,"more":true}"#,
+            r#"{"method":"org.example.test.Simple","oneway":true,"upgrade":true}"#,
+            r#"{"method":"org.example.test.Simple","more":true,"upgrade":true}"#,
+            r#"{"method":"org.example.test.Simple","oneway":true,"more":true,"upgrade":true}"#,
+        ];
+        for json in jsons {
+            let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(json).unwrap_err();
+            assert!(err.to_string().contains("at most one of"), "{json}: {err}");
+        }
     }
 
     #[test]
@@ -487,10 +502,10 @@ mod std {
         assert_eq!(call.method(), &no_params());
 
         // The flags of the call are not affected.
-        let json = r#"{"oneway":true,"method":"org.example.test.AllOptional","more":true}"#;
+        let json = r#"{"more":true,"method":"org.example.test.AllOptional","oneway":false}"#;
         let call: Call<OptionalMethods<'_>> = serde_json::from_str(json).unwrap();
         assert_eq!(call.method(), &all_optional(None, None));
-        assert!(call.oneway());
+        assert!(!call.oneway());
         assert!(call.more());
         assert!(!call.upgrade());
     }

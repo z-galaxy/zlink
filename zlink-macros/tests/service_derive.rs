@@ -30,8 +30,13 @@ fn method_first() {
 
 #[test]
 fn flags_are_kept() {
-    let call = parse::<Svc>(r#"{"method":"org.example.metrics.Get","more":true,"oneway":true}"#);
+    let call = parse::<Svc>(r#"{"method":"org.example.metrics.Get","more":true}"#);
     assert!(call.more());
+    assert!(!call.oneway());
+    assert!(!call.upgrade());
+
+    let call = parse::<Svc>(r#"{"oneway":true,"method":"org.example.metrics.Get"}"#);
+    assert!(!call.more());
     assert!(call.oneway());
     assert!(!call.upgrade());
 }

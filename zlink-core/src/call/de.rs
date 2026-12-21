@@ -97,6 +97,11 @@ where
                 let oneway = oneway_cell.get().unwrap_or_default();
                 let more = more_cell.get().unwrap_or_default();
                 let upgrade = upgrade_cell.get().unwrap_or_default();
+                if [oneway, more, upgrade].iter().filter(|flag| **flag).count() > 1 {
+                    return Err(de::Error::custom(
+                        "a call may set at most one of `oneway`, `more` and `upgrade`",
+                    ));
+                }
 
                 Ok(Call {
                     method,
