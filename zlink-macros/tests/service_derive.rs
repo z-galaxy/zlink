@@ -386,16 +386,31 @@ async fn interface_descriptions_are_replied() {
 async fn unknown_methods_are_not_found() {
     let mut svc = svc();
 
+    // A method of an interface that the service doesn't have isn't found for want of the
+    // interface.
     for json in [
         r#"{"method":"org.example.nope.Get","parameters":{"x":1}}"#,
         r#"{"parameters":{"x":1},"method":"org.example.nope.Get"}"#,
     ] {
-        let expected = serde_json::to_string(&varlink_service::Error::MethodNotFound {
-            method: "org.example.nope.Get".into(),
+        let expected = serde_json::to_string(&varlink_service::Error::InterfaceNotFound {
+            interface: "org.example.nope".into(),
         })
         .unwrap();
         assert_eq!(
             handle(&mut svc, json).await,
+            Outcome::Error(expected),
+            "{json}"
+        );
+    }
+    // Any other method that the service doesn't have isn't found itself.
+    for method in ["org.example.log.Nope", "org.varlink.service.Nope", "Nope"] {
+        let json = format!(r#"{{"method":"{method}"}}"#);
+        let expected = serde_json::to_string(&varlink_service::Error::MethodNotFound {
+            method: method.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            handle(&mut svc, &json).await,
             Outcome::Error(expected),
             "{json}"
         );

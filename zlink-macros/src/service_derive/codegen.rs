@@ -329,6 +329,12 @@ impl<'a> Codegen<'a> {
                 method: ::std::borrow::Cow::Borrowed(&**__method),
             }
         });
+        let interface_not_found = self.varlink_error(quote! {
+            #krate::varlink_service::Error::InterfaceNotFound {
+                interface: ::std::borrow::Cow::Borrowed(__interface),
+            }
+        });
+        let descriptions = self.descriptions();
 
         let sock = &self.sock;
 
@@ -344,8 +350,17 @@ impl<'a> Codegen<'a> {
                 #method_call::#varlink(__method) => {
                     #varlink_replies
                 }
+                // The method isn't found for want of its interface, unless the service has it.
                 #method_call::#unknown(__method) => {
-                    #method_not_found
+                    match #krate::service::dispatch::interface_of(__method) {
+                        ::core::option::Option::Some(__interface)
+                            if __interface != #krate::varlink_service::INTERFACE_NAME.as_str()
+                                #(&& __interface != #descriptions.name().as_str())* =>
+                        {
+                            #interface_not_found
+                        }
+                        _ => #method_not_found,
+                    }
                 }
             }
         }

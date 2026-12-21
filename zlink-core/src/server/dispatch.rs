@@ -128,6 +128,11 @@ pub fn has_method(interface: &idl::Interface<'_>, method: &str) -> bool {
     interface.name().as_str() == name && interface.methods().any(|m| m.name().as_str() == member)
 }
 
+/// The name of the interface of `method`, a fully-qualified method name, if it has one.
+pub fn interface_of(method: &str) -> Option<&str> {
+    method.rsplit_once('.').map(|(interface, _)| interface)
+}
+
 /// Whether `a` and `b` are descriptions of interfaces of the same name.
 ///
 /// A service routes each call by the name of its interface, so its interfaces must all differ in
@@ -408,6 +413,15 @@ mod tests {
         ] {
             serde_json::from_str::<Call<Parsed<'_>>>(json).unwrap_err();
         }
+    }
+
+    #[test]
+    fn interfaces_of_methods() {
+        assert_eq!(
+            interface_of("org.example.ftl.Jump"),
+            Some("org.example.ftl")
+        );
+        assert_eq!(interface_of("Jump"), None);
     }
 
     #[test]

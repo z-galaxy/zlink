@@ -1487,7 +1487,8 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// - **`GetInfo`**: Returns the metadata of the service and a list of all its interfaces.
 /// - **`GetInterfaceDescription`**: Returns the IDL description of any of its interfaces, which
 ///   this macro generates at compile time from the method signatures and types.
-/// - **Unknown methods**: Return a `MethodNotFound` error naming the method.
+/// - **Unknown methods**: Return a `MethodNotFound` error naming the method, or an
+///   `InterfaceNotFound` error naming its interface, if the service has no such interface.
 /// - **Unknown interfaces** (in `GetInterfaceDescription`): Return an `InterfaceNotFound` error.
 /// - **Protocol upgrades**: Calls asking for their connection to be upgraded to another protocol
 ///   (the `upgrade` flag) get an `InvalidParameter` error naming `upgrade`, unless they are to a
@@ -2328,7 +2329,8 @@ pub fn interface(
 /// * The custom types of an interface are given by `types = [...]` on its
 ///   [`interface`](macro@interface) attribute, or on its methods.
 /// * A call to a method that the service doesn't have gets a `MethodNotFound` error that names the
-///   method, where a `service` block replies with the name `unknown`.
+///   method, or an `InterfaceNotFound` error that names its interface, if the service has no such
+///   interface, where a `service` block replies `MethodNotFound` with the name `unknown`.
 #[cfg(feature = "service")]
 #[deprecated(
     since = "0.9.0",
@@ -2383,7 +2385,8 @@ pub fn service(
 /// `org.example.metrics.Get` goes to the field whose interface is `org.example.metrics`, so the
 /// interfaces may have methods of the same name. A call to a method of `org.varlink.service` is
 /// answered by the service itself, and one to a method that no interface has gets a
-/// `MethodNotFound` error naming the method.
+/// `MethodNotFound` error naming the method, or an `InterfaceNotFound` error naming its interface,
+/// if the service has no such interface.
 ///
 /// If a call has a method of an interface but parameters that don't fit it, the call is
 /// malformed, which the server treats as it does any other malformed call, rather than as a call
