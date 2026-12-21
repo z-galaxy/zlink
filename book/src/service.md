@@ -659,6 +659,8 @@ The `Service` derive implements the standard `org.varlink.service` interface for
   time from your method signatures and the `types = [...]` list.
 * Calls to unknown methods or interfaces automatically get the standard `MethodNotFound` /
   `InterfaceNotFound` error replies, the former naming the method that was called.
+* Calls with parameters that don't fit their method, such as one that it doesn't have, get the
+  standard `InvalidParameter` error reply, naming the parameter.
 
 ## Socket activation and inherited sockets
 

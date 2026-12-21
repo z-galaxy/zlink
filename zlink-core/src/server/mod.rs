@@ -25,7 +25,7 @@ use replies::{Replies, Unfinished};
 use select_all::SelectAll;
 use service::{MethodReply, TakeOver, Upgraded};
 
-use crate::{Call, Connection, Reply, connection::Socket};
+use crate::{Connection, Reply, call::Incoming, connection::Socket, varlink_service};
 
 /// A server.
 ///
@@ -160,7 +160,7 @@ where
         }
         let mut reply_streams = Vec::<ReplyStream<Service::ReplyStream, Listener::Socket>>::new();
         let mut reply_stream_futures = Vec::new();
-        // Vec for futures from `Connection::receive_call`. Reused across iterations to avoid
+        // Vec for futures from `Connection::receive_incoming`. Reused across iterations to avoid
         // per-iteration allocations.
         let mut read_futures = Vec::new();
         // The futures serving the upgraded connections, along with the IDs of the connections.
@@ -203,7 +203,7 @@ where
                 // the futures holding them are dropped before `connections` changes.
                 let connections: &mut Vec<Connection<Listener::Socket>> =
                     unsafe { &mut *(&mut connections as *mut Vec<_>) };
-                read_futures.extend(connections.iter_mut().map(|c| c.receive_call()));
+                read_futures.extend(connections.iter_mut().map(|c| c.receive_incoming()));
             }
             let mut read_select_all = SelectAll::new(last_method_call_winner.map(|idx| idx + 1));
             for future in &mut read_futures {
@@ -424,7 +424,7 @@ where
 /// only `conn.peer_info()`, which reads nothing into it, and only enqueues the reply on `conn`.
 async fn handle_call<Sock, Service>(
     service: &mut Service,
-    call: Call<Service::MethodCall<'_>>,
+    call: Incoming<Service::MethodCall<'_>>,
     conn: &mut Connection<Sock>,
     #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
 ) -> crate::Result<NextStep<Service::ReplyStream, Service::Upgrade>>
@@ -432,6 +432,22 @@ where
     Sock: Socket,
     Service: service::Service<Sock>,
 {
+    let call = match call {
+        Incoming::Call(call) => call,
+        // The service never gets the call, which an error answers, unless it's oneway.
+        Incoming::InvalidParameter { oneway: true, .. } => return Ok(NextStep::Receive),
+        Incoming::InvalidParameter { parameter, .. } => {
+            let error = varlink_service::Error::InvalidParameter {
+                parameter: parameter.into(),
+            };
+            #[cfg(feature = "std")]
+            conn.enqueue(&error, alloc::vec![])?;
+            #[cfg(not(feature = "std"))]
+            conn.enqueue(&error)?;
+
+            return Ok(NextStep::Receive);
+        }
+    };
     #[cfg(feature = "std")]
     let (reply, reply_fds) = service.handle(&call, conn.peer_info(), fds).await;
     #[cfg(not(feature = "std"))]
@@ -587,11 +603,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        ReadyListener, Service,
+        Call, ReadyListener, Service,
         connection::{PeerInfo, socket::ReadHalf},
         service::{HandleResult, Infallible, ReplyStreamItem},
         test_utils::mock_socket::MockSocket,
-        varlink_service,
     };
 
     #[tokio::test]
@@ -673,6 +688,47 @@ mod tests {
         let state = state.borrow();
         assert_eq!(state.handled, 0);
         assert!(state.upgraded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn call_with_an_invalid_parameter_gets_an_error() {
+        // The calls whose parameter is of the wrong type or missing get an error, but for the
+        // oneway one, which gets no reply, and the one that asks for more replies gets the error
+        // alone. The connection is served on.
+        let reads: [&[u8]; 1] = [concat!(
+            "{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":1}}\0",
+            "{\"method\":\"org.example.Echo\",\"oneway\":true}\0",
+            "{\"method\":\"org.example.Echo\",\"more\":true}\0",
+            "{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":\"AAAAAAAA\"}}\0",
+        )
+        .as_bytes()];
+        let socket = MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        );
+        let echoed = Rc::new(Cell::new(0));
+        let server = Server::new(ReadyListener::new(socket), Echo(echoed.clone()));
+        let all_echoed = poll_fn(|cx| {
+            if echoed.get() == 1 {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+
+            Poll::Pending
+        });
+        let stopped = server.run_until(all_echoed).await.unwrap();
+
+        let [conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
+        let error = concat!(
+            "{\"error\":\"org.varlink.service.InvalidParameter\",",
+            "\"parameters\":{\"parameter\":\"name\"}}\0",
+        );
+        let reply = "{\"parameters\":{\"name\":\"AAAAAAAA\"}}\0";
+        assert_eq!(
+            core::str::from_utf8(conn.write().write_half().written_data()).unwrap(),
+            [error, error, reply].concat(),
+        );
     }
 
     #[tokio::test]

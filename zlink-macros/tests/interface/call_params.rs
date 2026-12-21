@@ -46,7 +46,7 @@ async fn method_with_optional_parameters() {
         );
     }
 
-    // They can still be passed, in part or in whole, and unknown ones are ignored.
+    // They can still be passed, in part or in whole, but no others.
     let json = optionals_call("Greet", Some(r#"{"times":2}"#));
     assert_eq!(
         dispatch(&mut service, &json).await.unwrap(),
@@ -57,11 +57,13 @@ async fn method_with_optional_parameters() {
         dispatch(&mut service, &json).await.unwrap(),
         r#"{"text":"hello you"}"#
     );
-    let json = optionals_call("Greet", Some(r#"{"times":2,"name":"you","unknown":0}"#));
+    let json = optionals_call("Greet", Some(r#"{"times":2,"name":"you"}"#));
     assert_eq!(
         dispatch(&mut service, &json).await.unwrap(),
         r#"{"text":"hello you hello you"}"#
     );
+    let json = optionals_call("Greet", Some(r#"{"times":2,"name":"you","unknown":0}"#));
+    dispatch(&mut service, &json).await.unwrap_err();
 }
 
 #[test_log::test(tokio::test)]

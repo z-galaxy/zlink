@@ -92,6 +92,31 @@ async fn per_interface_types() {
 }
 
 #[test_log::test(tokio::test)]
+async fn unknown_parameters() {
+    let mut greeter = Greeter;
+
+    // The methods of the service ignore the parameters that they don't have: refusing them would
+    // close the connection, as the method call type of the service loses which one didn't fit.
+    let json = r#"{"method":"org.example.greeter.Greet","parameters":{"name":"world","x":1}}"#;
+    assert_eq!(
+        dispatch(&mut greeter, json).await,
+        r#"{"text":"hello world"}"#
+    );
+
+    // Those of `org.varlink.service` refuse them, as they do in any service.
+    for json in [
+        r#"{"method":"org.varlink.service.GetInfo","parameters":{"x":1}}"#,
+        concat!(
+            r#"{"method":"org.varlink.service.GetInterfaceDescription","#,
+            r#""parameters":{"interface":"org.example.greeter","x":1}}"#
+        ),
+    ] {
+        serde_json::from_str::<Call<<Greeter as Service<MockSocket>>::MethodCall<'_>>>(json)
+            .unwrap_err();
+    }
+}
+
+#[test_log::test(tokio::test)]
 async fn vendor_extensions_are_ignored() {
     let mut greeter = Greeter;
     let json = r#"{"method":"org.example.greeter.Greet","org.x":1,"parameters":{"name":"world"}}"#;

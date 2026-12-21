@@ -105,6 +105,8 @@ mod tests;
 mod write_connection;
 #[cfg(feature = "std")]
 use crate::Fd;
+#[cfg(feature = "server")]
+use crate::call::Incoming;
 use crate::{
     Call, Result,
     reply::{self, Reply},
@@ -296,6 +298,17 @@ where
         Method: Deserialize<'m> + Debug,
     {
         self.read.receive_call().await
+    }
+
+    /// Receives a method call, as a server does (see [`ReadConnection::receive_incoming`]).
+    #[cfg(feature = "server")]
+    pub(crate) async fn receive_incoming<'m, Method>(
+        &'m mut self,
+    ) -> Result<RecvResult<Incoming<Method>>>
+    where
+        Method: Deserialize<'m> + Debug,
+    {
+        self.read.receive_incoming().await
     }
 
     /// Send a reply over the socket.

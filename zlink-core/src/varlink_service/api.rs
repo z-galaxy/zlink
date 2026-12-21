@@ -22,7 +22,10 @@ pub enum Method<'a> {
     )]
     GetInfo,
     /// Get the description of the specified interface.
-    #[serde(rename = "org.varlink.service.GetInterfaceDescription")]
+    #[serde(
+        rename = "org.varlink.service.GetInterfaceDescription",
+        deserialize_with = "interface_parameter"
+    )]
     GetInterfaceDescription {
         /// The interface to get the description for.
         #[serde(borrow)]
@@ -307,6 +310,24 @@ where
     OptionalParams::<NoParameters>::deserialize(deserializer).map(|_| ())
 }
 
+/// Deserialize the parameters of `GetInterfaceDescription`, which refuses any but `interface`.
+fn interface_parameter<'de, 'a, D>(
+    deserializer: D,
+) -> core::result::Result<InterfaceName<'a>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    'de: 'a,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Parameters<'a> {
+        #[serde(borrow)]
+        interface: InterfaceName<'a>,
+    }
+
+    Parameters::deserialize(deserializer).map(|parameters| parameters.interface)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,11 +480,15 @@ mod tests {
             Method::GetInterfaceDescription { interface } if *interface == "org.example"
         ));
 
-        // The interface can't be left out.
+        // The interface can't be left out, and no other parameter can be passed.
         let jsons = [
             r#"{"method":"org.varlink.service.GetInterfaceDescription"}"#,
             r#"{"method":"org.varlink.service.GetInterfaceDescription","parameters":{}}"#,
             r#"{"method":"org.varlink.service.GetInterfaceDescription","parameters":null}"#,
+            concat!(
+                r#"{"method":"org.varlink.service.GetInterfaceDescription","#,
+                r#""parameters":{"interface":"org.example","extra":1}}"#,
+            ),
         ];
         for json in jsons {
             serde_json::from_str::<Call<Method<'_>>>(json).unwrap_err();

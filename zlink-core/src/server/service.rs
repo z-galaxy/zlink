@@ -70,8 +70,17 @@ where
     /// [`crate::connection::WriteConnection::send_call`] documentation for an example).
     ///
     /// It also gets the vendor extensions of a call, the members whose names have a `.`, and should
-    /// ignore those that it doesn't know, as the specification recommends: a server closes the
-    /// connection on a call that it fails to be deserialized from.
+    /// ignore those that it doesn't know, as the specification recommends.
+    ///
+    /// A server closes the connection on a call that this type fails to be deserialized from,
+    /// unless the type fails on one of the parameters of the call and tells which. The server then
+    /// answers the call with an `org.varlink.service.InvalidParameter` error that names the
+    /// parameter, unless the call is oneway, and goes on serving the connection. A type that the
+    /// `Deserialize` derive implements tells which parameter it fails on, one that it doesn't have
+    /// (with `deny_unknown_fields`), that it needs and the call lacks, that the call passes twice
+    /// or whose value doesn't fit, unless it buffers the call before it reads the parameters, as an
+    /// untagged or an internally tagged enum does, or one with a `#[serde(flatten)]` field that
+    /// takes `parameters`.
     type MethodCall<'de>: Deserialize<'de> + Debug;
     /// The type of the successful reply.
     ///

@@ -1490,6 +1490,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// - **Unknown methods**: Return a `MethodNotFound` error naming the method, or an
 ///   `InterfaceNotFound` error naming its interface, if the service has no such interface.
 /// - **Unknown interfaces** (in `GetInterfaceDescription`): Return an `InterfaceNotFound` error.
+/// - **Invalid parameters**: Calls that pass a parameter that the method doesn't have, or a value
+///   that doesn't fit one that it has, or that leave out one that it needs, get an
+///   `InvalidParameter` error naming the parameter.
 /// - **Protocol upgrades**: Calls asking for their connection to be upgraded to another protocol
 ///   (the `upgrade` flag) get an `InvalidParameter` error naming `upgrade`, unless they are to a
 ///   method marked with `#[zlink(upgrade)]`. Calls to those that don't ask for an upgrade get an
@@ -2388,9 +2391,8 @@ pub fn service(
 /// `MethodNotFound` error naming the method, or an `InterfaceNotFound` error naming its interface,
 /// if the service has no such interface.
 ///
-/// If a call has a method of an interface but parameters that don't fit it, the call is
-/// malformed, which the server treats as it does any other malformed call, rather than as a call
-/// to an unknown method.
+/// A call to a method of an interface with parameters that don't fit it gets an `InvalidParameter`
+/// error naming the parameter, rather than being taken for a call to an unknown method.
 ///
 /// As calls are routed by the name of their interface, the interfaces of a service must all differ
 /// in name, and none can be `org.varlink.service`. That is checked at compile time, once the

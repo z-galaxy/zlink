@@ -227,7 +227,7 @@ impl Member<'static> {
 ///
 /// Deserializing it fails on a value that isn't a string, even where the method type takes any
 /// value, as the specification has servers close the connection on a call without a method name.
-struct MethodName<S>(S);
+pub(super) struct MethodName<S>(pub(super) S);
 
 impl<'de, S> DeserializeSeed<'de> for MethodName<S>
 where

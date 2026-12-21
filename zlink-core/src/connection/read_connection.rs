@@ -4,6 +4,8 @@
 use core::ops::RangeInclusive;
 use core::{fmt::Debug, str::from_utf8};
 
+#[cfg(feature = "server")]
+use crate::call::Incoming;
 #[cfg(all(feature = "std", target_os = "linux"))]
 use crate::connection::PassedCredentials;
 use crate::{Result, varlink_service};
@@ -241,6 +243,19 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             Err(e) => Err(Fault::Message(e.into())),
         })
         .await
+    }
+
+    /// Receives a method call, as a server does, which answers a well-formed call whose parameters
+    /// don't fit its method with an error, rather than drop the connection (see [`Incoming`]).
+    #[cfg(feature = "server")]
+    pub(crate) async fn receive_incoming<'m, Method>(
+        &'m mut self,
+    ) -> Result<RecvResult<Incoming<Method>>>
+    where
+        Method: Deserialize<'m> + Debug,
+    {
+        self.read_message(|call, json| Ok(Incoming::new(call, json)?))
+            .await
     }
 
     /// Make sure a complete message is buffered, reading from the socket until one is.
@@ -537,6 +552,12 @@ enum Fault {
 impl From<crate::Error> for Fault {
     fn from(e: crate::Error) -> Self {
         Fault::Message(e)
+    }
+}
+
+impl From<serde_json::Error> for Fault {
+    fn from(e: serde_json::Error) -> Self {
+        Fault::Message(e.into())
     }
 }
 

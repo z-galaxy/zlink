@@ -7,6 +7,10 @@ mod ser;
 mod params;
 #[doc(hidden)]
 pub use params::OptionalParams;
+#[cfg(feature = "server")]
+mod incoming;
+#[cfg(feature = "server")]
+pub(crate) use incoming::Incoming;
 
 #[cfg(test)]
 mod tests;

@@ -425,7 +425,7 @@ fn generate_method_call_enum(
             let variant_name = format_ident!("{}", method.varlink_name);
             let params_name = method_params_name(user_methods_name, method);
 
-            let params_struct = generate_params_struct(method, &params_name);
+            let params_struct = generate_params_struct(method, &params_name, with_wrapper);
             let variant = quote! {
                 #[serde(rename = #full_path)]
                 #variant_name(#[serde(borrow)] #crate_path::OptionalParams<#params_name<'__de>>)
@@ -488,7 +488,16 @@ fn generate_method_call_enum(
 }
 
 /// Generate the struct that the parameters of a call to `method` are deserialized into.
-fn generate_params_struct(method: &MethodInfo, struct_name: &Ident) -> TokenStream {
+///
+/// The struct refuses the parameters that the method doesn't have, which the server answers with
+/// an `InvalidParameter` error. Those of a `service` block's method, which takes some, ignore them
+/// instead: the method call type of such a service is an untagged enum, which loses the parameter
+/// that didn't fit, so the server would close the connection.
+fn generate_params_struct(
+    method: &MethodInfo,
+    struct_name: &Ident,
+    in_service_block: bool,
+) -> TokenStream {
     // Only include serialized params (exclude peer info params).
     let params: Vec<_> = method.serialized_params().collect();
     let marker = marker_name(&params);
@@ -510,9 +519,7 @@ fn generate_params_struct(method: &MethodInfo, struct_name: &Ident) -> TokenStre
             #field_name: #converted_ty,
         }
     });
-    // Unlike a method with parameters, which ignores the ones it doesn't know, a method that takes
-    // none rejects any.
-    let deny_unknown_fields = if params.is_empty() {
+    let deny_unknown_fields = if !in_service_block || params.is_empty() {
         quote! { #[serde(deny_unknown_fields)] }
     } else {
         quote! {}

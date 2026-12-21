@@ -719,7 +719,7 @@ where
     // borrow of `conn` doesn't cover, and nothing writes to that allocation while the call lives:
     // `handle_call` reads nothing into the buffer (see its documentation), and `conn` isn't dropped
     // before the call is.
-    let handling = match unsafe { &mut *conn_ptr }.receive_call().await {
+    let handling = match unsafe { &mut *conn_ptr }.receive_incoming().await {
         #[cfg(feature = "std")]
         Ok((call, fds)) => handle_call(&mut service, call, &mut conn, fds).await,
         #[cfg(not(feature = "std"))]
@@ -1173,6 +1173,30 @@ mod tests {
             }
         }
         panic!("the server didn't serve the second connection");
+    }
+
+    #[test]
+    fn call_with_an_invalid_parameter_keeps_its_connection() {
+        // The first call gets an error, as its parameter is of the wrong type, and the connection
+        // is served on.
+        let echo: &[u8] =
+            b"{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":\"AAAAAAAA\"}}\0";
+        let invalid: &[u8] = b"{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":1}}\0";
+        let sockets = [socket(&[invalid, echo])];
+        let echoed = Rc::new(Cell::new(0));
+        let server = MultiServer::new(Sockets(Some(sockets.into())), |_| Echo(echoed.clone()));
+
+        let mut run = pin!(server.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
+                result.unwrap();
+                assert_eq!(echoed.get(), 1);
+
+                return;
+            }
+        }
+        panic!("the server didn't serve the call after the invalid one");
     }
 
     #[tokio::test]
