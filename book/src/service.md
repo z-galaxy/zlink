@@ -676,6 +676,13 @@ umask at `bind` time also hides the tag from other users. Like `sd-varlink`, zli
 inode when `bind` was given an absolute path; listeners adopted from a file descriptor or bound
 to a relative path only get the `listen` tag, since their inode cannot be located safely.
 
+The inode appears in the file system as soon as `bind` creates it, but clients can only connect
+to the socket once it listens, so a client that waits for the inode to appear, watching the file
+system with `inotify(7)`, may try too early. Once the listener is tagged, zlink hence updates the
+timestamps of the inode, on Linux, as the [Varlink specification][uapi-listening] recommends:
+clients retry on the change of attributes that this reports. As with the `entrypoint` tag, only the
+inode of an absolute path is updated.
+
 A service can publish attributes of its own on its entrypoint inode with `Listener::set_xattr`, so
 that clients and tooling learn something about it before connecting. systemd's user database, for
 instance, reads `user.userdb.uid` and friends to skip providers that cannot serve a query. The
@@ -717,3 +724,4 @@ and answering the calls of `org.varlink.service` itself.
 [`LocalSet`]: https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html
 [`LocalRuntime`]: https://docs.rs/tokio/latest/tokio/runtime/struct.LocalRuntime.html
 [`Fd`]: https://docs.rs/zlink/latest/zlink/struct.Fd.html
+[uapi-listening]: https://uapi-group.org/specifications/specs/varlink/#listening-sockets-and-access-control
