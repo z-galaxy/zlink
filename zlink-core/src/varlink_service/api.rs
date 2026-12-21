@@ -471,6 +471,23 @@ mod tests {
     }
 
     #[test]
+    fn vendor_extensions_are_ignored() {
+        let json = r#"{"method":"org.varlink.service.GetInfo","org.example.x":{"y":1}}"#;
+        let call: Call<Method<'_>> = serde_json::from_str(json).unwrap();
+        assert!(matches!(call.method(), Method::GetInfo));
+
+        let json = concat!(
+            r#"{"method":"org.varlink.service.GetInterfaceDescription","org.example.x":[],"#,
+            r#""parameters":{"interface":"org.example"}}"#,
+        );
+        let call: Call<Method<'_>> = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            call.method(),
+            Method::GetInterfaceDescription { interface } if *interface == "org.example"
+        ));
+    }
+
+    #[test]
     fn get_interface_description_call() {
         let json = r#"{
             "method": "org.varlink.service.GetInterfaceDescription",

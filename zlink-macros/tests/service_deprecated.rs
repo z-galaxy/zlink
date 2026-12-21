@@ -91,6 +91,27 @@ async fn per_interface_types() {
     assert!(!music.contains("Book"), "{music}");
 }
 
+#[test_log::test(tokio::test)]
+async fn vendor_extensions_are_ignored() {
+    let mut greeter = Greeter;
+    let json = r#"{"method":"org.example.greeter.Greet","org.x":1,"parameters":{"name":"world"}}"#;
+    assert_eq!(
+        dispatch(&mut greeter, json).await,
+        r#"{"text":"hello world"}"#
+    );
+
+    let json = r#"{"method":"org.varlink.service.GetInfo","org.x":[]}"#;
+    let info = dispatch(&mut greeter, json).await;
+    assert!(info.starts_with(r#"{"vendor":"Test Vendor""#), "{info}");
+
+    let json = concat!(
+        r#"{"method":"org.varlink.service.GetInterfaceDescription","org.x":{},"#,
+        r#""parameters":{"interface":"org.example.greeter"}}"#
+    );
+    let description = dispatch(&mut greeter, json).await;
+    assert!(description.contains("method Greet("), "{description}");
+}
+
 /// The description of `interface` that `service` replies with.
 async fn description<S>(service: &mut S, interface: &str) -> String
 where

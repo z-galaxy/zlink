@@ -68,6 +68,10 @@ where
     /// an object containing `method` and `parameter` fields. This can be easily achieved using the
     /// `serde::Deserialize` derive (See the code snippet in
     /// [`crate::connection::WriteConnection::send_call`] documentation for an example).
+    ///
+    /// It also gets the vendor extensions of a call, the members whose names have a `.`, and should
+    /// ignore those that it doesn't know, as the specification recommends: a server closes the
+    /// connection on a call that it fails to be deserialized from.
     type MethodCall<'de>: Deserialize<'de> + Debug;
     /// The type of the successful reply.
     ///

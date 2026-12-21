@@ -824,6 +824,45 @@ async fn receive_reply_unknown_error_with_parameters() {
 }
 
 #[tokio::test]
+async fn receive_reply_with_unknown_members() {
+    // Vendors can only add members whose names have a `.`.
+    for read in [
+        &b"{\"parameters\":{\"field\":\"value\"},\"extra\":1}\0"[..],
+        b"{\"error\":\"org.example.NotFound\",\"extra\":1}\0",
+        b"{\"X-Extra\":{},\"continues\":false}\0",
+    ] {
+        let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+        let result = conn.receive_reply::<FieldReply, TestError>().await;
+        assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn receive_reply_with_vendor_extensions() {
+    let read =
+        b"{\"org.example\":{\"x\":1},\"parameters\":{\"field\":\"value\"},\"continues\":true}\0\
+                 {\"error\":\"org.example.NotFound\",\"com.example.a\":[]}\0";
+    let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+    let result = conn.receive_reply::<FieldReply, TestError>().await.unwrap();
+    #[cfg(feature = "std")]
+    let (reply, _fds) = result;
+    #[cfg(not(feature = "std"))]
+    let reply = result;
+    let reply = reply.unwrap();
+    assert_eq!(reply.parameters().unwrap().field.as_deref(), Some("value"));
+    assert_eq!(reply.continues(), Some(true));
+
+    let result = conn.receive_reply::<FieldReply, TestError>().await.unwrap();
+    #[cfg(feature = "std")]
+    let (reply, _fds) = result;
+    #[cfg(not(feature = "std"))]
+    let reply = result;
+    assert_eq!(reply.unwrap_err(), TestError::NotFound);
+}
+
+#[tokio::test]
 async fn receive_reply_unknown_error_with_escaped_name() {
     // The escape makes the name a string that can't be borrowed from the message.
     let socket = MockSocket::with_responses(&[r#"{"error":"org.example.\u0055nknown"}"#]);

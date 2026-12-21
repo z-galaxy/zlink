@@ -330,6 +330,14 @@ mod tests {
             call.method(),
             Parsed::Get(Method::Get { key: "a" })
         ));
+
+        // Vendor extensions go to the method type, which ignores them.
+        let call =
+            self::call(r#"{"method":"org.example.Get","org.x":[1],"parameters":{"key":"a"}}"#);
+        assert!(matches!(
+            call.method(),
+            Parsed::Get(Method::Get { key: "a" })
+        ));
     }
 
     #[test]
@@ -343,8 +351,9 @@ mod tests {
         // The parameters borrow from the input.
         assert!(json.as_bytes().as_ptr_range().contains(&key.as_ptr()));
 
-        // Fields that a call doesn't have are skipped.
-        let call = self::call(r#"{"x":[1],"method":"org.example.Get","parameters":{"key":"a"}}"#);
+        // Vendor extensions are skipped.
+        let call =
+            self::call(r#"{"org.x":[1],"method":"org.example.Get","parameters":{"key":"a"}}"#);
         assert!(matches!(
             call.method(),
             Parsed::Get(Method::Get { key: "a" })
@@ -357,7 +366,8 @@ mod tests {
             r#"{"method":"org.example.Ping"}"#,
             r#"{"more":true,"method":"org.example.Ping"}"#,
             r#"{"parameters":null,"method":"org.example.Ping"}"#,
-            r#"{"x":1,"method":"org.example.Ping"}"#,
+            r#"{"org.x":1,"method":"org.example.Ping"}"#,
+            r#"{"method":"org.example.Ping","org.x":1}"#,
         ] {
             assert!(
                 matches!(call(json).method(), Parsed::Get(Method::Ping)),
@@ -394,7 +404,7 @@ mod tests {
             r#"{"parameters":{"key":"a"},"parameters":{"key":"b"},"method":"org.example.Get"}"#,
             r#"{"parameters":null,"parameters":{"key":"b"},"method":"org.example.Get"}"#,
             r#"{"method":"org.example.Get","method":"org.example.Ping","parameters":{"key":"a"}}"#,
-            r#"{"x":1,"method":"org.example.Get","method":"org.example.Ping"}"#,
+            r#"{"org.x":1,"method":"org.example.Get","method":"org.example.Ping"}"#,
         ] {
             serde_json::from_str::<Call<Parsed<'_>>>(json).unwrap_err();
         }

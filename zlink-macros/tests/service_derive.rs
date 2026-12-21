@@ -124,7 +124,7 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
             r#"{"parameters":null,"method":"org.example.second.Get"}"#,
             "Second",
         ),
-        (r#"{"x":1,"method":"org.example.second.Get"}"#, "Second"),
+        (r#"{"org.x":1,"method":"org.example.second.Get"}"#, "Second"),
         (
             r#"{"parameters":{"name":"a"},"method":"org.example.second.Name"}"#,
             "Second",
@@ -134,7 +134,7 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
             "First",
         ),
         (
-            r#"{"x":1,"method":"org.varlink.service.GetInfo"}"#,
+            r#"{"org.x":1,"method":"org.varlink.service.GetInfo"}"#,
             "GetInfo",
         ),
     ] {
@@ -147,7 +147,7 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
     for json in [
         r#"{"parameters":null,"method":"org.example.second.Nope"}"#,
         r#"{"parameters":{"a":1},"method":"org.example.third.Get"}"#,
-        r#"{"x":1,"method":"org.example.third.Get"}"#,
+        r#"{"org.x":1,"method":"org.example.third.Get"}"#,
     ] {
         let call = parse::<Generated>(json);
         let name = json
@@ -168,6 +168,30 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
             serde_json::from_str::<Call<<Generated as Service<MockSocket>>::MethodCall<'_>>>(json);
         assert!(result.is_err(), "{json}");
     }
+}
+
+#[test]
+fn vendor_extensions_are_ignored() {
+    // Those after `method` reach the method type of the interface, wherever it's implemented.
+    for json in [
+        r#"{"method":"org.varlink.service.GetInfo","org.x":1}"#,
+        r#"{"org.x":1,"method":"org.varlink.service.GetInfo"}"#,
+    ] {
+        assert_eq!(method_of(&parse::<Svc>(json)), "GetInfo", "{json}");
+        let got = method_of(&parse::<Generated>(json));
+        assert!(got.contains("GetInfo"), "{json}: {got}");
+    }
+    let json = concat!(
+        r#"{"method":"org.varlink.service.GetInterfaceDescription","org.x":[],"#,
+        r#""parameters":{"interface":"org.example.log"}}"#
+    );
+    let got = method_of(&parse::<Svc>(json));
+    assert!(got.contains("org.example.log"), "{got}");
+    let json = r#"{"method":"org.example.metrics.Tag","org.x":{},"parameters":{"tag":"a"}}"#;
+    assert_eq!(method_of(&parse::<Svc>(json)), r#"Tag { tag: "a" }"#);
+    let json = r#"{"method":"org.example.second.Get","org.x":1}"#;
+    let got = method_of(&parse::<Generated>(json));
+    assert!(got.contains("Second"), "{got}");
 }
 
 #[test]

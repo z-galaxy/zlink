@@ -254,15 +254,65 @@ mod std {
     }
 
     #[test]
-    fn deserialize_call_with_extra_fields() {
-        let json =
-            r#"{"method":"org.example.test.Simple","extra":"ignored","oneway":true,"unknown":42}"#;
+    fn deserialize_call_with_unknown_members() {
+        let jsons = [
+            r#"{"method":"org.example.test.Simple","extra":"ignored","oneway":true}"#,
+            r#"{"oneway":true,"unknown":42,"method":"org.example.test.Simple"}"#,
+            r#"{"X-Extra":{},"method":"org.example.test.Simple"}"#,
+        ];
+        for json in jsons {
+            let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(json).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{json}: {err}");
+            // Whatever the method type, even one that takes any member.
+            let err = serde_json::from_str::<Call<Value>>(json).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn deserialize_call_with_vendor_extensions() {
+        // A method type that doesn't read the members that vendors add ignores them, whatever they
+        // hold.
+        let json = r#"{"org.example":{"x":1},"method":"org.example.test.Simple","oneway":true,"com.example.a":[]}"#;
         let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
 
         assert!(matches!(call.method(), TestServiceMethods::Simple));
         assert!(call.oneway());
         assert!(!call.more());
         assert!(!call.upgrade());
+    }
+
+    #[test]
+    fn vendor_extensions_reach_the_method_type() {
+        let json = concat!(
+            r#"{"method":"org.example.test.Simple","org.example":{"traceId":"abc"},"#,
+            r#""oneway":true,"com.ex\u0061mple.a":[1]}"#,
+        );
+
+        // A method type that takes any member gets them, so that a relay passes them on, say.
+        let call: Call<Value> = serde_json::from_str(json).unwrap();
+        assert!(call.oneway());
+        assert_eq!(call.method()["org.example"]["traceId"], "abc");
+        // Their names can have escapes.
+        assert_eq!(call.method()["com.example.a"][0], 1);
+        let relayed = serde_json::to_value(&call).unwrap();
+        assert_eq!(relayed, serde_json::from_str::<Value>(json).unwrap());
+
+        // One that reads one of them gets it.
+        #[derive(Debug, Deserialize)]
+        struct Traced<'a> {
+            method: &'a str,
+            #[serde(rename = "org.example", borrow)]
+            trace: Trace<'a>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Trace<'a> {
+            #[serde(rename = "traceId")]
+            id: &'a str,
+        }
+        let call: Call<Traced<'_>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.method().method, "org.example.test.Simple");
+        assert_eq!(call.method().trace.id, "abc");
     }
 
     #[test]

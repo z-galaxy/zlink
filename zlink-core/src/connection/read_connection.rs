@@ -10,14 +10,14 @@ use crate::{Result, varlink_service};
 
 use super::{
     BUFFER_SIZE, Call, MAX_BUFFER_SIZE,
-    reply::{self, Reply},
+    reply::{self, Received, Reply},
     rewind::Rewind,
     socket::ReadHalf,
 };
 #[cfg(feature = "std")]
 use alloc::collections::VecDeque;
-use alloc::{string::String, vec::Vec};
-use serde::Deserialize;
+use alloc::vec::Vec;
+use serde::{Deserialize, de::IgnoredAny};
 
 #[cfg(feature = "std")]
 use std::os::fd::OwnedFd;
@@ -108,6 +108,9 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// other errors that `ReplyError` can't be deserialized from, e.g. ones that the client doesn't
     /// know, as [`Error::UnknownErrorReply`].
     ///
+    /// A reply with a member that the Varlink specification doesn't define fails to deserialize,
+    /// unless it's a vendor extension, whose name has a `.`: those are ignored.
+    ///
     /// Returns the reply and any file descriptors received (std only).
     ///
     /// [`Error::VarlinkService`]: crate::Error::VarlinkService
@@ -123,16 +126,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         // error replies have. Error replies, and replies that fail to deserialize, are then
         // deserialized again as the kind they are, so serde can tell what doesn't match in them.
         #[derive(Debug, Deserialize)]
-        struct ReplyMsg<ReplyParams> {
-            error: Option<String>,
-            parameters: Option<ReplyParams>,
-            continues: Option<bool>,
-        }
-        #[derive(Debug, Deserialize)]
-        struct ErrorName {
-            error: Option<String>,
-        }
-        #[derive(Debug, Deserialize)]
         #[serde(untagged)]
         enum KnownError<'m, ReplyError> {
             #[serde(borrow)]
@@ -140,15 +133,21 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             Error(ReplyError),
         }
 
-        self.read_message(|msg: serde_json::Result<ReplyMsg<ReplyParams>>, json| {
-            let error = match msg {
-                Ok(msg) => match msg.error {
+        self.read_message(|reply: serde_json::Result<Received<ReplyParams>>, json| {
+            let error = match reply {
+                Ok(reply) => match reply.error {
                     Some(error) => error,
-                    None => return Ok(Ok(Reply::new(msg.parameters).set_continues(msg.continues))),
+                    None => {
+                        let reply = Reply::new(reply.parameters).set_continues(reply.continues);
+
+                        return Ok(Ok(reply));
+                    }
                 },
-                Err(e) => match serde_json::from_str::<ErrorName>(json) {
-                    Ok(ErrorName { error: Some(error) }) => error,
-                    // Not an error reply, so `e` tells what's wrong with it.
+                Err(e) => match serde_json::from_str::<Received<IgnoredAny>>(json) {
+                    Ok(Received {
+                        error: Some(error), ..
+                    }) => error,
+                    // Not an error reply, or a malformed one, so `e` tells what's wrong with it.
                     _ => return Err(e.into()),
                 },
             };
