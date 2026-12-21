@@ -1534,8 +1534,12 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// * `#[zlink(rename = "paramName")]` - Custom serialized parameter name. **Required** for
 ///   parameter names starting with `_` (the Rust convention for unused parameters), since such
 ///   names are not valid in the Varlink IDL.
-/// * `#[zlink(fds)]` - Mark this parameter, of type `Vec<OwnedFd>`, to receive the file descriptors
-///   sent along with the call. See [File Descriptors](#file-descriptors).
+/// * `#[zlink(fds)]` - Mark this parameter, of type `Vec<OwnedFd>`, or `[OwnedFd; N]` for exactly
+///   `N`, to receive the file descriptors sent along with the call. See [File
+///   Descriptors](#file-descriptors).
+/// * `#[zlink(fd_index)]` - Mark this parameter, of a method that takes an array of file
+///   descriptors, as one that references them by their index. See [File
+///   Descriptors](#file-descriptors).
 /// * `#[zlink(peer_info)]` - Mark this parameter, of type `PeerInfo<'_, Sock>`, to receive what is
 ///   known of the peer that made the call, such as its credentials. See [Peer Info
 ///   Parameter](#peer-info-parameter). **Requires an explicit generic socket type parameter**
@@ -1737,17 +1741,19 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// # File Descriptors
 ///
 /// A method receives the file descriptors that a call comes with through a parameter marked with
-/// `#[zlink(fds)]`, of type `Vec<OwnedFd>`, which isn't a parameter of the method on the wire. A
-/// method marked with `#[zlink(return_fds)]` returns the file descriptors to send along with its
-/// reply, as `(Reply, FDs)`, where `Reply` can also be a `Result`, and `FDs` any collection
-/// (`IntoIterator`) of things that convert into `zlink::Fd`. So the file descriptors
-/// can be owned (`Vec<OwnedFd>`), shared (`Vec<Arc<File>>`), or borrowed (`[BorrowedFd<'_>; 1]`)
-/// from the interface or the [state](#shared-state) of the service, which keeps them open:
+/// `#[zlink(fds)]`, of type `Vec<OwnedFd>`, or `[OwnedFd; N]` for a method that takes exactly `N`,
+/// which isn't a parameter of the method on the wire. A method marked with `#[zlink(return_fds)]`
+/// returns the file descriptors to send along with its reply, as `(Reply, FDs)`, where `Reply` can
+/// also be a `Result`, and `FDs` any collection (`IntoIterator`) of things that convert into
+/// `zlink::Fd`. So the file descriptors can be owned (`Vec<OwnedFd>`), shared (`Vec<Arc<File>>`),
+/// or borrowed (`[BorrowedFd<'_>; 1]`) from the interface or the [state](#shared-state) of the
+/// service, which keeps them open:
 ///
 /// ```rust
 /// use serde::Serialize;
 /// use std::{
 ///     fs::File,
+///     io::IsTerminal,
 ///     os::fd::{AsFd, BorrowedFd, OwnedFd},
 /// };
 /// use zlink::{interface, introspect};
@@ -1784,13 +1790,52 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///     async fn count(&self, #[zlink(fds)] fds: Vec<OwnedFd>) -> Opened {
 ///         Opened { count: fds.len() as u32 }
 ///     }
+///
+///     /// The number of terminals among the files that `input` and `output` reference, by their
+///     /// index among the file descriptors of the call, which comes with exactly two.
+///     async fn count_terminals(
+///         &self,
+///         #[zlink(fd_index)] input: u32,
+///         #[zlink(fd_index)] output: u32,
+///         #[zlink(fds)] fds: [OwnedFd; 2],
+///     ) -> Opened {
+///         let terminals = [input, output]
+///             .into_iter()
+///             .filter_map(|index| fds.get(index as usize))
+///             .filter(|fd| fd.is_terminal())
+///             .count();
+///
+///         Opened { count: terminals as u32 }
+///     }
 /// }
 /// ```
 ///
 /// As the Varlink specification has it, a service receives file descriptors only if one of its
 /// interfaces has a method that takes them (see `Service::RECEIVES_FDS`): the server of any other
 /// service has its connections read without them, and their sockets refuse them where the kernel
-/// can.
+/// can. The parameters of a call reference the file descriptors that it comes with by their index
+/// among them, as the specification has it. A method that takes an array of file descriptors is
+/// called only with as many as the array holds: a call that comes with more or fewer gets the
+/// `org.varlink.service.InvalidParameter` error, as the specification recommends, and the method
+/// isn't called. The file descriptors aren't a parameter on the wire, so the error names one that
+/// references them by their index, marked with `#[zlink(fd_index)]`, as it's named on the wire: the
+/// first, if several are. A method that takes an array has to mark one, and only such a method can.
+/// Only the number of file descriptors is checked: the method still has to check that each index
+/// that it's called with is within the array, as `count_terminals` does with `get`. A method that
+/// takes a `Vec` gets any number of them, and has to cope with a call that comes with more or fewer
+/// than it expects, so it can't mark a parameter with `#[zlink(fd_index)]`:
+///
+/// ```rust,compile_fail,E0277
+/// use std::os::fd::OwnedFd;
+///
+/// struct Files;
+///
+/// #[zlink::interface("org.example.files")]
+/// impl Files {
+///     // error: `Vec<OwnedFd>` isn't an array of file descriptors
+///     async fn close(&self, #[zlink(fd_index)] file: u32, #[zlink(fds)] fds: Vec<OwnedFd>) {}
+/// }
+/// ```
 ///
 /// # Streaming Methods
 ///

@@ -449,15 +449,22 @@ varlinkctl call --more /run/org.example.ftl org.example.ftl.GetDriveCondition '{
 ## Passing file descriptors
 
 Over Unix domain sockets, messages can carry file descriptors alongside their JSON. A method
-receives those of the call through a parameter marked with `#[zlink(fds)]`, a `Vec<OwnedFd>`, and a
-method marked with `#[zlink(return_fds)]` returns the ones to send along with its reply, next to the
-reply in a tuple. Since the Varlink IDL has no type for file descriptors, the convention is for the
-parameters to refer to them by their index in the list.
+receives those of the call through a parameter marked with `#[zlink(fds)]`, a `Vec<OwnedFd>`, or an
+array, such as `[OwnedFd; 2]`, for a method that takes exactly as many, and a method marked with
+`#[zlink(return_fds)]` returns the ones to send along with its reply, next to the reply in a tuple.
+Since the Varlink IDL has no type for file descriptors, the parameters of a call refer to them by
+their index in the list, as the specification has it.
 
 Receiving file descriptors is opt-in, as the Varlink specification has it, so that clients can't
 make a service take in file descriptors that it never asked for. A service receives them only if one
 of its methods takes some: the server of any other service reads from its connections without them,
-and has their sockets refuse them, on Linux 6.16 and later.
+and has their sockets refuse them, on Linux 6.16 and later. A method that takes an array of them is
+called only with as many as the array holds: a call that comes with more or fewer gets the
+`org.varlink.service.InvalidParameter` error, as the specification recommends, naming the parameter
+that refers to them by their index, which the method marks with `#[zlink(fd_index)]` (the first, if
+it marks several). Only their number is checked: the method still has to check that each index that
+it's called with is within the array. A method that takes a `Vec` has to cope with a call that comes
+with more or fewer than it expects.
 
 A method can return file descriptors that it owns, such as a `Vec<OwnedFd>`, which zlink closes once
 it has sent them, or ones that the service keeps, borrowed from the interface or from the service's

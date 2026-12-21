@@ -1812,6 +1812,50 @@ fn generate_user_methods_match(
             })
         };
 
+        // A method that takes an array of file descriptors, and so a fixed number of them, isn't
+        // called with another number: the call is refused with `InvalidParameter`, as the Varlink
+        // specification recommends. The file descriptors aren't a parameter on the wire, so the
+        // error names the first parameter marked with `#[zlink(fd_index)]`, which references them.
+        // The trait takes the array's length from the type of the parameter, which can be an
+        // alias of an array, and a type that isn't one, such as a `Vec`, doesn't build.
+        #[cfg(feature = "std")]
+        let return_expr = match method.fds_array_param() {
+            Some((param, name)) => {
+                let ty = &param.ty;
+                let fds = quote! { ::std::vec::Vec<::std::os::fd::OwnedFd> };
+                let invalid = refusal(
+                    ctx,
+                    quote! {
+                        #crate_path::varlink_service::Error::InvalidParameter {
+                            parameter: ::core::convert::From::from(#name),
+                        }
+                    },
+                );
+                quote! {{
+                    #[diagnostic::on_unimplemented(
+                        message = "`{Self}` isn't an array of file descriptors",
+                        label = "a method that marks a parameter with `#[zlink(fd_index)]` takes \
+                                 its file descriptors as an array, `[OwnedFd; N]`",
+                    )]
+                    trait __ZlinkFdArray: ::core::marker::Sized {
+                        fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds>;
+                    }
+                    impl<const N: usize> __ZlinkFdArray for [::std::os::fd::OwnedFd; N] {
+                        fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds> {
+                            ::core::convert::TryFrom::try_from(fds)
+                        }
+                    }
+                    match <#ty as __ZlinkFdArray>::__zlink_from_fds(__zlink_fds) {
+                        ::core::result::Result::Ok(__zlink_fds) => {
+                            #return_expr
+                        }
+                        ::core::result::Result::Err(_) => #invalid,
+                    }
+                }}
+            }
+            None => return_expr,
+        };
+
         // An upgrade method has to be called with the upgrade flag, and the upgrade needs a reply
         // to be confirmed. One-way calls don't get any so they're refused too, which only means the
         // method isn't called. Other methods can't be called with the flag.
