@@ -91,7 +91,7 @@ futures-util = { version = "0.3.31", default-features = false, features = [
 clap = { version = "4.0", features = ["derive"] }
 colored = "3.0"
 tempfile = "3.8"
-dirs = "6.0"
+dirs = "7.0"
 serde_json = "1.0"
 tracing-subscriber = "0.3.19"
 # The system calls that the tests make and std doesn't.
