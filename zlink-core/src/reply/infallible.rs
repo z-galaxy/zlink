@@ -17,7 +17,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 #[cfg_attr(
     feature = "service",
     doc = "The [`interface`] macro also picks it for [`Service::ReplyStreamError`] when no \
-           streaming method declares an error type."
+           streaming method declares an error type. A method of an interface can have it as its \
+           error type too: it implements [`introspect::ReplyError`], with no errors to list in the \
+           description of the interface."
 )]
 ///
 /// On the client side, it can be the reply error type of calls that cannot fail, such as the one
@@ -50,7 +52,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
     doc = "[`Service::ReplyError`]: crate::service::Service::ReplyError",
     doc = "[`Service::ReplyStreamError`]: crate::service::Service::ReplyStreamError"
 )]
-#[cfg_attr(feature = "service", doc = "[`interface`]: macro@crate::interface")]
+#[cfg_attr(
+    feature = "service",
+    doc = "[`interface`]: macro@crate::interface",
+    doc = "[`introspect::ReplyError`]: trait@crate::introspect::ReplyError"
+)]
 #[cfg_attr(feature = "proxy", doc = "[`proxy`]: macro@crate::proxy")]
 #[derive(Debug)]
 pub struct Infallible(pub core::convert::Infallible);
@@ -71,4 +77,9 @@ impl<'de> Deserialize<'de> for Infallible {
     {
         Err(de::Error::custom("cannot deserialize `Infallible`"))
     }
+}
+
+#[cfg(feature = "introspection")]
+impl crate::introspect::ReplyError for Infallible {
+    const VARIANTS: &'static [&'static crate::idl::Error<'static>] = &[];
 }
