@@ -1186,14 +1186,6 @@ fn generate_interface_descriptions(
                     }
                 };
 
-                // Collect all custom types visible to this method: service-level types
-                // plus any per-interface types declared on the method itself.
-                let all_custom_types: Vec<&Type> = service_attrs
-                    .custom_types
-                    .iter()
-                    .chain(method.custom_types.iter())
-                    .collect();
-
                 // TODO: Varlink methods natively express flat named outputs (`-> (field: type, …)`),
                 // but Rust lacks anonymous named structs. Today, users must wrap their output in a
                 // named struct (e.g. `struct Reply { books: Vec<Book> }`), which the macro then
@@ -1207,7 +1199,9 @@ fn generate_interface_descriptions(
                     method.return_type.clone()
                 }
                 .map(|ty| {
-                    let is_custom = all_custom_types.contains(&&ty);
+                    // `types_source` lacks the types that a block of several interfaces lists.
+                    let is_custom =
+                        types_source.contains(&&ty) || service_attrs.custom_types.contains(&ty);
                     // The method's lifetimes aren't in scope in the constant.
                     let ty = convert_type_lifetimes(&ty, "'static");
                     if is_custom {

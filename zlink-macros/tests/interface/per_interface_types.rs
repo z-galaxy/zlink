@@ -41,7 +41,7 @@ fn types_of_the_interface_and_its_methods() {
         .custom_types()
         .map(|t| t.name().as_str())
         .collect();
-    assert_eq!(type_names, ["Film", "FilmList"]);
+    assert_eq!(type_names, ["Film", "FilmList", "Rating"]);
 }
 
 async fn run_client(socket_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -239,7 +239,7 @@ impl Music {
     }
 }
 
-/// The films, whose interface lists the custom types, one of which a method lists again.
+/// The films, whose interface and methods both list custom types.
 struct Films;
 
 #[zlink::interface("org.example.films", types = [Film, FilmList])]
@@ -248,9 +248,22 @@ impl Films {
         FilmList { films: Vec::new() }
     }
 
+    // `Film` is listed again, and described once.
     #[zlink(types = [Film])]
     async fn get_film(&self, title: String) -> Film {
         Film { title }
+    }
+
+    #[zlink(types = [Rating])]
+    async fn rate_film(&self, title: String, rating: Rating) {
+        let _ = (title, rating);
+    }
+
+    // The type of the reply is one that `rate_film` lists.
+    async fn get_rating(&self, title: String) -> Rating {
+        let _ = title;
+
+        Rating { stars: 5 }
     }
 }
 
@@ -264,6 +277,12 @@ struct FilmList {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
 struct Film {
     title: String,
+}
+
+/// The rating of a film.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
+struct Rating {
+    stars: u8,
 }
 
 #[zlink::proxy("org.example.books")]
