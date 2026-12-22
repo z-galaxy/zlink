@@ -459,7 +459,8 @@ pub fn derive_introspect_custom_type(input: proc_macro::TokenStream) -> proc_mac
 /// The following attributes can be used to customize the behavior of this derive macro:
 ///
 /// * `#[zlink(interface = "...")]` - Specifies the interface that the errors belong to, as it does
-///   for [`macro@ReplyError`]. The descriptions of other interfaces leave the errors out.
+///   for [`macro@ReplyError`]. The descriptions of other interfaces leave the errors out. Without
+///   it, the description of any interface whose methods return the errors lists them.
 /// * `#[zlink(crate = "path")]` - Specifies the crate path to use for zlink types. Defaults to
 ///   `::zlink`.
 /// * `#[zlink(varlink_service)]` - On a variant, leaves it out of the definitions, as it holds an
@@ -1719,12 +1720,11 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///
 /// # Error Handling
 ///
-/// Methods can return `Result<T, E>` with any error type `E` that implements `Serialize` and
-/// `Debug`. Different methods can use different error types, which the generated code combines.
-/// However, the description of the interface only lists the errors of one of them: the error type
-/// of the first method that has one. A proxy generated from the description doesn't know the errors
-/// of the others, and returns them as `zlink::Error::UnknownErrorReply`. So it's best to share one
-/// error type between all the methods of an interface that can fail.
+/// Methods can return `Result<T, E>` with any error type `E` that implements `Serialize`, `Debug`
+/// and `zlink::introspect::ReplyError`. Different methods can use different error types, which the
+/// generated code combines, and the description of the interface lists the errors of all of them.
+/// If several of them define an error of the same name, the description only has the one that comes
+/// first, in the order of the methods. So all of them should give that error the same parameters.
 ///
 /// The errors of a type are sent under the name of the interface that it declares through
 /// `#[zlink(interface = "...")]`, so the description leaves out those of a type that declares
@@ -1734,8 +1734,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// `PermissionDenied`, through a variant of its error type that is marked with
 /// `#[zlink(varlink_service)]` (see
 /// [`ReplyError`](derive@ReplyError#errors-of-orgvarlinkservice)). The description leaves that
-/// variant out, so methods that return only generic errors should share the error type as well: if
-/// the first method had one with just that variant, the description would list no errors at all.
+/// variant out.
 ///
 /// When a method returns `Err(e)`, the call gets an error reply with `e`, and when it returns
 /// `Ok(v)`, a reply with `v`, or the upgrade of its connection for an
@@ -1921,7 +1920,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// ```
 ///
 /// Instead, the method checks their number itself, and returns `InvalidParameter` if it's wrong,
-/// through the error type of the interface (see [above](#error-handling)):
+/// through its error type (see [above](#error-handling)):
 ///
 /// ```rust
 /// use std::os::fd::OwnedFd;
@@ -1930,7 +1929,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// #[derive(Debug, ReplyError, introspect::ReplyError)]
 /// #[zlink(interface = "org.example.files")]
 /// enum FilesError {
-///     // The errors of the interface itself go here too, if it has any.
+///     // Any errors of the interface itself that the method returns go here too.
 ///     #[zlink(varlink_service)]
 ///     Service(varlink_service::Error<'static>),
 /// }
@@ -1983,10 +1982,11 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// Streaming methods can also opt in to emitting Varlink error replies as stream items. To do so,
 /// return a stream whose item is `Result<Reply<T>, E>` (or `(Result<Reply<T>, E>, FDs)` for
 /// `#[zlink(return_fds)]`). When the stream yields `Err(e)`, the server sends an error reply
-/// to the client. The error type `E` must implement `serde::Serialize` and `Debug`, just like for
-/// non-streaming methods, and (because the stream outlives `&self`) cannot borrow from the
-/// interface. Different streaming methods may use different error types; the macro combines them
-/// into a single type, `Interface::ReplyStreamError`.
+/// to the client. The error type `E` must implement `serde::Serialize`, `Debug` and
+/// `zlink::introspect::ReplyError`, just like for non-streaming methods, and (because the stream
+/// outlives `&self`) cannot borrow from the interface. Different streaming methods may use
+/// different error types; the macro combines them into a single type,
+/// `Interface::ReplyStreamError`.
 ///
 /// An error reply is final, as the Varlink specification has it: the server sends no item of the
 /// stream after it.

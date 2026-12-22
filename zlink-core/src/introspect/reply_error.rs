@@ -1,5 +1,8 @@
 use super::assert::str_eq;
-use crate::{idl::Error, names::InterfaceName};
+use crate::{
+    idl::Error,
+    names::{InterfaceName, TypeName},
+};
 
 /// Trait providing description of a interface method reply error type.
 pub trait ReplyError {
@@ -26,10 +29,63 @@ where
     }
 }
 
+/// Merge the errors of all the error types of an interface, given those of each.
+///
+/// The errors of an interface have unique names, so only the first of those that share a name is
+/// kept. The array holds the merged errors, followed by placeholders, and the number is how many
+/// errors there are.
+///
+/// This is called by generated code from the `#[interface]` macro, at compile time.
+///
+/// # Panics
+///
+/// Panics if there are more than `MAX` errors, once merged.
+pub const fn merge_errors<const MAX: usize>(
+    error_types: &[&'static [&'static Error<'static>]],
+) -> ([&'static Error<'static>; MAX], usize) {
+    const PLACEHOLDER: &Error<'static> =
+        &Error::new(TypeName::from_static_str_unchecked("Placeholder"), &[], &[]);
+
+    let mut errors = [PLACEHOLDER; MAX];
+    let mut num_errors = 0;
+
+    let mut i = 0;
+    while i < error_types.len() {
+        let variants = error_types[i];
+        let mut j = 0;
+        while j < variants.len() {
+            if !contains(errors.split_at(num_errors).0, variants[j]) {
+                errors[num_errors] = variants[j];
+                num_errors += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    (errors, num_errors)
+}
+
+/// Whether `errors` has one of the same name as `error`.
+const fn contains(errors: &[&Error<'_>], error: &Error<'_>) -> bool {
+    let mut i = 0;
+    while i < errors.len() {
+        if str_eq(errors[i].name().as_str(), error.name().as_str()) {
+            return true;
+        }
+        i += 1;
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::names::TypeName;
+    use crate::{
+        idl::{Field, Type},
+        names::FieldName,
+    };
 
     #[test]
     fn reply_errors() {
@@ -72,4 +128,33 @@ mod tests {
             assert!(errors_of::<Declared>("org.example.shop").is_empty());
         };
     }
+
+    #[test]
+    fn merged_errors_have_unique_names() {
+        const OTHER_NOT_FOUND: &Error<'static> =
+            &Error::new(TypeName::from_static_str_unchecked("NotFound"), &[], &[]);
+        const CLOSED: &Error<'static> =
+            &Error::new(TypeName::from_static_str_unchecked("Closed"), &[], &[]);
+
+        const MERGED: ([&Error<'static>; 5], usize) = merge_errors(&[
+            &[],
+            &[NOT_FOUND],
+            &[CLOSED, OTHER_NOT_FOUND],
+            &[NOT_FOUND, CLOSED],
+        ]);
+        let (errors, num_errors) = MERGED;
+        assert_eq!(errors[..num_errors], [NOT_FOUND, CLOSED]);
+    }
+
+    const NOT_FOUND: &Error<'static> = &Error::new(
+        TypeName::from_static_str_unchecked("NotFound"),
+        &[TITLE],
+        &[],
+    );
+
+    const TITLE: &Field<'static> = &Field::new(
+        FieldName::from_static_str_unchecked("title"),
+        &Type::String,
+        &[],
+    );
 }

@@ -1303,10 +1303,10 @@ fn generate_interface_descriptions(
             })
             .collect();
 
-        // Collect error types for this interface, including those raised by streaming method
-        // items. Deduplicate using string representation.
+        // Collect the errors of each error type for this interface, including those raised by
+        // streaming method items. Deduplicate the types using string representation.
         let mut seen_error_types = HashSet::new();
-        let error_types: Vec<TokenStream> = methods_info
+        let error_variants: Vec<TokenStream> = methods_info
             .iter()
             .filter(|m| m.interface.as_ref() == Some(interface))
             .flat_map(|m| {
@@ -1324,16 +1324,6 @@ fn generate_interface_descriptions(
                 quote! { #crate_path::introspect::errors_of::<#err_ty>(#interface) }
             })
             .collect();
-
-        // Flatten error variants into a single slice.
-        let error_variants_expr = if error_types.is_empty() {
-            quote! { &[] }
-        } else {
-            // For simplicity, we collect the first error type's variants.
-            // In practice, a service usually has one error type per interface.
-            let first_err = &error_types[0];
-            quote! { #first_err }
-        };
 
         // Generate compile-time assertions that custom types referenced in method input
         // parameters are declared in `types = [...]`.  Output parameters are asserted
@@ -1364,11 +1354,18 @@ fn generate_interface_descriptions(
             #[allow(non_upper_case_globals)]
             const #const_name: &#crate_path::idl::Interface<'static> = &{
                 #(#method_consts)*
+                const __ERRORS: &[&#crate_path::idl::Error<'static>] = {
+                    const __MERGED: (
+                        [&#crate_path::idl::Error<'static>; 0 #(+ #error_variants.len())*],
+                        usize,
+                    ) = #crate_path::introspect::merge_errors(&[#(#error_variants),*]);
+                    __MERGED.0.split_at(__MERGED.1).0
+                };
                 #crate_path::idl::Interface::new(
                     #crate_path::names::InterfaceName::from_static_str_unchecked(#interface),
                     &[#(#method_refs),*],
                     &[#(#custom_types),*],
-                    #error_variants_expr,
+                    __ERRORS,
                     &[#(#interface_comment_objects),*],
                 )
             };
