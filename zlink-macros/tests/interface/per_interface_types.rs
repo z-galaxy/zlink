@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use zlink::{
     Server,
     introspect::{self, CustomType},
+    service::Interface,
+    test_utils::mock_socket::MockSocket,
     tokio::unix::{bind, connect},
 };
 
@@ -29,6 +31,17 @@ async fn per_interface_types() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[test]
+fn types_of_the_interface_and_its_methods() {
+    let description = <Films as Interface<MockSocket>>::DESCRIPTION;
+
+    let type_names: Vec<_> = description
+        .custom_types()
+        .map(|t| t.name().as_str())
+        .collect();
+    assert_eq!(type_names, ["Film", "FilmList", "Rating"]);
 }
 
 async fn run_client(socket_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -224,6 +237,52 @@ impl Music {
             Err(MusicError::NotFound)
         }
     }
+}
+
+/// The films, whose interface and methods both list custom types.
+struct Films;
+
+#[zlink::interface("org.example.films", types = [Film, FilmList])]
+impl Films {
+    async fn list_films(&self) -> FilmList {
+        FilmList { films: Vec::new() }
+    }
+
+    // `Film` is listed again, and described once.
+    #[zlink(types = [Film])]
+    async fn get_film(&self, title: String) -> Film {
+        Film { title }
+    }
+
+    #[zlink(types = [Rating])]
+    async fn rate_film(&self, title: String, rating: Rating) {
+        let _ = (title, rating);
+    }
+
+    // The type of the reply is one that `rate_film` lists.
+    async fn get_rating(&self, title: String) -> Rating {
+        let _ = title;
+
+        Rating { stars: 5 }
+    }
+}
+
+/// Wrapper struct for list_films reply.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
+struct FilmList {
+    films: Vec<Film>,
+}
+
+/// A film (belongs to org.example.films).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
+struct Film {
+    title: String,
+}
+
+/// The rating of a film.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
+struct Rating {
+    stars: u8,
 }
 
 #[zlink::proxy("org.example.books")]

@@ -62,13 +62,18 @@ impl<'a> Error<'a> {
     }
 
     /// Returns the name of the error.
-    pub fn name(&self) -> &TypeName<'a> {
+    pub const fn name(&self) -> &TypeName<'a> {
         &self.name
     }
 
     /// Returns an iterator over the fields of the error.
     pub fn fields(&self) -> impl Iterator<Item = &Field<'a>> {
         self.fields.iter()
+    }
+
+    /// The fields as a slice, if they are borrowed.
+    pub const fn fields_as_slice(&self) -> Option<&[&Field<'a>]> {
+        self.fields.as_borrowed()
     }
 
     /// Returns true if the error has no fields.

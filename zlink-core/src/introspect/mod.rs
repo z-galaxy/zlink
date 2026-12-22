@@ -13,6 +13,8 @@ pub use custom_type::CustomType;
 
 mod reply_error;
 pub use reply_error::ReplyError;
+#[doc(hidden)]
+pub use reply_error::{errors_of, merge_errors};
 
 #[doc(hidden)]
 pub mod assert;

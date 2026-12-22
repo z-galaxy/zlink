@@ -112,6 +112,8 @@ Some things to note:
   instead, and must be listed in `types = [...]` on the `interface` attribute, as in
   `#[interface(interface = "org.zlink.MyGreeter", types = [...])]`. Forgetting one is a
   *compile-time* error, so you can't accidentally publish an incomplete interface description.
+  Giving one the name of a method or an error of the interface is an error too, since they all share
+  one namespace.
 * The metadata that `org.varlink.service.GetInfo` reports (`vendor`, `product`, `version` and
   `url`) goes on the struct that derives `Service`, as above; all of it is optional.
 * The struct is what you hand to the `Server`. A service with several interfaces has one field for
@@ -381,10 +383,11 @@ impl Counter {
 
 An `Err` return is sent as a Varlink error reply — for the wire format, see the
 [concepts chapter](concepts.html#errors). Different methods can use different error types; the
-macro unifies them internally. However, the description of the interface only lists the errors of
-one of them: the error type of the first method that has one. A proxy generated from the description
-doesn't know the errors of the others. So it's best to share one error enum, like `CounterError`,
-between all the methods of an interface that can fail.
+macro unifies them internally, and the description of the interface lists the errors of all of them.
+It leaves out those of a type whose `#[zlink(interface = "...")]` names another interface, since
+they are sent under that name. The errors of an interface have unique names, so if several types
+define an error of the same name, give it the same parameters in the same order in all of them, or
+rename it in one. Anything else is a *compile-time* error.
 
 The `org.varlink.service` interface defines generic errors, which any method can return as well,
 such as `InvalidParameter`, for a parameter that's out of range, or `PermissionDenied`. To return
@@ -422,8 +425,6 @@ impl Counter {
 ```
 
 The variant is sent as the error that it holds, and isn't part of the description of the interface.
-So methods that return only generic errors should share the enum as well: if the first method had an
-enum with just that variant, the description would list no errors at all.
 
 A zlink client receives these errors as `zlink::Error::VarlinkService`, whatever the error type of
 the method, so its enum needs no such variant.

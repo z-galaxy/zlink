@@ -12,6 +12,8 @@ mod borrowed_types;
 mod call_params;
 #[path = "interface/custom_bounds.rs"]
 mod custom_bounds;
+#[path = "interface/error_types.rs"]
+mod error_types;
 #[path = "interface/explicit-lifetimes.rs"]
 mod explicit_lifetimes;
 #[path = "interface/fd_passing.rs"]

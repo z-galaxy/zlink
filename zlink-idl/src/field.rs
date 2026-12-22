@@ -63,7 +63,7 @@ impl<'a> Field<'a> {
     }
 
     /// Returns the name of the field.
-    pub fn name(&self) -> &FieldName<'a> {
+    pub const fn name(&self) -> &FieldName<'a> {
         &self.name
     }
 

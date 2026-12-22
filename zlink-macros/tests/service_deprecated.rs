@@ -93,8 +93,10 @@ async fn per_interface_types() {
     assert!(!books.contains("Album"), "{books}");
     let music = description(&mut service, "org.example.music").await;
     assert!(music.contains("type Album ("), "{music}");
-    assert!(music.contains("type AlbumList ("), "{music}");
     assert!(!music.contains("Book"), "{music}");
+
+    // The types that the block lists could belong to any of its interfaces, so none describes them.
+    assert!(!music.contains("AlbumList"), "{music}");
 }
 
 #[test_log::test(tokio::test)]
@@ -223,10 +225,10 @@ impl CaseDistinct {
     }
 }
 
-// A service of two interfaces, each with types of its own.
+// A service of two interfaces, each with types of its own, and a reply type that the block lists.
 struct Catalog;
 
-#[zlink::service]
+#[zlink::service(types = [AlbumList])]
 impl Catalog {
     #[zlink(interface = "org.example.books", types = [Book, BookList])]
     async fn list_books(&self) -> BookList {
@@ -241,7 +243,7 @@ impl Catalog {
         }
     }
 
-    #[zlink(interface = "org.example.music", types = [Album, AlbumList])]
+    #[zlink(interface = "org.example.music", types = [Album])]
     async fn list_albums(&self) -> AlbumList {
         AlbumList {
             albums: vec![Album {
