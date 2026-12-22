@@ -1226,7 +1226,9 @@ fn generate_interface_descriptions(
                                     .expect("Varlink method return type must be a struct (object); \
                                              arrays, primitives and other types cannot be used \
                                              as top-level return types — wrap them in a struct, \
-                                             e.g. `struct Reply { items: Vec<T> }`")
+                                             e.g. `struct Reply { items: Vec<T> }`; a struct that \
+                                             derives `introspect::CustomType` has to be listed in \
+                                             `types = [...]`, written the same way")
                                     .as_borrowed()
                                     .unwrap();
                         }

@@ -1578,7 +1578,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   a block implements one interface, and a service of several interfaces has a type, and a block,
 ///   for each.
 /// * `types = [Type1, Type2, ...]` - Custom types to include in the interface description. These
-///   types must implement `CustomType` (typically via `#[derive(CustomType)]`).
+///   types must implement `CustomType` (typically via `#[derive(CustomType)]`). Write a type the
+///   same way in all the lists and as the type of a reply: `Book` and `self::Book` count as two
+///   types.
 /// * `crate = "path"` - Specifies the crate path to use for zlink types. Defaults to `::zlink`.
 ///
 /// The metadata of the service goes on the struct that derives [`Service`](derive@Service), as
