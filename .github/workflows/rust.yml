@@ -20,7 +20,7 @@ jobs:
           ]
     env:
       RUSTFLAGS: -D warnings
-      MSRV: 1.88.0
+      MSRV: 1.89.0
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
