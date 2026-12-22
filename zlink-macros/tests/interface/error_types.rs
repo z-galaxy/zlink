@@ -21,6 +21,7 @@ fn description_leaves_errors_of_other_interfaces_out() {
     let description = <Janitor as Interface<MockSocket>>::DESCRIPTION;
 
     assert_eq!(description.errors().count(), 0);
+    assert_eq!(description.custom_types().count(), 0);
 }
 
 #[test]
@@ -41,9 +42,13 @@ fn description_lists_errors_of_all_types() {
             ("AlreadyLent", vec!["loan"]),
             ("Overdue", vec!["reminder"]),
             ("Closed", vec![]),
-            ("Interrupted", vec![]),
+            ("Interrupted", vec!["cause"]),
         ]
     );
+
+    // The types that the parameters of the errors use are part of the description too.
+    let types = description.custom_types().map(|ty| ty.name().as_str());
+    assert_eq!(types.collect::<Vec<_>>(), ["Loan", "Cause"]);
 }
 
 struct Pinger;
@@ -69,13 +74,15 @@ impl Janitor {
     }
 
     async fn shelve(&self) -> Result<(), CatalogError> {
-        Err(CatalogError::Outdated)
+        Err(CatalogError::Outdated {
+            edition: Edition { year: 1984 },
+        })
     }
 }
 
 struct Library;
 
-#[zlink::interface(interface = "org.example.library", types = [Loan])]
+#[zlink::interface(interface = "org.example.library")]
 impl Library {
     async fn audit(&self) -> Result<(), AuditError> {
         Err(varlink_service::Error::PermissionDenied.into())
@@ -127,7 +134,7 @@ impl Library {
         &self,
         _more: bool,
     ) -> impl Stream<Item = Result<Reply<Book>, ListError>> + Unpin {
-        stream::iter([Err(ListError::Interrupted)])
+        stream::iter([Err(ListError::Interrupted { cause: Cause::Fire })])
     }
 }
 
@@ -140,7 +147,12 @@ struct Book {
 #[derive(Debug, ReplyError, introspect::ReplyError)]
 #[zlink(interface = "org.example.catalog")]
 enum CatalogError {
-    Outdated,
+    Outdated { edition: Edition },
+}
+
+#[derive(Debug, Serialize, Deserialize, introspect::CustomType)]
+struct Edition {
+    year: u32,
 }
 
 /// An error type without any errors of the interface.
@@ -184,5 +196,11 @@ enum GiveBackError {
 #[derive(Debug, ReplyError, introspect::ReplyError)]
 #[zlink(interface = "org.example.library")]
 enum ListError {
-    Interrupted,
+    Interrupted { cause: Cause },
+}
+
+#[derive(Debug, Serialize, Deserialize, introspect::CustomType)]
+enum Cause {
+    Fire,
+    Flood,
 }

@@ -16,6 +16,10 @@ pub use reply_error::ReplyError;
 #[doc(hidden)]
 pub use reply_error::{errors_of, merge_errors};
 
+mod interface_types;
+#[doc(hidden)]
+pub use interface_types::{InterfaceTypes, reply_params};
+
 #[doc(hidden)]
 pub mod assert;
 

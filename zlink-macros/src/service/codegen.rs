@@ -1117,33 +1117,6 @@ fn generate_interface_descriptions(
             &[]
         };
 
-        // Collect custom types scoped to this interface from the `types = [...]` of the block and
-        // of its methods, deduplicating by type path string representation.
-        let mut seen_custom_types = HashSet::new();
-        let types_source: Vec<&Type> = block_types
-            .iter()
-            .chain(interface_methods.iter().flat_map(|m| m.custom_types.iter()))
-            .filter(|ty| {
-                let type_str = ty.to_token_stream().to_string();
-                seen_custom_types.insert(type_str)
-            })
-            .collect();
-
-        // Pre-compute the declared-names token slice used in const assertions for both
-        // input parameters (outer block) and output parameters (inner per-method block).
-        let declared_names: Vec<TokenStream> = types_source
-            .iter()
-            .map(|ty| {
-                let ty = convert_type_lifetimes(ty, "'static");
-                quote! {
-                    <#ty as #crate_path::introspect::Type>::TYPE
-                        .as_custom()
-                        .expect("types = [...] entry is not a custom type")
-                        .name()
-                }
-            })
-            .collect();
-
         // Generate inner const method definitions.
         // Each method needs its own const to avoid destructor issues.
         let method_consts: Vec<TokenStream> = interface_methods
@@ -1151,19 +1124,15 @@ fn generate_interface_descriptions(
             .enumerate()
             .map(|(idx, method)| {
                 let method_const_name = format_ident!("__METHOD_{}", idx);
-                let method_name_expr = crate::introspect::shared::type_name_expr(
-                    &method.varlink_name,
-                    crate_path,
-                );
+                let method_name_expr =
+                    crate::introspect::shared::type_name_expr(&method.varlink_name, crate_path);
 
                 // Input parameters (excluding peer info params).
                 let in_params: Vec<TokenStream> = method
                     .serialized_params()
                     .map(|p| {
-                        let param_name_expr = crate::introspect::shared::field_name_expr(
-                            &p.wire_name(),
-                            crate_path,
-                        );
+                        let param_name_expr =
+                            crate::introspect::shared::field_name_expr(&p.wire_name(), crate_path);
                         let ty = convert_type_lifetimes(&p.ty, "'static");
                         quote! {
                             &#crate_path::idl::Parameter::new(
@@ -1187,59 +1156,31 @@ fn generate_interface_descriptions(
                     }
                 };
 
-                // TODO: Varlink methods natively express flat named outputs (`-> (field: type, …)`),
-                // but Rust lacks anonymous named structs. Today, users must wrap their output in a
-                // named struct (e.g. `struct Reply { books: Vec<Book> }`), which the macro then
-                // "unwraps" by emitting the struct fields as the method's out-params. This causes
-                // wrapper structs to appear redundantly as top-level type definitions in the IDL.
-                // A future enhancement could let users write `-> (field: type)` directly in the
-                // method attribute to sidestep the wrapper-struct requirement.
-                let out_params_const = if method.is_streaming {
-                    method.stream_item_type.clone()
-                } else {
-                    method.return_type.clone()
-                }
-                .map(|ty| {
-                    // `types_source` lacks the types that a block of several interfaces lists.
-                    let is_custom =
-                        types_source.contains(&&ty) || service_attrs.custom_types.contains(&ty);
-                    // The method's lifetimes aren't in scope in the constant.
-                    let ty = convert_type_lifetimes(&ty, "'static");
-                    if is_custom {
-                        // Declared custom type: must be an object (struct) so its fields
-                        // can be emitted as named out-params. Custom enums are not valid
-                        // Varlink return types — the spec requires `-> (field: type, …)`.
+                // TODO: Varlink methods natively express flat named outputs, as in
+                // `-> (field: type, …)`, but Rust lacks anonymous named structs. Today, users must
+                // wrap their output in a named struct (e.g. `struct Reply { books: Vec<Book> }`),
+                // which the macro then "unwraps" by emitting the struct fields as the method's
+                // out-params. This causes wrapper structs to appear redundantly as top-level type
+                // definitions in the IDL. A future enhancement could let users write
+                // `-> (field: type)` directly in the method attribute to sidestep the
+                // wrapper-struct requirement.
+                let out_params_const = method
+                    .reply_type()
+                    .map(|ty| {
+                        // The method's lifetimes aren't in scope in the constant.
+                        let ty = convert_type_lifetimes(ty, "'static");
                         quote! {
                             const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] =
-                                <#ty as #crate_path::introspect::CustomType>::CUSTOM_TYPE
-                                    .as_object()
-                                    .expect("Varlink method return type must be a struct (object); \
-                                             enums and other types are not valid Varlink return types")
-                                    .fields_as_slice()
-                                    .unwrap();
+                                #crate_path::introspect::reply_params(
+                                    <#ty as #crate_path::introspect::Type>::TYPE,
+                                );
                         }
-                    } else {
-                        // Inline/anonymous object type via introspect::Type.
+                    })
+                    .unwrap_or_else(|| {
                         quote! {
-                            const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] =
-                                <#ty as #crate_path::introspect::Type>::TYPE
-                                    .as_object()
-                                    .expect("Varlink method return type must be a struct (object); \
-                                             arrays, primitives and other types cannot be used \
-                                             as top-level return types — wrap them in a struct, \
-                                             e.g. `struct Reply { items: Vec<T> }`; a struct that \
-                                             derives `introspect::CustomType` has to be listed in \
-                                             `types = [...]`, written the same way")
-                                    .as_borrowed()
-                                    .unwrap();
+                            const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] = &[];
                         }
-                    }
-                })
-                .unwrap_or_else(|| {
-                    quote! {
-                        const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] = &[];
-                    }
-                });
+                    });
 
                 // Like systemd, mark the flags that the method supports or requires in comments
                 // right before it, since the IDL can't express them. Tools rely on these.
@@ -1259,15 +1200,6 @@ fn generate_interface_descriptions(
                     const #method_const_name: &#crate_path::idl::Method<'static> = &{
                         #in_params_const
                         #out_params_const
-                        // Verify all custom types in method output parameters are declared.
-                        const _: () = {
-                            const __DECLARED: &[&#crate_path::names::TypeName<'static>] =
-                                &[#(#declared_names),*];
-                            #crate_path::introspect::assert::assert_params_declared(
-                                __OUT_PARAMS,
-                                __DECLARED,
-                            );
-                        };
                         #crate_path::idl::Method::new(
                             #method_name_expr,
                             __IN_PARAMS,
@@ -1287,14 +1219,20 @@ fn generate_interface_descriptions(
             })
             .collect();
 
-        let custom_types: Vec<TokenStream> = types_source
+        let listed_types = block_types
             .iter()
+            .chain(interface_methods.iter().flat_map(|m| &m.custom_types))
             .map(|ty| {
-                quote! {
-                    <#ty as #crate_path::introspect::CustomType>::CUSTOM_TYPE
-                }
-            })
-            .collect();
+                let ty = convert_type_lifetimes(ty, "'static");
+                quote! { <#ty as #crate_path::introspect::CustomType>::CUSTOM_TYPE }
+            });
+        let used_types = interface_methods
+            .iter()
+            .flat_map(|m| m.serialized_params().map(|p| &p.ty).chain(m.reply_type()))
+            .map(|ty| {
+                let ty = convert_type_lifetimes(ty, "'static");
+                quote! { <#ty as #crate_path::introspect::Type>::TYPE }
+            });
 
         // Collect the errors of each error type for this interface, including those raised by
         // streaming method items. Deduplicate the types using string representation.
@@ -1318,31 +1256,6 @@ fn generate_interface_descriptions(
             })
             .collect();
 
-        // Generate compile-time assertions that custom types referenced in method input
-        // parameters are declared in `types = [...]`.  Output parameters are asserted
-        // inside each __METHOD_N block (where __OUT_PARAMS is in scope).
-        let type_assertions: Vec<TokenStream> = interface_methods
-            .iter()
-            .flat_map(|method| {
-                method
-                    .serialized_params()
-                    .map(|p| {
-                        let ty = convert_type_lifetimes(&p.ty, "'static");
-                        quote! {
-                            #crate_path::introspect::assert::assert_type_declared(
-                                <#ty as #crate_path::introspect::Type>::TYPE,
-                                __DECLARED,
-                            );
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        let method_names = interface_methods.iter().map(|method| {
-            crate::introspect::shared::type_name_expr(&method.varlink_name, crate_path)
-        });
-
         let interface_comment_objects =
             crate::introspect::shared::generate_comment_objects(impl_comments, crate_path);
 
@@ -1351,43 +1264,34 @@ fn generate_interface_descriptions(
             #[allow(non_upper_case_globals)]
             const #const_name: &#crate_path::idl::Interface<'static> = &{
                 #(#method_consts)*
+                const __ERROR_TYPES: &[&[&#crate_path::idl::Error<'static>]] =
+                    &[#(#error_variants),*];
                 const __ERRORS: &[&#crate_path::idl::Error<'static>] = {
                     const __MERGED: (
                         [&#crate_path::idl::Error<'static>; 0 #(+ #error_variants.len())*],
                         usize,
-                    ) = #crate_path::introspect::merge_errors(&[#(#error_variants),*]);
+                    ) = #crate_path::introspect::merge_errors(__ERROR_TYPES);
                     __MERGED.0.split_at(__MERGED.1).0
                 };
-                // Verify all custom types in errors are declared.
-                const _: () = {
-                    const __DECLARED: &[&#crate_path::names::TypeName<'static>] =
-                        &[#(#declared_names),*];
-                    #crate_path::introspect::assert::assert_errors_declared(__ERRORS, __DECLARED);
-                };
-                // Verify that the types, methods and errors have unique names.
-                const _: () = {
-                    const __NAMES: &[&#crate_path::names::TypeName<'static>] =
-                        &[#(#declared_names,)* #(&#method_names),*];
-                    #crate_path::introspect::assert::assert_names_unique(__NAMES, __ERRORS);
-                };
+                const __METHODS: &[&#crate_path::idl::Method<'static>] = &[#(#method_refs),*];
+                const __TYPES: #crate_path::introspect::InterfaceTypes =
+                    #crate_path::introspect::InterfaceTypes::new(
+                        &[#(#listed_types),*],
+                        &[#(#used_types),*],
+                        // Not the merged ones, as errors that are the same can still use different
+                        // types of one name.
+                        __ERROR_TYPES,
+                    );
+                const _: () = #crate_path::introspect::assert::assert_names_unique(
+                    &__TYPES, __METHODS, __ERRORS,
+                );
                 #crate_path::idl::Interface::new(
                     #crate_path::names::InterfaceName::from_static_str_unchecked(#interface),
-                    &[#(#method_refs),*],
-                    &[#(#custom_types),*],
+                    __METHODS,
+                    &__TYPES.definitions::<{ __TYPES.num_types() }>(),
                     __ERRORS,
                     &[#(#interface_comment_objects),*],
                 )
-            };
-
-            // Verify all custom types in method parameters and in other custom types are declared.
-            const _: () = {
-                const __DECLARED: &[&#crate_path::names::TypeName<'static>] =
-                    &[#(#declared_names),*];
-                #(#type_assertions)*
-                #crate_path::introspect::assert::assert_custom_types_declared(
-                    &[#(#custom_types),*],
-                    __DECLARED,
-                );
             };
         });
     }

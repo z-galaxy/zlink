@@ -7,7 +7,20 @@
 //!
 //! IDL types only have borrowed lists in constants: owned ones count as different.
 
-use crate::idl::{EnumVariant, Field, Type};
+use crate::idl::{CustomType, EnumVariant, Field, Type};
+
+pub(super) const fn same_custom_type(a: &CustomType<'_>, b: &CustomType<'_>) -> bool {
+    str_eq(a.name().as_str(), b.name().as_str())
+        && match (a, b) {
+            (CustomType::Object(a), CustomType::Object(b)) => {
+                same_fields(a.fields_as_slice(), b.fields_as_slice())
+            }
+            (CustomType::Enum(a), CustomType::Enum(b)) => {
+                same_variants(a.variants_as_slice(), b.variants_as_slice())
+            }
+            _ => false,
+        }
+}
 
 pub(super) const fn same_fields(a: Option<&[&Field<'_>]>, b: Option<&[&Field<'_>]>) -> bool {
     let (Some(a), Some(b)) = (a, b) else {
@@ -70,16 +83,20 @@ const fn same_variants(a: Option<&[&EnumVariant<'_>]>, b: Option<&[&EnumVariant<
 }
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    // The compiler limits how many calls a constant can make, so there isn't one for each byte.
+    let len = a.len();
+    if len != b.len() {
         return false;
     }
+
     let mut i = 0;
-    while i < a.len() {
+    while i < len {
         if a[i] != b[i] {
             return false;
         }
         i += 1;
     }
+
     true
 }
 
@@ -87,7 +104,7 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        idl::{List, TypeRef},
+        idl::{CustomEnum, CustomObject, List, TypeRef},
         names::{FieldName, TypeName},
     };
 
@@ -139,6 +156,22 @@ mod tests {
         for (i, a) in types.iter().enumerate() {
             for (j, b) in types.iter().enumerate() {
                 assert_eq!(same_type(a, b), i == j, "{a} and {b}");
+            }
+        }
+
+        let book = TypeName::from_static_str_unchecked("Book");
+        let loan = TypeName::from_static_str_unchecked("Loan");
+        let custom_types = [
+            CustomType::Object(CustomObject::new(book.clone(), &[], &[])),
+            CustomType::Object(CustomObject::new(book.clone(), &[TITLE], &[])),
+            CustomType::Object(CustomObject::new(loan.clone(), &[TITLE], &[])),
+            CustomType::Enum(CustomEnum::new(book.clone(), &[], &[])),
+            CustomType::Enum(CustomEnum::new(book, &[OPEN], &[])),
+            CustomType::Enum(CustomEnum::new(loan, &[OPEN], &[])),
+        ];
+        for (i, a) in custom_types.iter().enumerate() {
+            for (j, b) in custom_types.iter().enumerate() {
+                assert_eq!(same_custom_type(a, b), i == j, "{a} and {b}");
             }
         }
     }
