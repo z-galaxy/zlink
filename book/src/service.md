@@ -381,7 +381,52 @@ impl Counter {
 
 An `Err` return is sent as a Varlink error reply — for the wire format, see the
 [concepts chapter](concepts.html#errors). Different methods can use different error types; the
-macro unifies them internally.
+macro unifies them internally. However, the description of the interface only lists the errors of
+one of them: the error type of the first method that has one. A proxy generated from the description
+doesn't know the errors of the others. So it's best to share one error enum, like `CounterError`,
+between all the methods of an interface that can fail.
+
+The `org.varlink.service` interface defines generic errors, which any method can return as well,
+such as `InvalidParameter`, for a parameter that's out of range, or `PermissionDenied`. To return
+them, give the enum a variant that holds one, marked with `#[zlink(varlink_service)]`:
+
+```rust,noplayground
+use zlink::{ReplyError, interface, introspect, varlink_service};
+
+#[derive(Debug, ReplyError, introspect::ReplyError)]
+#[zlink(interface = "org.zlink.Counter")]
+enum CounterError {
+    Overflow,
+    #[zlink(varlink_service)]
+    Service(varlink_service::Error<'static>),
+}
+
+# struct Counter { count: u64 }
+# #[derive(Debug, serde::Serialize, serde::Deserialize, introspect::Type)]
+# struct Count { count: u64 }
+#[interface("org.zlink.Counter")]
+impl Counter {
+    async fn add(&mut self, amount: u64) -> Result<Count, CounterError> {
+        if amount == 0 {
+            let parameter = "amount".into();
+            return Err(varlink_service::Error::InvalidParameter { parameter }.into());
+        }
+
+        self.count = self.count.checked_add(amount).ok_or(CounterError::Overflow)?;
+        Ok(Count { count: self.count })
+    }
+}
+
+# #[derive(zlink::Service)]
+# struct CounterService(Counter);
+```
+
+The variant is sent as the error that it holds, and isn't part of the description of the interface.
+So methods that return only generic errors should share the enum as well: if the first method had an
+enum with just that variant, the description would list no errors at all.
+
+A zlink client receives these errors as `zlink::Error::VarlinkService`, whatever the error type of
+the method, so its enum needs no such variant.
 
 ## Streaming methods
 
@@ -463,8 +508,9 @@ called only with as many as the array holds: a call that comes with more or fewe
 `org.varlink.service.InvalidParameter` error, as the specification recommends, naming the parameter
 that refers to them by their index, which the method marks with `#[zlink(fd_index)]` (the first, if
 it marks several). Only their number is checked: the method still has to check that each index that
-it's called with is within the array. A method that takes a `Vec` has to cope with a call that comes
-with more or fewer than it expects.
+it's called with is within the array. When a method takes a `Vec`, only the method knows how many to
+expect, so it has to check their number itself, and can return `InvalidParameter` if it's wrong (see
+[Method errors](#method-errors)).
 
 A method can return file descriptors that it owns, such as a `Vec<OwnedFd>`, which zlink closes once
 it has sent them, or ones that the service keeps, borrowed from the interface or from the service's

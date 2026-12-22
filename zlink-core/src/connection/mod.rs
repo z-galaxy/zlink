@@ -71,9 +71,9 @@
 //!   `ReadHalf::set_pass_fds`). The socket of a connection upgraded to another protocol stays as
 //!   the server set it (see `TakeOver`). Clients leave their sockets as they are, as whether a
 //!   client expects file descriptors changes from call to call.
-//! * A method that takes file descriptors has to cope with a call that comes with a number of them
-//!   other than it expects, and should answer it with the `org.varlink.service.InvalidParameter`
-//!   error.
+//! * A method that takes file descriptors has to cope with a call that comes with the wrong number
+//!   of them, and should answer it with the `org.varlink.service.InvalidParameter` error (see
+//!   [`interface`]).
 //! * A message gets all of its file descriptors or none. Linux drops them from the first that the
 //!   receiving process can't take, such as when it has as many open as its limit (`RLIMIT_NOFILE`)
 //!   allows or when a security module refuses it one, and hands out the message all the same. zlink

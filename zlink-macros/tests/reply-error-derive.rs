@@ -1,3 +1,4 @@
+use zlink::varlink_service;
 use zlink_macros::ReplyError;
 
 #[derive(ReplyError, Debug, PartialEq)]
@@ -32,6 +33,28 @@ enum TestError<'a> {
         _message: std::borrow::Cow<'a, str>,
     },
 }
+
+// The generic errors of Varlink, in a variant that alone uses the lifetime, next to an error of the
+// interface.
+#[derive(ReplyError, Debug, PartialEq)]
+#[zlink(interface = "com.example.Files")]
+enum FilesError<'a> {
+    NotFound {
+        index: u32,
+    },
+    #[zlink(varlink_service)]
+    Service(varlink_service::Error<'a>),
+}
+
+// Nothing but the generic errors, through an alias of their type.
+#[derive(ReplyError, Debug, PartialEq)]
+#[zlink(interface = "com.example.Files")]
+enum GenericError {
+    #[zlink(varlink_service)]
+    Service(StaticError),
+}
+
+type StaticError = varlink_service::Error<'static>;
 
 // Unit variants with explicit discriminants, as services with numeric error codes can have.
 #[derive(ReplyError, Debug, PartialEq)]
@@ -97,6 +120,38 @@ mod tests {
             serde_json::from_str::<NumberedError>(json).unwrap(),
             NumberedError::NotFound
         );
+    }
+
+    #[test]
+    fn varlink_service_variant_is_sent_as_its_error() {
+        let parameter = String::from("index");
+        let error = FilesError::from(varlink_service::Error::InvalidParameter {
+            parameter: (&*parameter).into(),
+        });
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"error":"org.varlink.service.InvalidParameter","parameters":{"parameter":"index"}}"#,
+        );
+
+        fn denied() -> Result<(), GenericError> {
+            Err(varlink_service::Error::PermissionDenied)?
+        }
+        assert_eq!(
+            serde_json::to_string(&denied().unwrap_err()).unwrap(),
+            r#"{"error":"org.varlink.service.PermissionDenied"}"#,
+        );
+    }
+
+    #[test]
+    fn varlink_service_variant_isnt_deserialized() {
+        // The errors of the interface still are.
+        let json = r#"{"error":"com.example.Files.NotFound","parameters":{"index":1}}"#;
+        let error = serde_json::from_str::<FilesError<'_>>(json).unwrap();
+        assert_eq!(error, FilesError::NotFound { index: 1 });
+
+        let json = r#"{"error":"org.varlink.service.PermissionDenied"}"#;
+        assert!(serde_json::from_str::<FilesError<'_>>(json).is_err());
+        assert!(serde_json::from_str::<GenericError>(json).is_err());
     }
 
     #[test]

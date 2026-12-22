@@ -167,6 +167,13 @@ fn mixed_tuple_and_named_error() {
     assert_eq!(fields[1].name(), "description");
 }
 
+#[test]
+fn varlink_service_variant_is_left_out() {
+    let variants = GenericError::VARIANTS;
+    assert_eq!(variants.len(), 1);
+    assert_eq!(variants[0].name(), "NotFound");
+}
+
 // Test basic service error enum
 #[derive(ReplyError)]
 #[allow(unused)]
@@ -219,6 +226,15 @@ enum DatabaseError {
 enum TupleError {
     Simple,
     Complex(ErrorDetails),
+}
+
+// Test an enum that also covers the errors of `org.varlink.service`, which aren't the interface's
+#[derive(ReplyError)]
+#[allow(unused)]
+enum GenericError {
+    NotFound,
+    #[zlink(varlink_service)]
+    Service(zlink::varlink_service::Error<'static>),
 }
 
 // Test mixed tuple and named variants

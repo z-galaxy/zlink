@@ -85,6 +85,10 @@ impl<'a> From<Reply<'a>> for OwnedReply {
 }
 
 /// Errors that can be returned by the `org.varlink.service` interface.
+///
+/// They're generic errors, which the methods of any other interface can return too, through a
+/// variant of their error type that is marked with `#[zlink(varlink_service)]` (see
+/// [`ReplyError`](derive@crate::ReplyError#errors-of-orgvarlinkservice)).
 #[derive(Debug, Clone, PartialEq, ReplyError)]
 #[cfg_attr(feature = "introspection", derive(introspect::ReplyError))]
 #[zlink(interface = "org.varlink.service")]

@@ -460,6 +460,9 @@ pub fn derive_introspect_custom_type(input: proc_macro::TokenStream) -> proc_mac
 ///
 /// * `#[zlink(crate = "path")]` - Specifies the crate path to use for zlink types. Defaults to
 ///   `::zlink`.
+/// * `#[zlink(varlink_service)]` - On a variant, leaves it out of the definitions, as it holds an
+///   error of the `org.varlink.service` interface (see
+///   [`ReplyError`](derive@ReplyError#errors-of-orgvarlinkservice)).
 ///
 /// # Renaming
 ///
@@ -1348,7 +1351,8 @@ pub fn proxy(
 /// - **Unit variants**: Variants without any data
 /// - **Named field variants**: Variants with named fields
 ///
-/// Tuple variants are **not** supported.
+/// Tuple variants are **not** supported, except for one that holds an error of the
+/// `org.varlink.service` interface (see [below](#errors-of-orgvarlinkservice)).
 ///
 /// # Attributes
 ///
@@ -1363,6 +1367,8 @@ pub fn proxy(
 ///
 /// - `rename = "..."` - Specifies a custom name for the variant in the serialized error name
 /// - `rename_all = "..."` - Applies a case convention to this variant's fields
+/// - `varlink_service` - Marks the variant that holds an error of the `org.varlink.service`
+///   interface (see [below](#errors-of-orgvarlinkservice))
 ///
 /// ## Field-level attributes
 ///
@@ -1428,6 +1434,65 @@ pub fn proxy(
 ///   }
 /// }
 /// ```
+///
+/// # Errors of `org.varlink.service`
+///
+/// The `org.varlink.service` interface defines generic errors, which the methods of any interface
+/// can return, such as `InvalidParameter`, `PermissionDenied` and `ExpectedMore`. An error enum
+/// covers them with a variant that holds a `zlink::varlink_service::Error`, marked with
+/// `#[zlink(varlink_service)]`, which is sent as the error that it holds:
+///
+/// ```rust
+/// use zlink::{ReplyError, varlink_service};
+///
+/// #[derive(Debug, ReplyError)]
+/// #[zlink(interface = "com.example.MyService")]
+/// enum ServiceError {
+///     NotFound,
+///     #[zlink(varlink_service)]
+///     Service(varlink_service::Error<'static>),
+/// }
+///
+/// fn check_name(name: &str) -> Result<(), ServiceError> {
+///     if name.is_empty() {
+///         let parameter = "name".into();
+///         return Err(varlink_service::Error::InvalidParameter { parameter }.into());
+///     }
+///
+///     Ok(())
+/// }
+///
+/// assert_eq!(
+///     serde_json::to_string(&check_name("").unwrap_err())?,
+///     r#"{"error":"org.varlink.service.InvalidParameter","parameters":{"parameter":"name"}}"#,
+/// );
+/// # Ok::<_, serde_json::Error>(())
+/// ```
+///
+/// The macro implements `From` for the type of the error, so `into` and `?` convert it into the
+/// enum. An enum has at most one such variant, which holds no error of another interface:
+///
+/// ```rust,compile_fail,E0308
+/// use zlink::ReplyError;
+///
+/// #[derive(Debug, ReplyError)]
+/// #[zlink(interface = "com.example.OtherService")]
+/// enum OtherError {
+///     NotFound,
+/// }
+///
+/// #[derive(Debug, ReplyError)]
+/// #[zlink(interface = "com.example.MyService")]
+/// enum ServiceError {
+///     // error: expected `Error<'_>`, found `OtherError`
+///     #[zlink(varlink_service)]
+///     Other(OtherError),
+/// }
+/// ```
+///
+/// Only a service needs the variant: a client receives the errors of `org.varlink.service` as
+/// `zlink::Error::VarlinkService`, whatever the error type of the method, so the enum never
+/// deserializes from them.
 #[proc_macro_derive(ReplyError, attributes(zlink))]
 pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     reply_error::derive_reply_error(input)
@@ -1654,6 +1719,17 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///
 /// Methods can return `Result<T, E>` with any error type `E` that implements `Serialize` and
 /// `Debug`. Different methods can use different error types, which the generated code combines.
+/// However, the description of the interface only lists the errors of one of them: the error type
+/// of the first method that has one. A proxy generated from the description doesn't know the errors
+/// of the others, and returns them as `zlink::Error::UnknownErrorReply`. So it's best to share one
+/// error type between all the methods of an interface that can fail.
+///
+/// A method can also return the generic errors of the `org.varlink.service` interface, such as
+/// `PermissionDenied`, through a variant of its error type that is marked with
+/// `#[zlink(varlink_service)]` (see
+/// [`ReplyError`](derive@ReplyError#errors-of-orgvarlinkservice)). The description leaves that
+/// variant out, so methods that return only generic errors should share the error type as well: if
+/// the first method had one with just that variant, the description would list no errors at all.
 ///
 /// When a method returns `Err(e)`, the call gets an error reply with `e`, and when it returns
 /// `Ok(v)`, a reply with `v`, or the upgrade of its connection for an
@@ -1821,9 +1897,10 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// references them by their index, marked with `#[zlink(fd_index)]`, as it's named on the wire: the
 /// first, if several are. A method that takes an array has to mark one, and only such a method can.
 /// Only the number of file descriptors is checked: the method still has to check that each index
-/// that it's called with is within the array, as `count_terminals` does with `get`. A method that
-/// takes a `Vec` gets any number of them, and has to cope with a call that comes with more or fewer
-/// than it expects, so it can't mark a parameter with `#[zlink(fd_index)]`:
+/// that it's called with is within the array, as `count_terminals` does with `get`.
+///
+/// When a method takes a `Vec`, only the method knows how many file descriptors to expect. zlink
+/// can't check their number then, so the method can't mark a parameter with `#[zlink(fd_index)]`:
 ///
 /// ```rust,compile_fail,E0277
 /// use std::os::fd::OwnedFd;
@@ -1834,6 +1911,41 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// impl Files {
 ///     // error: `Vec<OwnedFd>` isn't an array of file descriptors
 ///     async fn close(&self, #[zlink(fd_index)] file: u32, #[zlink(fds)] fds: Vec<OwnedFd>) {}
+/// }
+/// ```
+///
+/// Instead, the method checks their number itself, and returns `InvalidParameter` if it's wrong,
+/// through the error type of the interface (see [above](#error-handling)):
+///
+/// ```rust
+/// use std::os::fd::OwnedFd;
+/// use zlink::{ReplyError, introspect, varlink_service};
+///
+/// #[derive(Debug, ReplyError, introspect::ReplyError)]
+/// #[zlink(interface = "org.example.files")]
+/// enum FilesError {
+///     // The errors of the interface itself go here too, if it has any.
+///     #[zlink(varlink_service)]
+///     Service(varlink_service::Error<'static>),
+/// }
+///
+/// struct Files;
+///
+/// #[zlink::interface("org.example.files")]
+/// impl Files {
+///     /// Closes `files`, each given as its index among the file descriptors of the call.
+///     async fn close(
+///         &self,
+///         files: Vec<u32>,
+///         #[zlink(fds)] fds: Vec<OwnedFd>,
+///     ) -> Result<(), FilesError> {
+///         if fds.len() != files.len() || files.iter().any(|&index| index as usize >= fds.len()) {
+///             let parameter = "files".into();
+///             return Err(varlink_service::Error::InvalidParameter { parameter }.into());
+///         }
+///
+///         Ok(())
+///     }
 /// }
 /// ```
 ///
