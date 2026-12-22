@@ -63,6 +63,10 @@ pub const fn custom_type_name<'a>(ty: &'a idl::Type<'a>) -> Option<&'a TypeName<
 // `PartialEq` for `[u8]`/`str` is not yet const-stable (see
 // https://github.com/rust-lang/rust/issues/143874), so we roll our own
 // byte-by-byte comparison. Remove these once const `PartialEq` is stabilized.
+pub(super) const fn str_eq(a: &str, b: &str) -> bool {
+    bytes_eq(a.as_bytes(), b.as_bytes())
+}
+
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -75,10 +79,6 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
         i += 1;
     }
     true
-}
-
-const fn str_eq(a: &str, b: &str) -> bool {
-    bytes_eq(a.as_bytes(), b.as_bytes())
 }
 
 const fn name_in_list(name: &TypeName<'_>, declared: &[&TypeName<'_>]) -> bool {

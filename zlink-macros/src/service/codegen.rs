@@ -1321,9 +1321,7 @@ fn generate_interface_descriptions(
             })
             .map(|err_ty| {
                 let err_ty = convert_type_lifetimes(err_ty, "'static");
-                quote! {
-                    <#err_ty as #crate_path::introspect::ReplyError>::VARIANTS
-                }
+                quote! { #crate_path::introspect::errors_of::<#err_ty>(#interface) }
             })
             .collect();
 
