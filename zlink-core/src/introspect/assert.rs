@@ -78,8 +78,8 @@ pub const fn assert_params_declared(params: &[&idl::Parameter<'_>], declared: &[
 /// `declared`.
 pub const fn assert_type_declared(ty: &idl::Type<'_>, declared: &[&TypeName<'_>]) {
     match ty {
-        idl::Type::Custom(name) => assert!(
-            name_in_list(name, declared),
+        idl::Type::Custom(custom) => assert!(
+            name_in_list(custom.name(), declared),
             "custom type used in method signature, error or other type is not declared in \
              `types = [...]`; add it to the `types` list on the \
              `#[zlink(interface = \"...\", types = [...])]` attribute"
@@ -143,8 +143,11 @@ mod tests {
     use super::*;
     use crate::{
         idl::{CustomObject, CustomType, Error, Field, List, Type, TypeRef},
+        introspect::{self, Type as _},
         names::FieldName,
     };
+    use alloc::string::String;
+    use serde::{Deserialize, Serialize};
 
     /// The names of the declared types, as the `#[interface]` macro lists them.
     const DECLARED: &[&TypeName<'static>] = &[
@@ -167,13 +170,9 @@ mod tests {
 
     #[test]
     fn custom_type_passes_when_declared() {
-        // As in the `TYPE`s that the macros generate, the types are behind references: a name has
-        // a destructor, which can't run in `const` context.
-        const BOOK: &Type<'static> = &Type::Custom(TypeName::from_static_str_unchecked("Book"));
-        const ALBUM: &Type<'static> = &Type::Custom(TypeName::from_static_str_unchecked("Album"));
         const _: () = {
-            assert_type_declared(BOOK, DECLARED);
-            assert_type_declared(ALBUM, DECLARED);
+            assert_type_declared(Book::TYPE, DECLARED);
+            assert_type_declared(Album::TYPE, DECLARED);
         };
     }
 
@@ -181,10 +180,9 @@ mod tests {
     fn nested_custom_type_passes_when_declared() {
         // Optional<Custom>, Array<Custom>, Map<Custom> should all be checked.
         // These can't be const because TypeRef contains a Box variant with Drop.
-        static BOOK: Type<'static> = Type::Custom(TypeName::from_static_str_unchecked("Book"));
-        assert_type_declared(&Type::Optional(TypeRef::new(&BOOK)), DECLARED);
-        assert_type_declared(&Type::Array(TypeRef::new(&BOOK)), DECLARED);
-        assert_type_declared(&Type::Map(TypeRef::new(&BOOK)), DECLARED);
+        assert_type_declared(&Type::Optional(TypeRef::new(Book::TYPE)), DECLARED);
+        assert_type_declared(&Type::Array(TypeRef::new(Book::TYPE)), DECLARED);
+        assert_type_declared(&Type::Map(TypeRef::new(Book::TYPE)), DECLARED);
     }
 
     #[test]
@@ -214,9 +212,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "not declared in `types = [...]`")]
     fn undeclared_nested_custom_type_panics() {
-        static MISSING: Type<'static> =
-            Type::Custom(TypeName::from_static_str_unchecked("Missing"));
-        assert_type_declared(&Type::Optional(TypeRef::new(&MISSING)), DECLARED);
+        assert_type_declared(&Type::Optional(TypeRef::new(Book::TYPE)), &[]);
     }
 
     #[test]
@@ -269,9 +265,21 @@ mod tests {
         &[],
     );
 
-    const BOOK: &Field<'static> = &{
-        const TYPE: &Type<'static> = &Type::Custom(TypeName::from_static_str_unchecked("Book"));
+    const BOOK: &Field<'static> = &Field::new(
+        FieldName::from_static_str_unchecked("book"),
+        Book::TYPE,
+        &[],
+    );
 
-        Field::new(FieldName::from_static_str_unchecked("book"), TYPE, &[])
-    };
+    #[derive(Serialize, Deserialize, introspect::CustomType)]
+    #[zlink(crate = "crate")]
+    struct Book {
+        title: String,
+    }
+
+    #[derive(Serialize, Deserialize, introspect::CustomType)]
+    #[zlink(crate = "crate")]
+    struct Album {
+        title: String,
+    }
 }

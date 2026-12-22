@@ -95,13 +95,25 @@ fn derive_custom_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
     };
 
     Ok(quote! {
-        impl #impl_generics #crate_path::introspect::CustomType for #name #ty_generics #where_clause {
-            const CUSTOM_TYPE: &'static #crate_path::idl::CustomType<'static> = &#custom_type;
-        }
+        const _: () = {
+            // Not a constant, as the type can use itself, and a constant can't depend on itself.
+            static __DEFINITION: #crate_path::idl::CustomType<'static> = #custom_type;
 
-        impl #impl_generics #crate_path::introspect::Type for #name #ty_generics #where_clause {
-            const TYPE: &'static #crate_path::idl::Type<'static> = &#crate_path::idl::Type::Custom(#type_name_expr);
-        }
+            impl #impl_generics #crate_path::introspect::CustomType for #name #ty_generics
+            #where_clause
+            {
+                const CUSTOM_TYPE: &'static #crate_path::idl::CustomType<'static> = &__DEFINITION;
+            }
+
+            impl #impl_generics #crate_path::introspect::Type for #name #ty_generics
+            #where_clause
+            {
+                const TYPE: &'static #crate_path::idl::Type<'static> =
+                    &#crate_path::idl::Type::Custom(
+                        #crate_path::idl::CustomTypeRef::new(&__DEFINITION),
+                    );
+            }
+        };
     })
 }
 

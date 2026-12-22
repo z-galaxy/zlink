@@ -1139,6 +1139,7 @@ fn generate_interface_descriptions(
                     <#ty as #crate_path::introspect::Type>::TYPE
                         .as_custom()
                         .expect("types = [...] entry is not a custom type")
+                        .name()
                 }
             })
             .collect();

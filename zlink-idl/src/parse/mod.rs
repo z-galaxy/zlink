@@ -138,7 +138,9 @@ fn inline_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a
 
 /// Parse an element type (primitive, custom, or inline).
 fn element_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    alt((primitive_type, type_name.map(Type::Custom), inline_type)).parse_next(input)
+    let custom_type = type_name.map(|name| Type::Custom(name.into()));
+
+    alt((primitive_type, custom_type, inline_type)).parse_next(input)
 }
 
 /// Parse an optional type: ?type.

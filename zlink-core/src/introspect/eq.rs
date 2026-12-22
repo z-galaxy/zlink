@@ -43,7 +43,7 @@ const fn same_type(a: &Type<'_>, b: &Type<'_>) -> bool {
         (Type::Optional(a), Type::Optional(b))
         | (Type::Array(a), Type::Array(b))
         | (Type::Map(a), Type::Map(b)) => same_type(a.inner(), b.inner()),
-        (Type::Custom(a), Type::Custom(b)) => str_eq(a.as_str(), b.as_str()),
+        (Type::Custom(a), Type::Custom(b)) => str_eq(a.name().as_str(), b.name().as_str()),
         (Type::Enum(a), Type::Enum(b)) => same_variants(a.as_borrowed(), b.as_borrowed()),
         (Type::Object(a), Type::Object(b)) => same_fields(a.as_borrowed(), b.as_borrowed()),
         _ => false,
@@ -126,8 +126,8 @@ mod tests {
             Type::Array(TypeRef::new(&Type::String)),
             Type::Map(TypeRef::new(&Type::Int)),
             Type::Map(TypeRef::new(&Type::String)),
-            Type::Custom(TypeName::from_static_str_unchecked("Book")),
-            Type::Custom(TypeName::from_static_str_unchecked("Loan")),
+            Type::Custom(TypeName::from_static_str_unchecked("Book").into()),
+            Type::Custom(TypeName::from_static_str_unchecked("Loan").into()),
             Type::Enum(List::Borrowed(&[OPEN])),
             Type::Enum(List::Borrowed(&[CLOSED])),
             Type::Enum(List::Borrowed(&[OPEN, CLOSED])),

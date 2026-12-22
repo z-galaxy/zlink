@@ -1,6 +1,9 @@
 #![cfg(feature = "introspection")]
 
-use zlink::{idl, introspect::CustomType};
+use zlink::{
+    idl,
+    introspect::{self, CustomType, Type},
+};
 
 #[test]
 fn named_struct_custom_type() {
@@ -211,6 +214,32 @@ fn nested_struct_custom_type() {
 }
 
 #[test]
+fn type_leads_to_the_definition() {
+    let address = Address::TYPE.as_custom().unwrap();
+
+    assert_eq!(address.definition(), Some(Address::CUSTOM_TYPE));
+}
+
+#[test]
+fn type_can_use_itself() {
+    let folder = Folder::CUSTOM_TYPE.as_object().unwrap();
+    let field_types: Vec<_> = folder.fields().map(|field| field.ty()).collect();
+    let [folders, files, links] = field_types[..] else {
+        panic!("Expected 3 fields for Folder");
+    };
+
+    let nested = folders.as_array().unwrap().as_custom().unwrap();
+    assert_eq!(nested.definition(), Some(Folder::CUSTOM_TYPE));
+
+    // Through another custom type, and through inline objects.
+    let file = files.as_array().unwrap().as_custom().unwrap();
+    let file = file.definition().unwrap().as_object().unwrap();
+    assert_eq!(file.fields().next().unwrap().ty(), Folder::TYPE);
+    let link = links.as_array().unwrap().as_object().unwrap();
+    assert_eq!(link.iter().next().unwrap().ty(), Folder::TYPE);
+}
+
+#[test]
 fn custom_type_name_access() {
     // Test the name() method on custom types
     assert_eq!(Person::CUSTOM_TYPE.name(), "Person");
@@ -284,6 +313,29 @@ struct PersonWithAddress {
 struct Address {
     street: String,
     city: String,
+}
+
+// Test struct that uses itself, directly and through other types
+#[derive(CustomType)]
+#[allow(unused)]
+struct Folder {
+    folders: Vec<Folder>,
+    files: Vec<File>,
+    links: Vec<Link>,
+}
+
+#[derive(CustomType)]
+#[allow(unused)]
+struct File {
+    #[zlink(flatten)]
+    link: Link,
+}
+
+// Test inline object that uses a custom type
+#[derive(introspect::Type)]
+#[allow(unused)]
+struct Link {
+    folder: Box<Folder>,
 }
 
 // Test basic unit enum
