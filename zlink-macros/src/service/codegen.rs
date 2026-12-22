@@ -1136,9 +1136,9 @@ fn generate_interface_descriptions(
             .map(|ty| {
                 let ty = convert_type_lifetimes(ty, "'static");
                 quote! {
-                    #crate_path::introspect::assert::custom_type_name(
-                        <#ty as #crate_path::introspect::Type>::TYPE,
-                    ).expect("types = [...] entry is not a custom type")
+                    <#ty as #crate_path::introspect::Type>::TYPE
+                        .as_custom()
+                        .expect("types = [...] entry is not a custom type")
                 }
             })
             .collect();

@@ -78,19 +78,6 @@ pub const fn assert_type_declared(ty: &idl::Type<'_>, declared: &[&TypeName<'_>]
     }
 }
 
-/// Extract the custom type name from an [`idl::Type`], if it is a custom type reference.
-///
-/// Returns `None` for primitive, optional, array, map, inline enum/object types.
-pub const fn custom_type_name<'a>(ty: &'a idl::Type<'a>) -> Option<&'a TypeName<'a>> {
-    match ty {
-        idl::Type::Custom(name) => Some(name),
-        idl::Type::Optional(inner) | idl::Type::Array(inner) | idl::Type::Map(inner) => {
-            custom_type_name(inner.inner())
-        }
-        _ => None,
-    }
-}
-
 // Manual const-compatible string comparison helpers.
 //
 // `PartialEq` for `[u8]`/`str` is not yet const-stable (see
@@ -180,17 +167,6 @@ mod tests {
             assert_type_declared(LOAN, DECLARED);
             assert_custom_types_declared(&[SHELF], DECLARED);
         };
-    }
-
-    #[test]
-    fn custom_type_name_extracts_correctly() {
-        static BOOK: Type<'static> = Type::Custom(TypeName::from_static_str_unchecked("Book"));
-        assert_eq!(custom_type_name(&BOOK).map(TypeName::as_str), Some("Book"));
-        assert!(custom_type_name(&Type::Int).is_none());
-        assert!(custom_type_name(&Type::String).is_none());
-
-        assert!(custom_type_name(&Type::Optional(TypeRef::new(&BOOK))).is_some());
-        assert!(custom_type_name(&Type::Array(TypeRef::new(&BOOK))).is_some());
     }
 
     #[test]
