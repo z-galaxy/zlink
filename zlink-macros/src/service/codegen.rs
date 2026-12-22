@@ -1362,11 +1362,15 @@ fn generate_interface_descriptions(
                 )
             };
 
-            // Verify all custom types in method parameters are declared.
+            // Verify all custom types in method parameters and in other custom types are declared.
             const _: () = {
                 const __DECLARED: &[&#crate_path::names::TypeName<'static>] =
                     &[#(#declared_names),*];
                 #(#type_assertions)*
+                #crate_path::introspect::assert::assert_custom_types_declared(
+                    &[#(#custom_types),*],
+                    __DECLARED,
+                );
             };
         });
     }

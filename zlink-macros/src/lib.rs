@@ -1644,6 +1644,27 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// }
 /// ```
 ///
+/// The same goes for custom types inside other types, such as a listed one:
+///
+/// ```rust,compile_fail,E0080
+/// use serde::{Deserialize, Serialize};
+/// use zlink::{interface, introspect::CustomType};
+///
+/// #[derive(Debug, Clone, Serialize, Deserialize, CustomType)]
+/// struct Book { title: String }
+///
+/// #[derive(Debug, Clone, Serialize, Deserialize, CustomType)]
+/// struct Shelf { books: Vec<Book> }
+///
+/// struct Library;
+///
+/// // Missing `Book` in `types = [...]` even though `Shelf` holds some.
+/// #[interface("org.example.library", types = [Shelf])]
+/// impl Library {
+///     async fn add(&self, shelf: Shelf) {}
+/// }
+/// ```
+///
 /// Similarly, parameter names starting with `_` are rejected because they are not valid in the
 /// Varlink IDL. Specify the wire name explicitly with `#[zlink(rename = "...")]`.
 ///
