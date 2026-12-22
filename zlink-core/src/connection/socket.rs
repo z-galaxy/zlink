@@ -46,6 +46,49 @@ pub trait ReadHalf: core::fmt::Debug {
     ///   implementation that use `async fn`, which is undesirable for embedded use cases. See [this
     ///   issue](https://github.com/rust-lang/rust/issues/82187) for details.
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = crate::Result<ReadResult>>;
+
+    /// Read from a socket, as [`ReadHalf::read`] does, but without the file descriptors that come
+    /// along with the bytes.
+    ///
+    /// This is for a reader that expects no file descriptors, as the Varlink specification has a
+    /// peer accept none unless it expects them. Those that come along are closed, if the kernel
+    /// put them in the process at all, and the result has none. The credentials that come along
+    /// are returned as `read` returns them.
+    ///
+    /// The default reads with [`ReadHalf::read`] and closes the file descriptors that it returns.
+    /// Implementations for Unix domain sockets can use the hidden
+    /// `zlink_core::unix_utils::recvmsg_without_fds` helper instead, with which the kernel closes
+    /// them on Linux.
+    ///
+    /// The returned future has the same requirements as that of [`ReadHalf::read`].
+    #[cfg(feature = "std")]
+    fn read_without_fds(
+        &mut self,
+        buf: &mut [u8],
+    ) -> impl Future<Output = crate::Result<ReadResult>> {
+        async move {
+            let mut result = self.read(buf).await?;
+            let _ = result.take_fds();
+
+            Ok(result)
+        }
+    }
+
+    /// Set whether the peer can pass file descriptors over the socket, which it can by default.
+    ///
+    /// A peer that can't fails to send them, rather than have them queued up for the reads to
+    /// close (see [`ReadHalf::read_without_fds`]). That's for a reader that expects none for as
+    /// long as the setting holds, such as a service that takes none, as the Varlink specification
+    /// recommends.
+    ///
+    /// The default does nothing, as does an implementation for sockets that can't refuse file
+    /// descriptors, which only reading without them keeps out. Implementations for Unix domain
+    /// sockets can use the hidden `zlink_core::unix_utils::set_pass_fds` helper on Linux, which
+    /// sets the `SO_PASSRIGHTS` option of the socket, and does nothing before Linux 6.16.
+    #[cfg(feature = "std")]
+    fn set_pass_fds(&self, _pass: bool) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// The write half of a socket.

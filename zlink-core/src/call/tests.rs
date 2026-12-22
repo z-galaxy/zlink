@@ -195,7 +195,7 @@ mod std {
 
     #[test]
     fn deserialize_call_with_all_flags() {
-        let json = r#"{"method":"org.example.test.Method","parameters":{"name":"test","value":42},"oneway":true,"more":false,"upgrade":true}"#;
+        let json = r#"{"method":"org.example.test.Method","parameters":{"name":"test","value":42},"oneway":true,"more":false,"upgrade":false}"#;
         let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
 
         match call.method() {
@@ -207,19 +207,161 @@ mod std {
         }
         assert!(call.oneway());
         assert!(!call.more());
-        assert!(call.upgrade());
+        assert!(!call.upgrade());
     }
 
     #[test]
-    fn deserialize_call_with_extra_fields() {
+    fn deserialize_call_with_conflicting_flags() {
+        // A call may set at most one of its flags.
+        let jsons = [
+            r#"{"method":"org.example.test.Simple","oneway":true,"more":true}"#,
+            r#"{"method":"org.example.test.Simple","oneway":true,"upgrade":true}"#,
+            r#"{"method":"org.example.test.Simple","more":true,"upgrade":true}"#,
+            r#"{"method":"org.example.test.Simple","oneway":true,"more":true,"upgrade":true}"#,
+        ];
+        for json in jsons {
+            let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(json).unwrap_err();
+            assert!(err.to_string().contains("at most one of"), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn deserialize_call_with_null_flags() {
+        // The flags are nullable, and a `null` one is the same as an absent one.
         let json =
-            r#"{"method":"org.example.test.Simple","extra":"ignored","oneway":true,"unknown":42}"#;
+            r#"{"method":"org.example.test.Simple","oneway":null,"more":null,"upgrade":null}"#;
+        let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
+
+        assert!(matches!(call.method(), TestServiceMethods::Simple));
+        assert!(!call.oneway());
+        assert!(!call.more());
+        assert!(!call.upgrade());
+    }
+
+    #[test]
+    fn deserialize_call_with_non_boolean_flags() {
+        for flag in ["oneway", "more", "upgrade"] {
+            for value in ["1", "\"true\"", "{}", "[]"] {
+                let json =
+                    alloc::format!(r#"{{"method":"org.example.test.Simple","{flag}":{value}}}"#);
+                let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(&json).unwrap_err();
+                assert!(
+                    err.to_string().contains("expected a boolean"),
+                    "{json}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deserialize_call_with_unknown_members() {
+        let jsons = [
+            r#"{"method":"org.example.test.Simple","extra":"ignored","oneway":true}"#,
+            r#"{"oneway":true,"unknown":42,"method":"org.example.test.Simple"}"#,
+            r#"{"X-Extra":{},"method":"org.example.test.Simple"}"#,
+        ];
+        for json in jsons {
+            let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(json).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{json}: {err}");
+            // Whatever the method type, even one that takes any member.
+            let err = serde_json::from_str::<Call<Value>>(json).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn deserialize_call_with_vendor_extensions() {
+        // A method type that doesn't read the members that vendors add ignores them, whatever they
+        // hold.
+        let json = r#"{"org.example":{"x":1},"method":"org.example.test.Simple","oneway":true,"com.example.a":[]}"#;
         let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
 
         assert!(matches!(call.method(), TestServiceMethods::Simple));
         assert!(call.oneway());
         assert!(!call.more());
         assert!(!call.upgrade());
+    }
+
+    #[test]
+    fn vendor_extensions_reach_the_method_type() {
+        let json = concat!(
+            r#"{"method":"org.example.test.Simple","org.example":{"traceId":"abc"},"#,
+            r#""oneway":true,"com.ex\u0061mple.a":[1]}"#,
+        );
+
+        // A method type that takes any member gets them, so that a relay passes them on, say.
+        let call: Call<Value> = serde_json::from_str(json).unwrap();
+        assert!(call.oneway());
+        assert_eq!(call.method()["org.example"]["traceId"], "abc");
+        // Their names can have escapes.
+        assert_eq!(call.method()["com.example.a"][0], 1);
+        let relayed = serde_json::to_value(&call).unwrap();
+        assert_eq!(relayed, serde_json::from_str::<Value>(json).unwrap());
+
+        // One that reads one of them gets it.
+        #[derive(Debug, Deserialize)]
+        struct Traced<'a> {
+            method: &'a str,
+            #[serde(rename = "org.example", borrow)]
+            trace: Trace<'a>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Trace<'a> {
+            #[serde(rename = "traceId")]
+            id: &'a str,
+        }
+        let call: Call<Traced<'_>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.method().method, "org.example.test.Simple");
+        assert_eq!(call.method().trace.id, "abc");
+    }
+
+    #[test]
+    fn deserialize_call_without_method_name() {
+        // A call names its method, even where the method type takes any value.
+        let json = r#"{"parameters":{"name":"x","value":1}}"#;
+        let err = serde_json::from_str::<Call<Value>>(json).unwrap_err();
+        assert!(err.to_string().contains("missing field `method`"), "{err}");
+        for name in ["1", "null", "{}", r#"["org.example.test.Simple"]"#] {
+            let json = alloc::format!(r#"{{"method":{name}}}"#);
+            let err = serde_json::from_str::<Call<Value>>(&json).unwrap_err();
+            assert!(
+                err.to_string().contains("expected the name of a method"),
+                "{json}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn deserialize_call_with_escaped_method_name() {
+        // The name can't be borrowed from JSON that escapes any of its characters.
+        let json = r#"{"method":"org.example.test.Simp\u006ce"}"#;
+        let call: Call<TestServiceMethods<'_>> = serde_json::from_str(json).unwrap();
+        assert!(matches!(call.method(), TestServiceMethods::Simple));
+    }
+
+    #[test]
+    fn deserialize_call_with_method_name_as_option_or_newtype() {
+        // The method type gets the name as it would from the JSON itself, whatever it takes it as.
+        #[derive(Debug, Deserialize)]
+        struct Name<'a>(&'a str);
+
+        #[derive(Debug, Deserialize)]
+        struct WithNewtype<'a> {
+            #[serde(borrow)]
+            method: Name<'a>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct WithOption<'a> {
+            #[serde(borrow)]
+            method: Option<&'a str>,
+        }
+
+        let json = r#"{"method":"org.example.test.Simple"}"#;
+        let call: Call<WithNewtype<'_>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.method().method.0, "org.example.test.Simple");
+        let call: Call<WithOption<'_>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.method().method, Some("org.example.test.Simple"));
     }
 
     #[test]
@@ -459,10 +601,10 @@ mod std {
         assert_eq!(call.method(), &no_params());
 
         // The flags of the call are not affected.
-        let json = r#"{"oneway":true,"method":"org.example.test.AllOptional","more":true}"#;
+        let json = r#"{"more":true,"method":"org.example.test.AllOptional","oneway":false}"#;
         let call: Call<OptionalMethods<'_>> = serde_json::from_str(json).unwrap();
         assert_eq!(call.method(), &all_optional(None, None));
-        assert!(call.oneway());
+        assert!(!call.oneway());
         assert!(call.more());
         assert!(!call.upgrade());
     }

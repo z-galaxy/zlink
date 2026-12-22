@@ -275,6 +275,14 @@ pub(super) fn generate_trait_impls(
     let handle_fds_param = quote! { __zlink_fds: ::std::vec::Vec<::std::os::fd::OwnedFd>, };
     #[cfg(not(feature = "std"))]
     let handle_fds_param = quote! {};
+    // The calls come with file descriptors only if a method takes them (std only).
+    #[cfg(feature = "std")]
+    let receives_fds = methods_info
+        .iter()
+        .any(MethodInfo::has_fds_param)
+        .then(|| quote! { const RECEIVES_FDS: bool = true; });
+    #[cfg(not(feature = "std"))]
+    let receives_fds: Option<TokenStream> = None;
 
     // Suppress the unused warning of the peer info where no method uses it.
     let peer_info_suppression = if methods_info.iter().any(|m| m.has_peer_info_param()) {
@@ -320,6 +328,8 @@ pub(super) fn generate_trait_impls(
                     #state_ty: 'ser;
                 type Upgrade = #upgrade_type;
 
+                #receives_fds
+
                 async fn handle<'__zlink_ser>(
                     &'__zlink_ser mut self,
                     __zlink_state: &'__zlink_ser mut #state_ty,
@@ -355,6 +365,8 @@ pub(super) fn generate_trait_impls(
                 type ReplyStreamError = #reply_stream_error_ty;
                 type ReplyError<'ser> = #error_type where Self: 'ser;
                 type Upgrade = #upgrade_type;
+
+                #receives_fds
 
                 async fn handle<'__zlink_ser>(
                     &'__zlink_ser mut self,
@@ -425,7 +437,7 @@ fn generate_method_call_enum(
             let variant_name = format_ident!("{}", method.varlink_name);
             let params_name = method_params_name(user_methods_name, method);
 
-            let params_struct = generate_params_struct(method, &params_name);
+            let params_struct = generate_params_struct(method, &params_name, with_wrapper);
             let variant = quote! {
                 #[serde(rename = #full_path)]
                 #variant_name(#[serde(borrow)] #crate_path::OptionalParams<#params_name<'__de>>)
@@ -488,7 +500,16 @@ fn generate_method_call_enum(
 }
 
 /// Generate the struct that the parameters of a call to `method` are deserialized into.
-fn generate_params_struct(method: &MethodInfo, struct_name: &Ident) -> TokenStream {
+///
+/// The struct refuses the parameters that the method doesn't have, which the server answers with
+/// an `InvalidParameter` error. Those of a `service` block's method, which takes some, ignore them
+/// instead: the method call type of such a service is an untagged enum, which loses the parameter
+/// that didn't fit, so the server would close the connection.
+fn generate_params_struct(
+    method: &MethodInfo,
+    struct_name: &Ident,
+    in_service_block: bool,
+) -> TokenStream {
     // Only include serialized params (exclude peer info params).
     let params: Vec<_> = method.serialized_params().collect();
     let marker = marker_name(&params);
@@ -510,9 +531,7 @@ fn generate_params_struct(method: &MethodInfo, struct_name: &Ident) -> TokenStre
             #field_name: #converted_ty,
         }
     });
-    // Unlike a method with parameters, which ignores the ones it doesn't know, a method that takes
-    // none rejects any.
-    let deny_unknown_fields = if params.is_empty() {
+    let deny_unknown_fields = if !in_service_block || params.is_empty() {
         quote! { #[serde(deny_unknown_fields)] }
     } else {
         quote! {}
@@ -1791,6 +1810,50 @@ fn generate_user_methods_match(
                 let #result = #method_call;
                 #reply
             })
+        };
+
+        // A method that takes an array of file descriptors, and so a fixed number of them, isn't
+        // called with another number: the call is refused with `InvalidParameter`, as the Varlink
+        // specification recommends. The file descriptors aren't a parameter on the wire, so the
+        // error names the first parameter marked with `#[zlink(fd_index)]`, which references them.
+        // The trait takes the array's length from the type of the parameter, which can be an
+        // alias of an array, and a type that isn't one, such as a `Vec`, doesn't build.
+        #[cfg(feature = "std")]
+        let return_expr = match method.fds_array_param() {
+            Some((param, name)) => {
+                let ty = &param.ty;
+                let fds = quote! { ::std::vec::Vec<::std::os::fd::OwnedFd> };
+                let invalid = refusal(
+                    ctx,
+                    quote! {
+                        #crate_path::varlink_service::Error::InvalidParameter {
+                            parameter: ::core::convert::From::from(#name),
+                        }
+                    },
+                );
+                quote! {{
+                    #[diagnostic::on_unimplemented(
+                        message = "`{Self}` isn't an array of file descriptors",
+                        label = "a method that marks a parameter with `#[zlink(fd_index)]` takes \
+                                 its file descriptors as an array, `[OwnedFd; N]`",
+                    )]
+                    trait __ZlinkFdArray: ::core::marker::Sized {
+                        fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds>;
+                    }
+                    impl<const N: usize> __ZlinkFdArray for [::std::os::fd::OwnedFd; N] {
+                        fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds> {
+                            ::core::convert::TryFrom::try_from(fds)
+                        }
+                    }
+                    match <#ty as __ZlinkFdArray>::__zlink_from_fds(__zlink_fds) {
+                        ::core::result::Result::Ok(__zlink_fds) => {
+                            #return_expr
+                        }
+                        ::core::result::Result::Err(_) => #invalid,
+                    }
+                }}
+            }
+            None => return_expr,
         };
 
         // An upgrade method has to be called with the upgrade flag, and the upgrade needs a reply

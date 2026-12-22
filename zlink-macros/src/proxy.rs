@@ -12,7 +12,7 @@ mod utils;
 use chain_extension::generate_chain_extension_method;
 use chain_method::generate_chain_method;
 use method_impl::generate_method_impl;
-use types::MethodAttrs;
+use types::{ArgInfo, MethodAttrs};
 use utils::{ParamAttrs, build_combined_where_clause, extract_param_attrs, resolve_method_path};
 
 pub(crate) fn proxy(attr: TokenStream, input: TokenStream) -> TokenStream {
@@ -67,15 +67,17 @@ fn proxy_impl(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Erro
                 }
             }
 
+            // The arguments, which all the methods generated for this one take.
+            let arg_infos = ArgInfo::extract(method, &param_attrs_map, rename_all)?;
+
             // Generate chain extension method
             let (extension_method, extension_impl) = generate_chain_extension_method(
                 method,
+                &arg_infos,
                 &method_path,
                 &trait_def.generics,
                 &method_attrs,
                 &crate_path,
-                &param_attrs_map,
-                rename_all,
             )?;
             if !extension_method.is_empty() {
                 chain_extension_methods.push(extension_method);
@@ -87,24 +89,22 @@ fn proxy_impl(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Erro
             // Generate regular method implementation
             let method_impl = generate_method_impl(
                 method,
+                &arg_infos,
                 &method_path,
                 &trait_def.generics,
                 &method_attrs,
                 &crate_path,
-                &param_attrs_map,
-                rename_all,
             )?;
             methods.push(method_impl);
 
             // Generate chain method
             let (chain_trait, chain_impl) = generate_chain_method(
                 method,
+                &arg_infos,
                 &method_path,
                 &trait_def.generics,
                 &method_attrs,
                 &crate_path,
-                &param_attrs_map,
-                rename_all,
             )?;
             if !chain_trait.is_empty() {
                 chain_method_traits.push(chain_trait);

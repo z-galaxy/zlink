@@ -1043,8 +1043,8 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// confirms the upgrade.
 ///
 /// File descriptors that arrive along with the reply are returned by the method if it's also marked
-/// with `#[zlink(return_fds)]`. The ones that arrive after the reply are returned by that read
-/// half, along with the data they arrived with.
+/// with `#[zlink(return_fds)]`, and closed otherwise. The ones that arrive after the reply are
+/// returned by that read half, along with the data they arrived with.
 ///
 /// Upgrade methods cannot be combined with `#[zlink(more)]` since a single reply confirms an
 /// upgrade, nor with `#[zlink(oneway)]` since an upgrade needs a reply. They don't get a `chain_`
@@ -1117,6 +1117,9 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// both the method result and the received file descriptors - or `Result<(ReplyType,
 /// Vec<OwnedFd>)>` for a method that cannot fail. The FDs are available regardless of whether the
 /// method succeeded or failed, unless it failed with the outer error.
+///
+/// As the Varlink specification has it, the connection receives file descriptors only for the
+/// methods marked so: those that come with the replies to the other methods are closed.
 ///
 /// ## Example: File Descriptor Passing
 ///
@@ -1487,8 +1490,12 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// - **`GetInfo`**: Returns the metadata of the service and a list of all its interfaces.
 /// - **`GetInterfaceDescription`**: Returns the IDL description of any of its interfaces, which
 ///   this macro generates at compile time from the method signatures and types.
-/// - **Unknown methods**: Return a `MethodNotFound` error naming the method.
+/// - **Unknown methods**: Return a `MethodNotFound` error naming the method, or an
+///   `InterfaceNotFound` error naming its interface, if the service has no such interface.
 /// - **Unknown interfaces** (in `GetInterfaceDescription`): Return an `InterfaceNotFound` error.
+/// - **Invalid parameters**: Calls that pass a parameter that the method doesn't have, or a value
+///   that doesn't fit one that it has, or that leave out one that it needs, get an
+///   `InvalidParameter` error naming the parameter.
 /// - **Protocol upgrades**: Calls asking for their connection to be upgraded to another protocol
 ///   (the `upgrade` flag) get an `InvalidParameter` error naming `upgrade`, unless they are to a
 ///   method marked with `#[zlink(upgrade)]`. Calls to those that don't ask for an upgrade get an
@@ -1527,8 +1534,12 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// * `#[zlink(rename = "paramName")]` - Custom serialized parameter name. **Required** for
 ///   parameter names starting with `_` (the Rust convention for unused parameters), since such
 ///   names are not valid in the Varlink IDL.
-/// * `#[zlink(fds)]` - Mark this parameter, of type `Vec<OwnedFd>`, to receive the file descriptors
-///   sent along with the call. See [File Descriptors](#file-descriptors).
+/// * `#[zlink(fds)]` - Mark this parameter, of type `Vec<OwnedFd>`, or `[OwnedFd; N]` for exactly
+///   `N`, to receive the file descriptors sent along with the call. See [File
+///   Descriptors](#file-descriptors).
+/// * `#[zlink(fd_index)]` - Mark this parameter, of a method that takes an array of file
+///   descriptors, as one that references them by their index. See [File
+///   Descriptors](#file-descriptors).
 /// * `#[zlink(peer_info)]` - Mark this parameter, of type `PeerInfo<'_, Sock>`, to receive what is
 ///   known of the peer that made the call, such as its credentials. See [Peer Info
 ///   Parameter](#peer-info-parameter). **Requires an explicit generic socket type parameter**
@@ -1730,17 +1741,19 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// # File Descriptors
 ///
 /// A method receives the file descriptors that a call comes with through a parameter marked with
-/// `#[zlink(fds)]`, of type `Vec<OwnedFd>`, which isn't a parameter of the method on the wire. A
-/// method marked with `#[zlink(return_fds)]` returns the file descriptors to send along with its
-/// reply, as `(Reply, FDs)`, where `Reply` can also be a `Result`, and `FDs` any collection
-/// (`IntoIterator`) of things that convert into `zlink::Fd`. So the file descriptors
-/// can be owned (`Vec<OwnedFd>`), shared (`Vec<Arc<File>>`), or borrowed (`[BorrowedFd<'_>; 1]`)
-/// from the interface or the [state](#shared-state) of the service, which keeps them open:
+/// `#[zlink(fds)]`, of type `Vec<OwnedFd>`, or `[OwnedFd; N]` for a method that takes exactly `N`,
+/// which isn't a parameter of the method on the wire. A method marked with `#[zlink(return_fds)]`
+/// returns the file descriptors to send along with its reply, as `(Reply, FDs)`, where `Reply` can
+/// also be a `Result`, and `FDs` any collection (`IntoIterator`) of things that convert into
+/// `zlink::Fd`. So the file descriptors can be owned (`Vec<OwnedFd>`), shared (`Vec<Arc<File>>`),
+/// or borrowed (`[BorrowedFd<'_>; 1]`) from the interface or the [state](#shared-state) of the
+/// service, which keeps them open:
 ///
 /// ```rust
 /// use serde::Serialize;
 /// use std::{
 ///     fs::File,
+///     io::IsTerminal,
 ///     os::fd::{AsFd, BorrowedFd, OwnedFd},
 /// };
 /// use zlink::{interface, introspect};
@@ -1777,6 +1790,50 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///     async fn count(&self, #[zlink(fds)] fds: Vec<OwnedFd>) -> Opened {
 ///         Opened { count: fds.len() as u32 }
 ///     }
+///
+///     /// The number of terminals among the files that `input` and `output` reference, by their
+///     /// index among the file descriptors of the call, which comes with exactly two.
+///     async fn count_terminals(
+///         &self,
+///         #[zlink(fd_index)] input: u32,
+///         #[zlink(fd_index)] output: u32,
+///         #[zlink(fds)] fds: [OwnedFd; 2],
+///     ) -> Opened {
+///         let terminals = [input, output]
+///             .into_iter()
+///             .filter_map(|index| fds.get(index as usize))
+///             .filter(|fd| fd.is_terminal())
+///             .count();
+///
+///         Opened { count: terminals as u32 }
+///     }
+/// }
+/// ```
+///
+/// As the Varlink specification has it, a service receives file descriptors only if one of its
+/// interfaces has a method that takes them (see `Service::RECEIVES_FDS`): the server of any other
+/// service has its connections read without them, and their sockets refuse them where the kernel
+/// can. The parameters of a call reference the file descriptors that it comes with by their index
+/// among them, as the specification has it. A method that takes an array of file descriptors is
+/// called only with as many as the array holds: a call that comes with more or fewer gets the
+/// `org.varlink.service.InvalidParameter` error, as the specification recommends, and the method
+/// isn't called. The file descriptors aren't a parameter on the wire, so the error names one that
+/// references them by their index, marked with `#[zlink(fd_index)]`, as it's named on the wire: the
+/// first, if several are. A method that takes an array has to mark one, and only such a method can.
+/// Only the number of file descriptors is checked: the method still has to check that each index
+/// that it's called with is within the array, as `count_terminals` does with `get`. A method that
+/// takes a `Vec` gets any number of them, and has to cope with a call that comes with more or fewer
+/// than it expects, so it can't mark a parameter with `#[zlink(fd_index)]`:
+///
+/// ```rust,compile_fail,E0277
+/// use std::os::fd::OwnedFd;
+///
+/// struct Files;
+///
+/// #[zlink::interface("org.example.files")]
+/// impl Files {
+///     // error: `Vec<OwnedFd>` isn't an array of file descriptors
+///     async fn close(&self, #[zlink(fd_index)] file: u32, #[zlink(fds)] fds: Vec<OwnedFd>) {}
 /// }
 /// ```
 ///
@@ -1795,6 +1852,11 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// - Set `Reply::set_continues(Some(true))` on every intermediate item and `Some(false)` on the
 ///   final one so that the client knows when the stream ends.
 ///
+/// The server sends the items of the stream up to the final one, and drops the stream then. A
+/// call that didn't set `more` gets the first item alone, without `continues`, and a `oneway` call
+/// gets none. A stream that ends before its final item leaves the client waiting for it, so the
+/// server closes the connection then.
+///
 /// Like systemd does, the interface description marks such a method with a
 /// `[Supports 'more' flag]` comment right before it.
 ///
@@ -1808,10 +1870,8 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// interface. Different streaming methods may use different error types; the macro combines them
 /// into a single type, `Interface::ReplyStreamError`.
 ///
-/// Note that, on the wire, an error reply terminates the stream — a client that receives an
-/// error reply should not expect any further items. The macro does not enforce this on the
-/// server side, so callers can still drain the rest of the stream if the server emits more items
-/// after an error.
+/// An error reply is final, as the Varlink specification has it: the server sends no item of the
+/// stream after it.
 ///
 /// ## Example
 ///
@@ -1931,6 +1991,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   takes the connection over. Do the checks that the upgrade depends on, e.g. of the credentials
 ///   of the peer, in the upgrade method instead, using a `#[zlink(peer_info)]` parameter, and
 ///   return an error to refuse the upgrade.
+/// * The socket of the upgraded connection refuses file descriptors where the kernel can, unless
+///   the service receives them. A protocol that takes them has it pass them first, through
+///   `set_pass_fds` on its read half (see the documentation of `TakeOver`).
 ///
 /// ```rust
 /// use serde::Serialize;
@@ -2325,7 +2388,8 @@ pub fn interface(
 /// * The custom types of an interface are given by `types = [...]` on its
 ///   [`interface`](macro@interface) attribute, or on its methods.
 /// * A call to a method that the service doesn't have gets a `MethodNotFound` error that names the
-///   method, where a `service` block replies with the name `unknown`.
+///   method, or an `InterfaceNotFound` error that names its interface, if the service has no such
+///   interface, where a `service` block replies `MethodNotFound` with the name `unknown`.
 #[cfg(feature = "service")]
 #[deprecated(
     since = "0.9.0",
@@ -2380,11 +2444,11 @@ pub fn service(
 /// `org.example.metrics.Get` goes to the field whose interface is `org.example.metrics`, so the
 /// interfaces may have methods of the same name. A call to a method of `org.varlink.service` is
 /// answered by the service itself, and one to a method that no interface has gets a
-/// `MethodNotFound` error naming the method.
+/// `MethodNotFound` error naming the method, or an `InterfaceNotFound` error naming its interface,
+/// if the service has no such interface.
 ///
-/// If a call has a method of an interface but parameters that don't fit it, the call is
-/// malformed, which the server treats as it does any other malformed call, rather than as a call
-/// to an unknown method.
+/// A call to a method of an interface with parameters that don't fit it gets an `InvalidParameter`
+/// error naming the parameter, rather than being taken for a call to an unknown method.
 ///
 /// As calls are routed by the name of their interface, the interfaces of a service must all differ
 /// in name, and none can be `org.varlink.service`. That is checked at compile time, once the
@@ -2418,6 +2482,12 @@ pub fn service(
 /// zlink::zruntime::block_on(zlink::Server::new(listener, home).run())?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// # File Descriptors
+///
+/// The service receives the file descriptors that calls come with if one of its interfaces does,
+/// such as one with a method that takes them (see `Service::RECEIVES_FDS`). Otherwise, its server
+/// has the connections read without them, and their sockets refuse them where the kernel can.
 ///
 /// # Introspection
 ///

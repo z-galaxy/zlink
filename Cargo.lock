@@ -2280,7 +2280,7 @@ dependencies = [
  "zlink-idl",
  "zlink-macros",
  "zlink-names",
- "zocket",
+ "zocket 0.2.1 (git+https://github.com/z-galaxy/zocket?rev=f2995cc6c49b933ec2e4656cbb7cd0b80c83212f)",
  "zoter",
 ]
 
@@ -2382,6 +2382,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zocket"
+version = "0.2.1"
+source = "git+https://github.com/z-galaxy/zocket?rev=f2995cc6c49b933ec2e4656cbb7cd0b80c83212f#f2995cc6c49b933ec2e4656cbb7cd0b80c83212f"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "zoter"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2403,5 +2412,5 @@ dependencies = [
  "libc",
  "tracing",
  "windows-sys 0.61.2",
- "zocket",
+ "zocket 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
 ]

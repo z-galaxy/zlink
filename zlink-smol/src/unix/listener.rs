@@ -22,6 +22,11 @@ use crate::{Connection, Result};
 /// used for that, since it would be resolved against whatever the working directory is at the
 /// time. Tagging is best effort; kernels without support (older than Linux 7.1) are silently
 /// tolerated.
+///
+/// The socket inode appears in the file system before the socket listens, so on Linux, the
+/// timestamps of the inode at an absolute `path` are updated once the listener is tagged, which
+/// tells the clients that wait for the inode to appear (with `inotify(7)`, say) that the listener
+/// accepts connections. This is best effort too.
 pub fn bind<P>(path: P) -> Result<Listener>
 where
     P: AsRef<Path>,
@@ -43,7 +48,9 @@ where
 /// `entrypoint` and sockets returned by [`crate::Listener::accept`] `server`. Listeners adopted
 /// from a file descriptor or bound to a relative path only get the `listen` tag, since the inode
 /// they were bound to cannot be located safely. Tagging is best effort; kernels without support
-/// (older than Linux 7.1) are silently tolerated.
+/// (older than Linux 7.1) are silently tolerated. The timestamps of the entrypoint inode are
+/// updated after it's tagged, for the clients that wait for it to accept connections (see
+/// [`bind`]).
 #[derive(Debug)]
 pub struct Listener {
     listener: Async<StdUnixListener>,
@@ -53,13 +60,14 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Wrap a bound listener, tagging it and, when `path` is known, its entrypoint inode.
+    /// Wrap a bound listener, tagging it and, when `path` is known, its entrypoint inode, whose
+    /// timestamps it then updates.
     fn new(
         listener: Async<StdUnixListener>,
         #[cfg(target_os = "linux")] path: Option<PathBuf>,
     ) -> Self {
         #[cfg(target_os = "linux")]
-        unix_utils::tag_listener(&listener, path.as_deref());
+        unix_utils::announce_listener(&listener, path.as_deref());
 
         Self {
             listener,
@@ -92,6 +100,11 @@ impl crate::Listener for Listener {
 
         unix_utils::set_entrypoint_xattr(path, name, value.as_ref()).map_err(Into::into)
     }
+
+    #[cfg(target_os = "linux")]
+    fn set_pass_fds(&self, pass: bool) -> Result<()> {
+        unix_utils::set_pass_fds(&self.listener, pass).map_err(Into::into)
+    }
 }
 
 impl TryFrom<OwnedFd> for Listener {
@@ -121,6 +134,54 @@ mod tests {
     use crate::Listener as _;
     use std::os::unix::net::UnixListener as StdUnixListener;
     use tempfile::TempDir;
+
+    /// A client that watches the directory of the socket inode for it to appear learns that the
+    /// listener accepts connections from a change of the inode's attributes, which follows its
+    /// creation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_touches_the_entrypoint_once_listening() {
+        use crate::test_utils::inotify::{Change, DirWatch};
+
+        smol::block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let watch = DirWatch::new(temp_dir.path()).unwrap();
+            let socket_path = temp_dir.path().join("entrypoint.sock");
+            let _listener = bind(&socket_path).unwrap();
+
+            let changes = watch.changes().unwrap();
+            let name = std::ffi::OsString::from("entrypoint.sock");
+            assert_eq!(changes.first(), Some(&(name.clone(), Change::Created)));
+            assert_eq!(changes.last(), Some(&(name, Change::Attributes)));
+            std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+        });
+    }
+
+    /// The peers of the connections that a listener accepts fail to send file descriptors over
+    /// them once it refuses them, where the kernel can refuse them, and send them again once it
+    /// takes them again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_refuses_fds_once_set_to() {
+        use crate::test_utils::fds::{check_refused, send_fd};
+
+        smol::block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let socket_path = temp_dir.path().join("refusing.sock");
+            let mut listener = bind(&socket_path).unwrap();
+            for pass in [false, true] {
+                listener.set_pass_fds(pass).unwrap();
+                let client = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+                let _conn = listener.accept().await.unwrap().unwrap();
+                let sent = send_fd(&client);
+                if pass {
+                    sent.unwrap();
+                } else {
+                    check_refused(sent);
+                }
+            }
+        });
+    }
 
     #[test]
     fn from_fd_with_multiple_connections() {

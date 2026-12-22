@@ -178,7 +178,17 @@ A few things to note here:
 * The second argument to `send_call`/`call_method` is the file descriptors to pass along with the
   call, in any collection, such as an array or a `Vec` — an empty array in the common case. They
   can be owned, borrowed or shared (see [`Fd`]). Similarly, received messages come back paired
-  with any file descriptors that accompanied them; hence the `(reply, _fds)` tuple.
+  with any file descriptors that accompanied them; hence the `(reply, _fds)` tuple. As the Varlink
+  specification has it, a connection receives file descriptors only where it expects them.
+  `call_method` and the chains of calls receive those of the replies to a call made with
+  `set_return_fds(true)`, and to any call if the connection receives them. The other receives, such
+  as `receive_reply`, can't tell which call a reply is to, so they receive them only if the
+  connection does, and close those that come anyway: set it to with
+  `conn.read_mut().set_receive_fds(true)` before you receive such replies yourself, as you do those
+  after the first to a call with `more`. If you send such a call before you've received the replies
+  to the calls sent before it, set it before you receive the first of those replies: receiving a
+  reply can read the replies after it from the socket too, whose file descriptors are closed then
+  unless the connection receives them.
 * The reply types can *borrow* from the connection's internal read buffer (note the lifetime
   relationship in `receive_reply<'r, ...>`) — deserialization can be zero-copy. Using `&str` fields
   instead of `String` in your reply types avoids allocations entirely.

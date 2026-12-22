@@ -8,7 +8,10 @@ use crate::{
         Connection,
         socket::{ReadHalf, Socket, WriteHalf},
     },
-    test_utils::mock_socket::{MockSocket, MockWriteHalf},
+    test_utils::{
+        fds::{fd, peer_closed},
+        mock_socket::{MockSocket, MockWriteHalf},
+    },
 };
 use alloc::vec::Vec;
 use futures_util::{pin_mut, stream::StreamExt};
@@ -32,8 +35,8 @@ async fn chain_replies_with_fds() {
     let socket = MockSocket::new(&[reply1, reply2], fds);
     let mut conn = Connection::new(socket);
 
-    let call1 = Call::new(GetUser { id: 1 });
-    let call2 = Call::new(GetUser { id: 2 });
+    let call1 = Call::new(GetUser { id: 1 }).set_return_fds(true);
+    let call2 = Call::new(GetUser { id: 2 }).set_return_fds(true);
 
     let replies = conn
         .chain_call::<GetUser>(&call1, vec![])
@@ -209,7 +212,7 @@ async fn chain_error_reply_with_fds() {
     let socket = MockSocket::new(&[error_reply], fds);
     let mut conn = Connection::new(socket);
 
-    let call1 = Call::new(GetUser { id: 1 });
+    let call1 = Call::new(GetUser { id: 1 }).set_return_fds(true);
 
     let replies = conn
         .chain_call::<GetUser>(&call1, vec![])
@@ -247,9 +250,9 @@ async fn chain_receive_fds_from_server() {
     let socket = MockSocket::new(&[reply1, reply2, reply3], fds);
     let mut conn = Connection::new(socket);
 
-    let call1 = Call::new(GetUser { id: 1 });
-    let call2 = Call::new(GetUser { id: 2 });
-    let call3 = Call::new(GetUser { id: 3 });
+    let call1 = Call::new(GetUser { id: 1 }).set_return_fds(true);
+    let call2 = Call::new(GetUser { id: 2 }).set_return_fds(true);
+    let call3 = Call::new(GetUser { id: 3 }).set_return_fds(true);
 
     let replies = conn
         .chain_call::<GetUser>(&call1, vec![])
@@ -380,6 +383,93 @@ async fn chain_fds_sent_only_with_their_message() {
         ops[2].data.ends_with(b"\0"),
         "call3 should be null-terminated"
     );
+}
+
+/// A chain hands file descriptors only to the replies to the calls that return them, and closes
+/// the others. It reads with room for them up to the replies to the last call that returns some, as
+/// a read can return the replies to the calls after the one that it's made for, and without room
+/// after those.
+#[tokio::test]
+async fn chain_hands_fds_only_to_the_replies_of_calls_that_return_them() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let replies = [
+        r#"{"parameters":{"id":1,"name":"Alice"}}"#,
+        r#"{"parameters":{"id":2,"name":"Bob"}}"#,
+        r#"{"parameters":{"id":3,"name":"Charlie"}}"#,
+    ];
+    let fds = vec![vec![sent.into()], vec![fd()], vec![]];
+    let mut conn = Connection::new(MockSocket::new(&replies, fds));
+
+    let counts: Vec<usize> = {
+        let replies = conn
+            .chain_call::<GetUser>(&Call::new(GetUser { id: 1 }), vec![])
+            .unwrap()
+            .append(&Call::new(GetUser { id: 2 }).set_return_fds(true), vec![])
+            .unwrap()
+            .append(&Call::new(GetUser { id: 3 }), vec![])
+            .unwrap()
+            .send::<User, ApiError>()
+            .await
+            .unwrap();
+        pin_mut!(replies);
+        replies.map(|reply| reply.unwrap().1.len()).collect().await
+    };
+    assert_eq!(counts, [0, 1, 0]);
+    assert_eq!(conn.read().read_half().reads_without_fds(), [2]);
+    assert!(peer_closed(&kept));
+}
+
+/// A chain none of whose calls returns file descriptors reads without room for them.
+#[tokio::test]
+async fn chain_of_calls_that_return_no_fds_reads_without_them() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let replies = [
+        r#"{"parameters":{"id":1,"name":"Alice"}}"#,
+        r#"{"parameters":{"id":2,"name":"Bob"}}"#,
+    ];
+    let mut conn = Connection::new(MockSocket::new(&replies, vec![vec![sent.into()]]));
+
+    let counts: Vec<usize> = {
+        let replies = conn
+            .chain_call::<GetUser>(&Call::new(GetUser { id: 1 }), vec![])
+            .unwrap()
+            .append(&Call::new(GetUser { id: 2 }), vec![])
+            .unwrap()
+            .send::<User, ApiError>()
+            .await
+            .unwrap();
+        pin_mut!(replies);
+        replies.map(|reply| reply.unwrap().1.len()).collect().await
+    };
+    assert_eq!(counts, [0, 0]);
+    assert_eq!(conn.read().read_half().reads_without_fds(), [0, 1]);
+    assert!(peer_closed(&kept));
+}
+
+/// A chain reads with room for file descriptors up to the reply to a call that asks for an
+/// upgrade, as the protocol that it upgrades the connection to can send some right after it.
+#[tokio::test]
+async fn chain_reads_with_room_for_the_fds_after_an_upgrade() {
+    let replies = [
+        r#"{"parameters":{"id":1,"name":"Alice"}}"#,
+        r#"{"parameters":{"id":2,"name":"Bob"}}"#,
+    ];
+    let mut conn = Connection::new(MockSocket::new(&replies, vec![]));
+
+    let counts: Vec<usize> = {
+        let replies = conn
+            .chain_call::<GetUser>(&Call::new(GetUser { id: 1 }), vec![])
+            .unwrap()
+            .append(&Call::new(GetUser { id: 2 }).set_upgrade(true), vec![])
+            .unwrap()
+            .send::<User, ApiError>()
+            .await
+            .unwrap();
+        pin_mut!(replies);
+        replies.map(|reply| reply.unwrap().1.len()).collect().await
+    };
+    assert_eq!(counts, [0, 0]);
+    assert!(conn.read().read_half().reads_without_fds().is_empty());
 }
 
 #[derive(Debug, Serialize, Deserialize)]

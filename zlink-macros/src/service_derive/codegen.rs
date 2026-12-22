@@ -272,6 +272,19 @@ impl<'a> Codegen<'a> {
         let fds_param = quote! { __zlink_fds: ::std::vec::Vec<::std::os::fd::OwnedFd>, };
         #[cfg(not(feature = "std"))]
         let fds_param = quote! {};
+        // The service receives file descriptors if any of its interfaces does (std only).
+        #[cfg(feature = "std")]
+        let receives_fds = {
+            let state_ty = &self.state_ty;
+            let interfaces = self.definition.interfaces.iter().map(|field| {
+                let ty = &field.ty;
+                quote! { <#ty as #krate::service::Interface<#sock, #state_ty>>::RECEIVES_FDS }
+            });
+
+            quote! { const RECEIVES_FDS: bool = false #(|| #interfaces)*; }
+        };
+        #[cfg(not(feature = "std"))]
+        let receives_fds = quote! {};
 
         quote! {
             impl<#sock> #krate::service::Service<#sock> for #name
@@ -285,6 +298,8 @@ impl<'a> Codegen<'a> {
                 type ReplyStream = #reply_stream<#sock>;
                 type ReplyError<'ser> = #reply_error<'ser, #sock> where Self: 'ser;
                 type Upgrade = #upgrade<#sock>;
+
+                #receives_fds
 
                 async fn handle<'__zlink_ser>(
                     &'__zlink_ser mut self,
@@ -329,6 +344,12 @@ impl<'a> Codegen<'a> {
                 method: ::std::borrow::Cow::Borrowed(&**__method),
             }
         });
+        let interface_not_found = self.varlink_error(quote! {
+            #krate::varlink_service::Error::InterfaceNotFound {
+                interface: ::std::borrow::Cow::Borrowed(__interface),
+            }
+        });
+        let descriptions = self.descriptions();
 
         let sock = &self.sock;
 
@@ -344,8 +365,17 @@ impl<'a> Codegen<'a> {
                 #method_call::#varlink(__method) => {
                     #varlink_replies
                 }
+                // The method isn't found for want of its interface, unless the service has it.
                 #method_call::#unknown(__method) => {
-                    #method_not_found
+                    match #krate::service::dispatch::interface_of(__method) {
+                        ::core::option::Option::Some(__interface)
+                            if __interface != #krate::varlink_service::INTERFACE_NAME.as_str()
+                                #(&& __interface != #descriptions.name().as_str())* =>
+                        {
+                            #interface_not_found
+                        }
+                        _ => #method_not_found,
+                    }
                 }
             }
         }

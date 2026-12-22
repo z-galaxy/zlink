@@ -30,8 +30,13 @@ fn method_first() {
 
 #[test]
 fn flags_are_kept() {
-    let call = parse::<Svc>(r#"{"method":"org.example.metrics.Get","more":true,"oneway":true}"#);
+    let call = parse::<Svc>(r#"{"method":"org.example.metrics.Get","more":true}"#);
     assert!(call.more());
+    assert!(!call.oneway());
+    assert!(!call.upgrade());
+
+    let call = parse::<Svc>(r#"{"oneway":true,"method":"org.example.metrics.Get"}"#);
+    assert!(!call.more());
     assert!(call.oneway());
     assert!(!call.upgrade());
 }
@@ -119,7 +124,7 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
             r#"{"parameters":null,"method":"org.example.second.Get"}"#,
             "Second",
         ),
-        (r#"{"x":1,"method":"org.example.second.Get"}"#, "Second"),
+        (r#"{"org.x":1,"method":"org.example.second.Get"}"#, "Second"),
         (
             r#"{"parameters":{"name":"a"},"method":"org.example.second.Name"}"#,
             "Second",
@@ -129,7 +134,7 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
             "First",
         ),
         (
-            r#"{"x":1,"method":"org.varlink.service.GetInfo"}"#,
+            r#"{"org.x":1,"method":"org.varlink.service.GetInfo"}"#,
             "GetInfo",
         ),
     ] {
@@ -142,7 +147,7 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
     for json in [
         r#"{"parameters":null,"method":"org.example.second.Nope"}"#,
         r#"{"parameters":{"a":1},"method":"org.example.third.Get"}"#,
-        r#"{"x":1,"method":"org.example.third.Get"}"#,
+        r#"{"org.x":1,"method":"org.example.third.Get"}"#,
     ] {
         let call = parse::<Generated>(json);
         let name = json
@@ -166,11 +171,44 @@ fn interfaces_of_the_interface_macro_only_get_their_own_calls() {
 }
 
 #[test]
+fn vendor_extensions_are_ignored() {
+    // Those after `method` reach the method type of the interface, wherever it's implemented.
+    for json in [
+        r#"{"method":"org.varlink.service.GetInfo","org.x":1}"#,
+        r#"{"org.x":1,"method":"org.varlink.service.GetInfo"}"#,
+    ] {
+        assert_eq!(method_of(&parse::<Svc>(json)), "GetInfo", "{json}");
+        let got = method_of(&parse::<Generated>(json));
+        assert!(got.contains("GetInfo"), "{json}: {got}");
+    }
+    let json = concat!(
+        r#"{"method":"org.varlink.service.GetInterfaceDescription","org.x":[],"#,
+        r#""parameters":{"interface":"org.example.log"}}"#
+    );
+    let got = method_of(&parse::<Svc>(json));
+    assert!(got.contains("org.example.log"), "{got}");
+    let json = r#"{"method":"org.example.metrics.Tag","org.x":{},"parameters":{"tag":"a"}}"#;
+    assert_eq!(method_of(&parse::<Svc>(json)), r#"Tag { tag: "a" }"#);
+    let json = r#"{"method":"org.example.second.Get","org.x":1}"#;
+    let got = method_of(&parse::<Generated>(json));
+    assert!(got.contains("Second"), "{got}");
+}
+
+#[test]
 fn tuple_structs_are_services() {
     let call = parse::<Pair>(r#"{"method":"org.example.greeter.Get"}"#);
     assert_eq!(method_of(&call), "Greet");
     let call = parse::<Pair>(r#"{"method":"org.example.log.Get"}"#);
     assert_eq!(method_of(&call), "Lines");
+}
+
+#[test]
+fn services_receive_fds_if_an_interface_does() {
+    // None of the interfaces of these takes any.
+    const { assert!(!<Svc as Service<MockSocket>>::RECEIVES_FDS) };
+    const { assert!(!<Generated as Service<MockSocket>>::RECEIVES_FDS) };
+    // A method of the second interface of this one takes some.
+    const { assert!(<TakesFds as Service<MockSocket>>::RECEIVES_FDS) };
 }
 
 #[tokio::test]
@@ -357,16 +395,31 @@ async fn interface_descriptions_are_replied() {
 async fn unknown_methods_are_not_found() {
     let mut svc = svc();
 
+    // A method of an interface that the service doesn't have isn't found for want of the
+    // interface.
     for json in [
         r#"{"method":"org.example.nope.Get","parameters":{"x":1}}"#,
         r#"{"parameters":{"x":1},"method":"org.example.nope.Get"}"#,
     ] {
-        let expected = serde_json::to_string(&varlink_service::Error::MethodNotFound {
-            method: "org.example.nope.Get".into(),
+        let expected = serde_json::to_string(&varlink_service::Error::InterfaceNotFound {
+            interface: "org.example.nope".into(),
         })
         .unwrap();
         assert_eq!(
             handle(&mut svc, json).await,
+            Outcome::Error(expected),
+            "{json}"
+        );
+    }
+    // Any other method that the service doesn't have isn't found itself.
+    for method in ["org.example.log.Nope", "org.varlink.service.Nope", "Nope"] {
+        let json = format!(r#"{{"method":"{method}"}}"#);
+        let expected = serde_json::to_string(&varlink_service::Error::MethodNotFound {
+            method: method.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            handle(&mut svc, &json).await,
             Outcome::Error(expected),
             "{json}"
         );
@@ -428,6 +481,10 @@ struct Pair(Log, Greeter);
 // A service whose interfaces the `interface` macro implements.
 #[derive(zlink::Service)]
 struct Generated(First, Second);
+
+// A service the second interface of which has a method that takes file descriptors.
+#[derive(zlink::Service)]
+struct TakesFds(First, Fds);
 
 // The JSON of a call asking for the description of `interface`.
 fn description_call(interface: &str) -> String {
@@ -797,5 +854,14 @@ impl Second {
 
     async fn name(&self, name: &str) {
         let _ = name;
+    }
+}
+
+struct Fds;
+
+#[zlink::interface("org.example.fds")]
+impl Fds {
+    async fn take(&self, #[zlink(fds)] fds: Vec<OwnedFd>) {
+        let _ = fds;
     }
 }

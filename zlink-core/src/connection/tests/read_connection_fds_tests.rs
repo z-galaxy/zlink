@@ -1,13 +1,23 @@
 //! Unit tests for ReadConnection file descriptor passing.
+//!
+//! Most of the connections receive file descriptors (see `receiving`), as those of the tests that
+//! receive the ones that came with the data, wherever they came in it, would otherwise receive
+//! none.
 
 #![cfg(test)]
 
 use crate::{
+    Call,
     connection::{
-        read_connection::ReadConnection,
+        Connection,
+        read_connection::{PendingFds, ReadConnection},
+        rewind::Rewind,
         socket::{ReadHalf, ReadResult, Socket},
     },
-    test_utils::mock_socket::MockSocket,
+    test_utils::{
+        fds::{fd, peer_closed},
+        mock_socket::MockSocket,
+    },
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use serde::{Deserialize, Serialize};
@@ -34,7 +44,7 @@ async fn receive_call_with_single_fd() {
 
     let socket = MockSocket::new(&[call_json], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (call, received_fds) = conn.receive_call::<TestMethod>().await.unwrap();
 
@@ -53,7 +63,7 @@ async fn receive_call_with_multiple_fds() {
 
     let socket = MockSocket::new(&[call_json], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (call, received_fds) = conn.receive_call::<TestMethod>().await.unwrap();
 
@@ -89,7 +99,7 @@ async fn receive_multiple_calls_with_mixed_fds() {
 
     let socket = MockSocket::new(&[call1, call2, call3], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
     assert_eq!(call.method(), &TestMethod::Test { value: 1 });
@@ -126,7 +136,7 @@ async fn receive_calls_with_fds_among_other_calls() {
         (call4[..10].to_vec(), vec![fd(), fd()]),
         (call4[10..].to_vec(), vec![]),
     ];
-    let mut conn = ReadConnection::new(ScriptedReadHalf(reads.into()), 0);
+    let mut conn = receiving(ScriptedReadHalf(reads.into()));
 
     for (value, fd_count) in [(1, 0), (2, 1), (3, 0), (4, 2)] {
         let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
@@ -155,7 +165,7 @@ async fn receive_partially_read_call_with_fds() {
         (call2[..10].to_vec(), vec![fd(), fd()]),
         (call2[10..].to_vec(), vec![]),
     ];
-    let mut conn = ReadConnection::new(ScriptedReadHalf(reads.into()), 0);
+    let mut conn = receiving(ScriptedReadHalf(reads.into()));
 
     for (value, fd_count) in [(1, 0), (2, 2)] {
         let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
@@ -176,7 +186,7 @@ async fn receive_reply_followed_by_nul_with_fds() {
         [&br#"{"parameters":{"result":"ok"}}"#[..], b"\0\0"].concat(),
         vec![fd()],
     )];
-    let mut conn = ReadConnection::new(ScriptedReadHalf(reads.into()), 0);
+    let mut conn = receiving(ScriptedReadHalf(reads.into()));
 
     let (reply, fds) = conn.receive_reply::<TestReply, TestReply>().await.unwrap();
     assert_eq!(reply.unwrap().parameters().unwrap().result, "ok");
@@ -195,7 +205,7 @@ async fn receive_reply_with_single_fd() {
 
     let socket = MockSocket::new(&[reply_json], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (reply, received_fds) = conn.receive_reply::<TestReply, TestReply>().await.unwrap();
 
@@ -215,7 +225,7 @@ async fn receive_reply_with_multiple_fds() {
 
     let socket = MockSocket::new(&[reply_json], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (reply, received_fds) = conn.receive_reply::<TestReply, TestReply>().await.unwrap();
 
@@ -269,7 +279,7 @@ async fn receive_call_large_message() {
 
     let socket = MockSocket::new(&[&call_json], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (call, received_fds) = conn.receive_call::<TestMethod>().await.unwrap();
 
@@ -290,7 +300,7 @@ async fn fd_validity_after_receive() {
 
     let socket = MockSocket::new(&[call_json], fds);
     let (read_half, _write) = socket.split();
-    let mut conn = ReadConnection::new(read_half, 0);
+    let mut conn = receiving(read_half);
 
     let (_call, received_fds) = conn.receive_call::<TestMethod>().await.unwrap();
 
@@ -314,7 +324,7 @@ async fn receive_call_with_max_fds() {
 
     let socket = MockSocket::new(&[call_json], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (_call, received_fds) = conn.receive_call::<TestMethod>().await.unwrap();
     assert_eq!(received_fds.len(), 10);
@@ -347,7 +357,7 @@ async fn mixed_receive_call_and_receive_call() {
 
     let socket = MockSocket::new(&[call1, call2], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
     assert_eq!(call.method(), &TestMethod::Test { value: 1 });
@@ -374,7 +384,7 @@ async fn receive_reply_error_with_fds() {
 
     let socket = MockSocket::new(&[error_json], fds);
     let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+    let mut conn = receiving(read);
 
     let (reply, received_fds) = conn.receive_reply::<TestReply, TestError>().await.unwrap();
 
@@ -400,7 +410,7 @@ async fn into_read_half_returns_unreceived_fds() {
             vec![fd(), fd()],
         ),
     ];
-    let mut conn = ReadConnection::new(ScriptedReadHalf(reads.into()), 0);
+    let mut conn = receiving(ScriptedReadHalf(reads.into()));
 
     let (reply, fds) = conn.receive_reply::<TestReply, TestReply>().await.unwrap();
     assert_eq!(reply.unwrap().parameters().unwrap().result, "ok");
@@ -420,7 +430,7 @@ async fn rewind_into_parts_returns_unreturned_fds() {
         [&br#"{"parameters":{"result":"ok"}}"#[..], b"\0raw"].concat(),
         vec![fd(), fd()],
     )];
-    let mut conn = ReadConnection::new(ScriptedReadHalf(reads.into()), 0);
+    let mut conn = receiving(ScriptedReadHalf(reads.into()));
 
     let (reply, fds) = conn.receive_reply::<TestReply, TestReply>().await.unwrap();
     assert_eq!(reply.unwrap().parameters().unwrap().result, "ok");
@@ -429,6 +439,150 @@ async fn rewind_into_parts_returns_unreturned_fds() {
     let ((_socket, data), fds) = conn.into_read_half().into_parts();
     assert_eq!(data, b"raw");
     assert_eq!(fds.len(), 2);
+}
+
+/// A connection receives no file descriptors unless it's set to: it reads without room for them,
+/// which closes them.
+#[tokio::test]
+async fn connection_receives_no_fds_by_default() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let call = r#"{"method":"org.example.Test","parameters":{"value":42}}"#;
+    let (read, _write) = MockSocket::new(&[call], vec![vec![sent.into()]]).split();
+    let mut conn = ReadConnection::new(read, 0);
+
+    let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
+    assert_eq!(call.method(), &TestMethod::Test { value: 42 });
+    assert!(fds.is_empty());
+    assert_eq!(conn.read_half().reads_without_fds(), [0]);
+    assert!(peer_closed(&kept));
+}
+
+/// The reply to a call that returns file descriptors comes with them, and the reply to one that
+/// doesn't, without them, as `Connection::call_method` receives them.
+#[tokio::test]
+async fn reply_comes_with_fds_if_its_call_returns_them() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let reply = r#"{"parameters":{"result":"ok"}}"#;
+    let socket = MockSocket::new(&[reply, reply], vec![vec![fd()], vec![sent.into()]]);
+    let mut conn = Connection::new(socket);
+
+    let call = Call::new(TestMethod::Test { value: 1 }).set_return_fds(true);
+    let (reply, fds) = conn
+        .call_method::<_, TestReply, TestReply>(&call, vec![])
+        .await
+        .unwrap();
+    assert_eq!(reply.unwrap().parameters().unwrap().result, "ok");
+    assert_eq!(fds.len(), 1);
+
+    let call = Call::new(TestMethod::Test { value: 2 });
+    let (reply, fds) = conn
+        .call_method::<_, TestReply, TestReply>(&call, vec![])
+        .await
+        .unwrap();
+    assert_eq!(reply.unwrap().parameters().unwrap().result, "ok");
+    assert!(fds.is_empty());
+    assert_eq!(conn.read().read_half().reads_without_fds(), [1]);
+    assert!(peer_closed(&kept));
+}
+
+/// The reply that confirms an upgrade comes without file descriptors unless its call returns them,
+/// but the connection reads it with room for them, and keeps those of the data of the protocol that
+/// it's upgraded to, which may come in the same read.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn upgrade_keeps_the_fds_of_what_follows_its_reply() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let reads = [
+        (br#"{"parameters":"#.to_vec(), vec![sent.into()]),
+        (
+            [&br#"{"result":"ok"}}"#[..], b"\0raw"].concat(),
+            vec![fd(), fd()],
+        ),
+    ];
+    let mut conn = ReadConnection::new(ScriptedReadHalf(reads.into()), 0);
+    let call = Call::new(TestMethod::Test { value: 1 }).set_upgrade(true);
+
+    let (reply, fds) = conn
+        .receive_reply_to::<TestReply, TestReply>(
+            false,
+            crate::connection::read_connection::ExpectedFds::of(&call),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.unwrap().parameters().unwrap().result, "ok");
+    assert!(fds.is_empty());
+    assert!(peer_closed(&kept));
+
+    let mut read = conn.into_read_half();
+    assert_eq!(
+        read_all(&mut read).await,
+        [(b"ra".to_vec(), 0), (b"w".to_vec(), 2)]
+    );
+}
+
+/// A read without file descriptors returns the data alone, and closes the file descriptors that
+/// come with it, which the default implementation reads with `ReadHalf::read`.
+#[tokio::test]
+async fn read_without_fds_closes_them() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let mut read = ScriptedReadHalf([(b"raw".to_vec(), vec![sent.into()])].into());
+
+    let mut buf = [0; 64];
+    let result = read.read_without_fds(&mut buf).await.unwrap();
+    assert_eq!(&buf[..result.bytes_read()], b"raw");
+    assert!(result.fds().is_empty());
+    assert!(peer_closed(&kept));
+}
+
+/// So does one of the data that a connection read but didn't receive.
+#[tokio::test]
+async fn rewind_reads_without_fds_close_them() {
+    let (sent, kept) = UnixStream::pair().unwrap();
+    let pending = PendingFds {
+        pos: 1,
+        fds: vec![sent.into()],
+    };
+    let mut read = Rewind::new(
+        ScriptedReadHalf([(b"more".to_vec(), vec![fd()])].into()),
+        b"raw".to_vec(),
+        [pending].into(),
+    );
+
+    let mut buf = [0; 64];
+    let mut data = Vec::new();
+    loop {
+        let result = read.read_without_fds(&mut buf).await.unwrap();
+        if result.bytes_read() == 0 {
+            break;
+        }
+        assert!(result.fds().is_empty());
+        data.extend_from_slice(&buf[..result.bytes_read()]);
+    }
+    assert_eq!(data, b"rawmore");
+    assert!(peer_closed(&kept));
+}
+
+/// The read half that a connection is consumed into has the socket refuse file descriptors, or take
+/// them again.
+#[test]
+fn rewind_sets_whether_the_socket_passes_fds() {
+    for pass in [false, true] {
+        let read = Rewind::new(PassFds::default(), Vec::new(), VecDeque::new());
+        read.set_pass_fds(pass).unwrap();
+        let ((socket, _), _) = read.into_parts();
+        assert_eq!(socket.0.get(), Some(pass));
+    }
+}
+
+/// A connection reading from `read` that receives file descriptors.
+fn receiving<R>(read: R) -> ReadConnection<R>
+where
+    R: ReadHalf,
+{
+    let mut conn = ReadConnection::new(read, 0);
+    conn.set_receive_fds(true);
+
+    conn
 }
 
 /// A call to `org.example.Test` with `value`, as it's sent over the socket.
@@ -458,12 +612,6 @@ where
     }
 }
 
-fn fd() -> OwnedFd {
-    let (fd, _) = UnixStream::pair().unwrap();
-
-    fd.into()
-}
-
 /// A read half returning the given data and FDs, in the given chunks.
 ///
 /// This allows emulating how the kernel splits the data written by the peer into reads.
@@ -478,5 +626,21 @@ impl ReadHalf for ScriptedReadHalf {
         buf[..data.len()].copy_from_slice(&data);
 
         Ok(ReadResult::new(data.len()).set_fds(fds))
+    }
+}
+
+/// A read half that keeps what it was last set to pass, and reads nothing.
+#[derive(Debug, Default)]
+struct PassFds(core::cell::Cell<Option<bool>>);
+
+impl ReadHalf for PassFds {
+    async fn read(&mut self, _buf: &mut [u8]) -> crate::Result<ReadResult> {
+        Ok(ReadResult::new(0))
+    }
+
+    fn set_pass_fds(&self, pass: bool) -> crate::Result<()> {
+        self.0.set(Some(pass));
+
+        Ok(())
     }
 }

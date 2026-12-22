@@ -79,11 +79,14 @@ where
     /// process goes on with it through [`Connection::take_over`]. The credentials of the peer, and
     /// those to send, are left behind, for the other process to fetch or to set anew.
     ///
-    /// It fails as [`Socket::join`] and [`IntoStd::into_std`] do.
+    /// It fails with [`crate::Error::ProtocolViolation`] once the connection has received a message
+    /// that broke the protocol (see [`ReadConnection`]), as the other process would receive what
+    /// came after it otherwise, and as [`Socket::join`] and [`IntoStd::into_std`] do.
     pub fn hand_over(self) -> crate::Result<Handover>
     where
         S: IntoStd,
     {
+        self.read.fail_if_broken()?;
         let (mut read, write) = self.split();
         let received_credentials = read.take_received_credentials();
         let (read, unreceived, unreceived_fds) = read.into_unreceived();
@@ -104,6 +107,13 @@ where
     /// The connection that `handover` handed over, which goes on from where it was: what was read
     /// but not received is received first, and what was enqueued but not written goes ahead of
     /// what is sent next, or flushed.
+    ///
+    /// The connection receives no file descriptors, whatever the one that was handed over was set
+    /// to. Where it's used directly, set it to receive them (see
+    /// [`ReadConnection::set_receive_fds`]) before it receives messages that come with some, those
+    /// that were read but not received included, as their file descriptors are closed otherwise.
+    /// `Server::take_over` and `MultiServer::take_over` set each connection that they take over to
+    /// receive them if its service does (see `Service::RECEIVES_FDS`).
     ///
     /// The socket becomes an `S` through its `TryFrom` impl, as those of the runtime crates make
     /// one on the runtime of the calling thread: tokio's panics outside of a runtime.

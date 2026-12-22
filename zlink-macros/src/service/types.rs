@@ -18,6 +18,9 @@ pub(super) struct ParamInfo {
     pub is_peer_info: bool,
     /// Whether this parameter is marked with `#[zlink(fds)]`.
     pub is_fds: bool,
+    /// Whether this parameter is marked with `#[zlink(fd_index)]`, as one that references the file
+    /// descriptors of the call by their index.
+    pub is_fd_index: bool,
     /// Whether this is the `more` parameter for streaming methods.
     pub is_more: bool,
     /// Whether this parameter is marked with `#[zlink(state)]`.
@@ -73,6 +76,7 @@ impl ParamInfo {
             serialized_name: None,
             is_peer_info: false,
             is_fds: false,
+            is_fd_index: false,
             is_more: false,
             is_state: false,
         })

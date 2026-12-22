@@ -4,6 +4,8 @@
 
 #![cfg(all(feature = "service", feature = "proxy"))]
 
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 use std::{error::Error, fs::File, future::Future, os::fd::OwnedFd, path::Path};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,8 @@ use zlink::{
     introspect,
     service::{TakeOver, Upgraded},
 };
+#[cfg(target_os = "linux")]
+use zlink::{test_utils::fds::check_refused, unix_utils};
 
 #[cfg(all(feature = "smol", not(feature = "tokio")))]
 use zlink::smol::unix::{Stream, bind, connect};
@@ -102,6 +106,73 @@ async fn upgrade_with_fds() -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(data, b"\0");
     assert_eq!(fds.len(), 1);
+
+    Ok(())
+}
+
+// The sockets of a service that takes no file descriptors refuse them, where the kernel can, and an
+// upgrade leaves them so: the protocol that a connection is upgraded to takes them only if it has
+// its socket pass them (see `upgraded_protocol_can_take_fds`).
+#[cfg(target_os = "linux")]
+#[test_log::test(tokio::test)]
+async fn upgraded_connection_keeps_refusing_fds() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let socket_path = dir.path().join("upgrade-refuses-fds.sock");
+
+    let server = Server::new(bind(&socket_path)?, EchoService(Echo::default()));
+    let client = async {
+        let mut conn = connect(&socket_path).await?;
+        conn.echo("hello").await?.unwrap();
+        let (read, write) = conn.split();
+        let (mut read, write) = (read.into_read_half(), write.into_write_half());
+        assert_eq!(read_at_least(&mut read, 5).await, b"hello");
+
+        let dev_null = File::open("/dev/null")?;
+        check_refused(unix_utils::sendmsg(&write, b"x", &[dev_null.as_fd()], None));
+
+        Ok::<_, Box<dyn Error>>(())
+    };
+    select! {
+        res = server.run() => res?,
+        res = client => res?,
+    }
+
+    Ok(())
+}
+
+// The protocol that a connection is upgraded to can take file descriptors where the service takes
+// none, by having the socket pass them before the client sends any.
+#[test_log::test(tokio::test)]
+async fn upgraded_protocol_can_take_fds() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let socket_path = dir.path().join("upgrade-takes-fds.sock");
+
+    let server = Server::new(bind(&socket_path)?, FdsService(Fds));
+    let client = async {
+        let mut conn = connect(&socket_path).await?;
+        conn.count_fds().await?.unwrap();
+        let (read, write) = conn.split();
+        let (mut read, mut write) = (read.into_read_half(), write.into_write_half());
+        // The protocol greets the client once the socket passes file descriptors.
+        assert_eq!(read_at_least(&mut read, 5).await, b"ready");
+
+        let fds = [File::open("/dev/null")?, File::open("/dev/null")?];
+        write
+            .write(
+                b"\0",
+                &fds,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+            .await?;
+        assert_eq!(read_at_least(&mut read, 1).await, [2]);
+
+        Ok::<_, Box<dyn Error>>(())
+    };
+    select! {
+        res = server.run() => res?,
+        res = client => res?,
+    }
 
     Ok(())
 }
@@ -204,6 +275,46 @@ where
     }
 }
 
+#[derive(zlink::Service)]
+struct FdsService(Fds);
+
+struct Fds;
+
+#[zlink::interface("org.example.fds")]
+impl Fds {
+    /// Upgrades the connection to a protocol that counts the file descriptors that come with what
+    /// it reads, which the service takes none of.
+    #[zlink(upgrade)]
+    async fn count_fds(&self) -> ((), CountFds) {
+        ((), CountFds)
+    }
+}
+
+// Has the socket pass file descriptors and greets, and then writes back the number of file
+// descriptors that came with each read, until the client closes the socket.
+struct CountFds;
+
+impl<Sock> TakeOver<Sock> for CountFds
+where
+    Sock: Socket,
+{
+    async fn take_over(self, socket: Upgraded<Sock>) {
+        let (mut read, mut write) = socket.split();
+
+        read.set_pass_fds(true).unwrap();
+        write_all(&mut write, b"ready").await;
+        let mut buf = [0; 64];
+        loop {
+            let mut result = read.read(&mut buf).await.unwrap();
+            if result.bytes_read() == 0 {
+                break;
+            }
+            let count = u8::try_from(result.take_fds().len()).unwrap();
+            write_all(&mut write, &[count]).await;
+        }
+    }
+}
+
 #[zlink::proxy("org.example.echo")]
 trait EchoProxy {
     #[zlink(upgrade)]
@@ -221,3 +332,13 @@ struct Upgrades {
 enum EchoError {
     EmptyGreeting,
 }
+
+#[zlink::proxy("org.example.fds")]
+trait FdsProxy {
+    #[zlink(upgrade)]
+    async fn count_fds(&mut self) -> zlink::Result<Result<(), FdsError>>;
+}
+
+#[derive(Debug, zlink::ReplyError)]
+#[zlink(interface = "org.example.fds")]
+enum FdsError {}

@@ -2,6 +2,7 @@
 mod handover;
 pub(crate) mod listener;
 mod multi;
+mod replies;
 mod select_all;
 pub mod service;
 
@@ -20,10 +21,11 @@ use core::{
 };
 use futures_util::{FutureExt, StreamExt};
 pub use multi::{MakeService, MultiServer, MultiStopped, Unsaved};
+use replies::{Replies, Unfinished};
 use select_all::SelectAll;
 use service::{MethodReply, TakeOver, Upgraded};
 
-use crate::{Call, Connection, Reply, connection::Socket};
+use crate::{Connection, Reply, call::Incoming, connection::Socket, varlink_service};
 
 /// A server.
 ///
@@ -49,6 +51,9 @@ where
     Service: service::Service<Listener::Socket>,
 {
     /// Create a new server that serves `service` to incoming connections from `listener`.
+    ///
+    /// As it runs, the server has its listener and the connections that it serves take file
+    /// descriptors only if the service receives them (see `Service::RECEIVES_FDS`, `std` only).
     pub fn new(listener: Listener, service: Service) -> Self {
         Self {
             listener: Some(listener),
@@ -62,7 +67,8 @@ where
     /// These are connections that something else served before, such as a server that stopped
     /// (see [`Server::run_until`]), which may have read method calls off them that it didn't
     /// handle: the server handles those first. Before anything else, it writes what they still have
-    /// to write, such as the rest of a reply that a stopped server interrupted.
+    /// to write, such as the rest of a reply that a stopped server interrupted. It sets them up to
+    /// take file descriptors as the service does, whatever they were set up for before.
     pub fn with_connections<Connections>(mut self, connections: Connections) -> Self
     where
         Connections: IntoIterator<Item = Connection<Listener::Socket>>,
@@ -141,8 +147,10 @@ where
         let mut stop = stop.fuse();
         let mut stopped = false;
         let mut listener = self.listener.take().unwrap();
+        Service::set_up_listener(&listener);
         let mut connections = Vec::with_capacity(self.connections.len());
         for mut conn in core::mem::take(&mut self.connections) {
+            Service::take_in(&mut conn);
             // Once stopped, the server returns the remaining connections as they are.
             if !stopped {
                 match unless_stopped(conn.flush(), &mut stop).await {
@@ -158,7 +166,7 @@ where
         }
         let mut reply_streams = Vec::<ReplyStream<Service::ReplyStream, Listener::Socket>>::new();
         let mut reply_stream_futures = Vec::new();
-        // Vec for futures from `Connection::receive_call`. Reused across iterations to avoid
+        // Vec for futures from `Connection::receive_incoming`. Reused across iterations to avoid
         // per-iteration allocations.
         let mut read_futures = Vec::new();
         // The futures serving the upgraded connections, along with the IDs of the connections.
@@ -201,7 +209,7 @@ where
                 // the futures holding them are dropped before `connections` changes.
                 let connections: &mut Vec<Connection<Listener::Socket>> =
                     unsafe { &mut *(&mut connections as *mut Vec<_>) };
-                read_futures.extend(connections.iter_mut().map(|c| c.receive_call()));
+                read_futures.extend(connections.iter_mut().map(|c| c.receive_incoming()));
             }
             let mut read_select_all = SelectAll::new(last_method_call_winner.map(|idx| idx + 1));
             for future in &mut read_futures {
@@ -231,7 +239,10 @@ where
                 conn = listener.accept().fuse() => {
                     read_futures.clear();
                     match conn? {
-                        Some(conn) => connections.push(conn),
+                        Some(mut conn) => {
+                            Service::take_in(&mut conn);
+                            connections.push(conn);
+                        }
                         None => listener_closed = true,
                     }
                 },
@@ -331,7 +342,7 @@ where
                     let id = reply_streams[idx].conn.id();
 
                     match item {
-                        Some(item) => {
+                        Some(Ok(item)) => {
                             #[cfg(feature = "std")]
                             let (item, fds) = item;
                             let conn = &mut reply_streams[idx].conn;
@@ -360,6 +371,13 @@ where
                                 }
                                 None => stopped = true,
                             }
+                        }
+                        Some(Err(Unfinished)) => {
+                            warn!(
+                                "The replies to client {} ended without the final one, closing it",
+                                id
+                            );
+                            reply_streams.swap_remove(idx);
                         }
                         None => {
                             trace!("Stream closed for client {}", id);
@@ -407,6 +425,64 @@ where
     pub connections: Vec<Connection<Listener::Socket>>,
 }
 
+/// How a server sets its listener and the connections that it serves up for a service: their peers
+/// can pass file descriptors only if the service receives them (see `Service::RECEIVES_FDS`, `std`
+/// only).
+trait SetUp<Sock>: service::Service<Sock>
+where
+    Sock: Socket,
+{
+    /// Set `listener` up for the connections of the service.
+    ///
+    /// A listener that fails to refuse file descriptors is no reason not to serve: the connections
+    /// receive none all the same (see [`SetUp::take_in`]).
+    fn set_up_listener<Listener>(listener: &Listener)
+    where
+        Listener: listener::Listener<Socket = Sock>,
+    {
+        #[cfg(feature = "std")]
+        if let Err(e) = listener.set_pass_fds(Self::RECEIVES_FDS) {
+            warn!(
+                "Failed to set whether clients can pass file descriptors to the listener: {:?}",
+                e
+            );
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = listener;
+    }
+
+    /// Set `conn`, which the server takes in to serve with the service, to receive file
+    /// descriptors only if the service does, and its peer to pass them only then, as far as its
+    /// socket can tell.
+    ///
+    /// The server takes in the connections that it accepts and those that it's given, which another
+    /// server or another process may have set otherwise.
+    fn take_in(conn: &mut Connection<Sock>) {
+        #[cfg(feature = "std")]
+        {
+            use crate::connection::socket::ReadHalf;
+
+            conn.read_mut().set_receive_fds(Self::RECEIVES_FDS);
+            if let Err(e) = conn.read().read_half().set_pass_fds(Self::RECEIVES_FDS) {
+                warn!(
+                    "Failed to set whether client {} can pass file descriptors: {:?}",
+                    conn.id(),
+                    e
+                );
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = conn;
+    }
+}
+
+impl<Sock, Service> SetUp<Sock> for Service
+where
+    Sock: Socket,
+    Service: service::Service<Sock>,
+{
+}
+
 /// Handle `call`, which came over `conn`, with `service`, enqueuing its reply, if any, for the
 /// server to write.
 ///
@@ -415,7 +491,7 @@ where
 /// only `conn.peer_info()`, which reads nothing into it, and only enqueues the reply on `conn`.
 async fn handle_call<Sock, Service>(
     service: &mut Service,
-    call: Call<Service::MethodCall<'_>>,
+    call: Incoming<Service::MethodCall<'_>>,
     conn: &mut Connection<Sock>,
     #[cfg(feature = "std")] fds: Vec<std::os::fd::OwnedFd>,
 ) -> crate::Result<NextStep<Service::ReplyStream, Service::Upgrade>>
@@ -423,18 +499,30 @@ where
     Sock: Socket,
     Service: service::Service<Sock>,
 {
+    let call = match call {
+        Incoming::Call(call) => call,
+        // The service never gets the call, which an error answers, unless it's oneway.
+        Incoming::InvalidParameter { oneway: true, .. } => return Ok(NextStep::Receive),
+        Incoming::InvalidParameter { parameter, .. } => {
+            let error = varlink_service::Error::InvalidParameter {
+                parameter: parameter.into(),
+            };
+            #[cfg(feature = "std")]
+            conn.enqueue(&error, alloc::vec![])?;
+            #[cfg(not(feature = "std"))]
+            conn.enqueue(&error)?;
+
+            return Ok(NextStep::Receive);
+        }
+    };
     #[cfg(feature = "std")]
     let (reply, reply_fds) = service.handle(&call, conn.peer_info(), fds).await;
     #[cfg(not(feature = "std"))]
     let reply = service.handle(&call, conn.peer_info()).await;
 
     let (params, state) = match reply {
-        // Don't send replies or errors for oneway calls.
-        MethodReply::Single(_) | MethodReply::Error(_) | MethodReply::Upgrade(..)
-            if call.oneway() =>
-        {
-            return Ok(NextStep::Receive);
-        }
+        // Oneway calls get no reply at all, not even from a stream, which is dropped.
+        _ if call.oneway() => return Ok(NextStep::Receive),
         MethodReply::Single(params) => (params, None),
         MethodReply::Upgrade(params, state) => (params, Some(state)),
         MethodReply::Error(err) => {
@@ -448,11 +536,12 @@ where
         MethodReply::Multi(s) => {
             trace!("Client {} now turning into a reply stream", conn.id());
 
-            return Ok(NextStep::Stream(s));
+            return Ok(NextStep::Stream(Replies::new(s, call.more())));
         }
     };
 
-    let reply = Reply::new(params).set_continues(Some(false));
+    // Only the replies to calls that set `more` can say whether more follow.
+    let reply = Reply::new(params);
     #[cfg(feature = "std")]
     conn.enqueue(&reply, reply_fds)?;
     #[cfg(not(feature = "std"))]
@@ -541,7 +630,7 @@ where
 /// Method reply stream and connection pair.
 #[derive(Debug)]
 struct ReplyStream<St, Sock: Socket> {
-    stream: St,
+    stream: Replies<St>,
     conn: Connection<Sock>,
 }
 
@@ -549,7 +638,7 @@ impl<St, Sock> ReplyStream<St, Sock>
 where
     Sock: Socket,
 {
-    fn new(stream: St, conn: Connection<Sock>) -> Self {
+    fn new(stream: Replies<St>, conn: Connection<Sock>) -> Self {
         Self { stream, conn }
     }
 }
@@ -559,7 +648,7 @@ enum NextStep<St, Upgrade> {
     /// Receive the next method call.
     Receive,
     /// Send the replies of the stream.
-    Stream(St),
+    Stream(Replies<St>),
     /// Hand the socket of the connection over to the state, since its upgrade was confirmed.
     Upgrade(Upgrade),
     /// Close the connection, since its upgrade was confirmed without any state to take it over
@@ -581,11 +670,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        ReadyListener, Service,
+        Call, ReadyListener, Service,
         connection::{PeerInfo, socket::ReadHalf},
         service::{HandleResult, Infallible, ReplyStreamItem},
         test_utils::mock_socket::MockSocket,
-        varlink_service,
     };
 
     #[tokio::test]
@@ -606,16 +694,14 @@ mod tests {
         let bytes_read = read.read(&mut buf).await.unwrap().bytes_read();
         assert_eq!(&buf[..bytes_read], b"\0raw");
         // The reply was sent before the socket was handed over.
-        assert_eq!(write.written_data(), b"{\"continues\":false}\0");
+        assert_eq!(write.written_data(), b"{}\0");
     }
 
     #[tokio::test]
     async fn refused_upgrade_is_not_handed_over() {
-        let reads: [&[u8]; 3] = [
+        let reads: [&[u8]; 2] = [
             // An error reply refuses the upgrade.
             b"{\"method\":\"org.example.Refuse\",\"upgrade\":true}\0",
-            // A one-way call gets no reply that could confirm its upgrade.
-            b"{\"method\":\"org.example.Upgrade\",\"oneway\":true,\"upgrade\":true}\0",
             // The connection is still served after the above. A call that doesn't ask for an
             // upgrade doesn't get one either, even if the service confirms one.
             b"{\"method\":\"org.example.Upgrade\"}\0",
@@ -623,8 +709,93 @@ mod tests {
         let state = serve(&reads, TestService).await;
 
         let state = state.borrow();
-        assert_eq!(state.handled, 3);
+        assert_eq!(state.handled, 2);
         assert!(state.upgraded.is_empty());
+    }
+
+    #[test]
+    fn oneway_call_gets_no_replies_from_a_stream() {
+        // The stream, whose replies never come, is dropped, so the next call is handled.
+        let reads: [&[u8]; 1] = [
+            b"{\"method\":\"org.example.Stream\",\"oneway\":true}\0{\"method\":\"org.example.Count\"}\0",
+        ];
+        let socket = MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        );
+        let calls = Rc::new(Calls::stopping_after(0));
+        let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));
+
+        // Nothing has to wait, so the server is done in as many polls as it takes, or never.
+        let mut run = pin!(server.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
+                result.unwrap();
+                assert_eq!(calls.handled.get(), 2);
+                assert_eq!(calls.counted.get(), 1);
+
+                return;
+            }
+        }
+        panic!("the server didn't get to the call after the oneway one");
+    }
+
+    #[tokio::test]
+    async fn call_with_conflicting_flags_closes_the_connection() {
+        // A call may set at most one of `oneway`, `more` and `upgrade`.
+        let reads: [&[u8]; 2] = [
+            b"{\"method\":\"org.example.Upgrade\",\"oneway\":true,\"upgrade\":true}\0",
+            // Not handled, since the connection is closed.
+            b"{\"method\":\"org.example.Upgrade\"}\0",
+        ];
+        let state = serve(&reads, TestService).await;
+
+        let state = state.borrow();
+        assert_eq!(state.handled, 0);
+        assert!(state.upgraded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn call_with_an_invalid_parameter_gets_an_error() {
+        // The calls whose parameter is of the wrong type or missing get an error, but for the
+        // oneway one, which gets no reply, and the one that asks for more replies gets the error
+        // alone. The connection is served on.
+        let reads: [&[u8]; 1] = [concat!(
+            "{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":1}}\0",
+            "{\"method\":\"org.example.Echo\",\"oneway\":true}\0",
+            "{\"method\":\"org.example.Echo\",\"more\":true}\0",
+            "{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":\"AAAAAAAA\"}}\0",
+        )
+        .as_bytes()];
+        let socket = MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        );
+        let echoed = Rc::new(Cell::new(0));
+        let server = Server::new(ReadyListener::new(socket), Echo(echoed.clone()));
+        let all_echoed = poll_fn(|cx| {
+            if echoed.get() == 1 {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+
+            Poll::Pending
+        });
+        let stopped = server.run_until(all_echoed).await.unwrap();
+
+        let [conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
+        let error = concat!(
+            "{\"error\":\"org.varlink.service.InvalidParameter\",",
+            "\"parameters\":{\"parameter\":\"name\"}}\0",
+        );
+        let reply = "{\"parameters\":{\"name\":\"AAAAAAAA\"}}\0";
+        assert_eq!(
+            core::str::from_utf8(conn.write().write_half().written_data()).unwrap(),
+            [error, error, reply].concat(),
+        );
     }
 
     #[tokio::test]
@@ -749,10 +920,7 @@ mod tests {
         assert_eq!(calls.counted.get(), 1);
         let [conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
         // The call under way got its reply before the server stopped.
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
 
         // Another server serves the connection on, starting with the call that the first one read.
         Server::new(Sockets(Some(VecDeque::new())), stopped.service)
@@ -790,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_cuts_off_a_reply_that_waits_for_its_client() {
-        // The client reads 4 bytes of the reply and makes room for more after a while, by which
+        // The client reads 1 byte of the reply and makes room for more after a while, by which
         // time the stop that the call raised has completed.
         let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Count\"}\0"];
         let socket = MockSocket::with_reads(
@@ -798,19 +966,16 @@ mod tests {
             #[cfg(feature = "std")]
             Vec::new(),
         )
-        .writing_in_chunks(4);
+        .writing_in_chunks(1);
         let calls = Rc::new(Calls::stopping_after(1));
         let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
         let [mut conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
-        assert_eq!(conn.write().write_half().written_data(), b"{\"co");
+        assert_eq!(conn.write().write_half().written_data(), b"{");
 
         // The connection has the rest of the reply to write, which goes once.
         conn.flush().await.unwrap();
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     }
 
     #[test]
@@ -880,7 +1045,7 @@ mod tests {
     #[tokio::test]
     async fn upgrade_is_taken_over_once_its_reply_went_in_full() {
         // The reply that confirms the upgrade goes in full, and the server then stops, closing the
-        // upgraded connection, or the client reads 4 bytes of it and makes room for more after a
+        // upgraded connection, or the client reads 1 byte of it and makes room for more after a
         // while, by which time the stop has completed, and the server closes the connection without
         // handing it over.
         for chunked in [false, true] {
@@ -891,7 +1056,7 @@ mod tests {
                 Vec::new(),
             );
             if chunked {
-                socket = socket.writing_in_chunks(4);
+                socket = socket.writing_in_chunks(1);
             }
             let calls = Rc::new(Calls::stopping_after(1));
             let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));

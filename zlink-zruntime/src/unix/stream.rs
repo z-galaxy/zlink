@@ -187,6 +187,18 @@ where
             .await
             .map_err(Into::into)
     }
+
+    async fn read_without_fds(&mut self, buf: &mut [u8]) -> Result<ReadResult> {
+        self.0
+            .read_with(|stream| crate::unix_utils::recvmsg_without_fds(stream, buf))
+            .await
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_pass_fds(&self, pass: bool) -> Result<()> {
+        unix_utils::set_pass_fds(self, pass).map_err(Into::into)
+    }
 }
 
 impl<M> AsFd for ReadHalf<M>
@@ -258,6 +270,7 @@ impl<M> socket::UnixSocket for WriteHalf<M> where M: Mode {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::fds::{peer_closed, send_fd};
     use socket::IntoStd;
 
     fn assert_send<T: Send>(_: &T) {}
@@ -329,6 +342,37 @@ mod tests {
     #[test]
     fn connect_local_needs_a_local_runtime() {
         assert!(zruntime::block_on(connect_local("/nonexistent.sock")).is_err());
+    }
+
+    /// A read without file descriptors takes the bytes alone, and closes the file descriptors that
+    /// come along with them.
+    #[test]
+    fn read_without_fds_closes_those_that_come_along() {
+        let (ours, theirs) = StdUnixStream::pair().unwrap();
+        let (mut read, _write) = Stream::<Shared>::try_from(ours).unwrap().split();
+
+        let kept = send_fd(&theirs).unwrap();
+        let mut buf = [0; 8];
+        let result =
+            zruntime::block_on(socket::ReadHalf::read_without_fds(&mut read, &mut buf)).unwrap();
+        assert_eq!(&buf[..result.bytes_read()], b"ping");
+        assert!(result.fds().is_empty());
+        assert!(peer_closed(&kept));
+    }
+
+    /// The peer of a read half that refuses file descriptors fails to send them, where the kernel
+    /// can refuse them, until the read half takes them again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_half_refuses_fds_once_set_to() {
+        use crate::test_utils::fds::check_refused;
+
+        let (ours, theirs) = StdUnixStream::pair().unwrap();
+        let (read, _write) = Stream::<Shared>::try_from(ours).unwrap().split();
+        socket::ReadHalf::set_pass_fds(&read, false).unwrap();
+        check_refused(send_fd(&theirs));
+        socket::ReadHalf::set_pass_fds(&read, true).unwrap();
+        send_fd(&theirs).unwrap();
     }
 
     /// Check that `ours` and `theirs`, the two ends of a connected pair, are both open both ways.

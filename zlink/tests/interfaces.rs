@@ -130,8 +130,12 @@ async fn run_client(socket_path: &Path) -> Result<(), Box<dyn std::error::Error>
     assert_eq!(interface, "org.example.unknown");
 
     // Calls to methods that don't exist get `MethodNotFound`, with the full name of the method,
-    // whether the interface exists or not.
-    for method in ["org.example.metrics.Nope", "org.example.unknown.Get"] {
+    // where the interface exists, and `InterfaceNotFound`, with the name of the interface,
+    // otherwise.
+    for (method, interface) in [
+        ("org.example.metrics.Nope", None),
+        ("org.example.unknown.Get", Some("org.example.unknown")),
+    ] {
         let call = Call::new(RawCall { method });
         let error = conn
             .call_method::<_, Value, ()>(&call, vec![])
@@ -140,10 +144,13 @@ async fn run_client(socket_path: &Path) -> Result<(), Box<dyn std::error::Error>
         let zlink::Error::VarlinkService(error) = error else {
             panic!("unexpected error: {error:?}");
         };
-        assert!(matches!(
-            error.inner(),
-            varlink_service::Error::MethodNotFound { method: m } if m == method
-        ));
+        match (error.inner(), interface) {
+            (varlink_service::Error::MethodNotFound { method: m }, None) => assert_eq!(m, method),
+            (varlink_service::Error::InterfaceNotFound { interface: i }, Some(interface)) => {
+                assert_eq!(i, interface)
+            }
+            (error, _) => panic!("unexpected error: {error:?}"),
+        }
     }
 
     // The connection still works after all that.

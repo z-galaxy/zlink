@@ -35,6 +35,7 @@ async fn a_message_gets_all_of_its_fds_or_none() {
     let mut listener = unix::bind(&path).unwrap();
     let mut client = unix::connect(&path).await.unwrap();
     let mut server = listener.accept().await.unwrap().unwrap();
+    server.read_mut().set_receive_fds(true);
     // Files of their own, so that each file descriptor tells by its inode which one it is.
     let mut files: Vec<File> = (0..4)
         .map(|n| File::create(dir.path().join(n.to_string())).unwrap())

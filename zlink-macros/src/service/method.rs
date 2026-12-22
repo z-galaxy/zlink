@@ -113,7 +113,7 @@ impl MethodInfo {
         for (idx, arg) in method.sig.inputs.iter().skip(1).enumerate() {
             // Extract the zlink attributes of the parameter.
             let param_attrs = match arg {
-                syn::FnArg::Typed(pat_type) => extract_param_attrs(&pat_type.attrs),
+                syn::FnArg::Typed(pat_type) => extract_param_attrs(&pat_type.attrs)?,
                 syn::FnArg::Receiver(_) => ParamAttrs::default(),
             };
             if param_attrs.is_connection {
@@ -142,6 +142,7 @@ impl MethodInfo {
             param_info.serialized_name = param_attrs.rename;
             param_info.is_peer_info = param_attrs.is_peer_info;
             param_info.is_fds = param_attrs.is_fds;
+            param_info.is_fd_index = param_attrs.is_fd_index;
             param_info.is_state = param_attrs.is_state;
             // For streaming methods, the first param must be `more: bool`.
             if is_streaming && idx == 0 {
@@ -209,6 +210,7 @@ impl MethodInfo {
                  require the `std` feature to be enabled",
             ));
         }
+        validate_fd_index(&params)?;
 
         // Extract return type and check if it's a Result or Stream.
         let (
@@ -423,6 +425,25 @@ impl MethodInfo {
         self.params.iter().any(|p| p.is_peer_info)
     }
 
+    /// Whether this method has a `#[zlink(fds)]` parameter.
+    #[cfg(feature = "std")]
+    pub(super) fn has_fds_param(&self) -> bool {
+        self.params.iter().any(|p| p.is_fds)
+    }
+
+    /// The `#[zlink(fds)]` parameter of this method, if it marks a parameter with
+    /// `#[zlink(fd_index)]`, and the wire name of the first that it marks.
+    ///
+    /// Such a method takes an array of file descriptors, and so exactly as many as the array holds,
+    /// and the error to a call with another number of them names that parameter.
+    #[cfg(feature = "std")]
+    pub(super) fn fds_array_param(&self) -> Option<(&ParamInfo, String)> {
+        let index = self.params.iter().find(|p| p.is_fd_index)?;
+        let fds = self.params.iter().find(|p| p.is_fds)?;
+
+        Some((fds, index.wire_name()))
+    }
+
     /// Get parameters that are serialized (excludes peer info, more, fds and state parameters).
     pub(super) fn serialized_params(&self) -> impl Iterator<Item = &ParamInfo> {
         self.params.iter().filter(|p| p.is_serialized())
@@ -538,6 +559,8 @@ struct ParamAttrs {
     is_connection: bool,
     /// Whether this parameter receives file descriptors.
     is_fds: bool,
+    /// Whether this parameter references the file descriptors of the call by their index.
+    is_fd_index: bool,
     /// Whether this parameter receives the state that the interfaces of a service share.
     is_state: bool,
 }
@@ -549,12 +572,13 @@ impl ParamAttrs {
             || self.is_peer_info
             || self.is_connection
             || self.is_fds
+            || self.is_fd_index
             || self.is_state
     }
 }
 
 /// Extract zlink attributes from parameter attributes.
-fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
+fn extract_param_attrs(attrs: &[Attribute]) -> Result<ParamAttrs, Error> {
     let mut result = ParamAttrs::default();
 
     for attr in attrs {
@@ -566,11 +590,9 @@ fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
             continue;
         };
 
-        let Ok(nested) = list
-            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
+        let nested = list.parse_args_with(
+            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+        )?;
 
         for meta in nested {
             match &meta {
@@ -590,6 +612,16 @@ fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
                 Meta::Path(path) if path.is_ident("fds") => {
                     result.is_fds = true;
                 }
+                _ if meta.path().is_ident("fd_index") => {
+                    let Meta::Path(_) = &meta else {
+                        return Err(Error::new_spanned(
+                            &meta,
+                            "`fd_index` takes no value: `#[zlink(fd_index)]` marks a parameter \
+                             that references the file descriptors of the call by their index",
+                        ));
+                    };
+                    result.is_fd_index = true;
+                }
                 Meta::Path(path) if path.is_ident("state") => {
                     result.is_state = true;
                 }
@@ -598,7 +630,7 @@ fn extract_param_attrs(attrs: &[Attribute]) -> ParamAttrs {
         }
     }
 
-    result
+    Ok(result)
 }
 
 /// Check that a `#[zlink(state)]` parameter is a reference and receives nothing else.
@@ -632,6 +664,42 @@ fn validate_state_param(param: &ParamInfo, arg: &syn::FnArg) -> Result<(), Error
     }
 
     Ok(())
+}
+
+/// Check that the parameters marked with `#[zlink(fd_index)]` are on the wire, and that a method
+/// that marks some takes file descriptors, and one that takes an array of them marks some.
+///
+/// A method that marks some takes an array of file descriptors, and a call that comes with another
+/// number of them than the array holds gets the `org.varlink.service.InvalidParameter` error, which
+/// names a parameter on the wire. The file descriptors aren't one, so it names the first of the
+/// parameters that reference them by their index, as the Varlink specification has the parameters
+/// of a call do. The type of the file descriptors can be an alias of an array, which the macro
+/// can't tell from an alias of a `Vec`, so it's the compiler that sees that it's an array.
+fn validate_fd_index(params: &[ParamInfo]) -> Result<(), Error> {
+    let mut indexes = params.iter().filter(|p| p.is_fd_index);
+    if let Some(param) = indexes.clone().find(|p| !p.is_serialized()) {
+        return Err(Error::new_spanned(
+            &param.name,
+            "`#[zlink(fd_index)]` is for a parameter of the call, on the wire, that references \
+             the file descriptors by their index",
+        ));
+    }
+    let fds = params.iter().find(|p| p.is_fds);
+    match (indexes.next(), fds) {
+        (Some(index), None) => Err(Error::new_spanned(
+            &index.name,
+            "`#[zlink(fd_index)]` is for a method whose `#[zlink(fds)]` parameter takes an array \
+             of file descriptors",
+        )),
+        (None, Some(array)) if matches!(array.ty, Type::Array(_)) => Err(Error::new_spanned(
+            &array.name,
+            "a `#[zlink(fds)]` parameter that takes an array of file descriptors needs a \
+             parameter marked with `#[zlink(fd_index)]`, one that references them by their index, \
+             which the `InvalidParameter` error names when a call comes with another number of \
+             them",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Convert snake_case to PascalCase.
@@ -852,6 +920,115 @@ mod tests {
                 err.to_string().contains("must be named by an identifier"),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn param_attributes_that_dont_parse_are_refused() {
+        for params in [
+            quote! { #[zlink(rename: "fileIndex")] file: u32 },
+            quote! { #[zlink(fds rename = "files")] fds: Vec<OwnedFd> },
+        ] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self, #params) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{params}` must be rejected");
+            };
+            assert!(err.to_string().contains("expected `,`"), "{err}");
+        }
+    }
+
+    #[test]
+    fn fd_index_is_checked() {
+        for (params, message) in [
+            (
+                quote! { #[zlink(fd_index = 0)] file: u32, #[zlink(fds)] fds: [OwnedFd; 1] },
+                "`fd_index` takes no value",
+            ),
+            (
+                quote! { #[zlink(fd_index(file))] file: u32, #[zlink(fds)] fds: [OwnedFd; 1] },
+                "`fd_index` takes no value",
+            ),
+            (
+                quote! { file: u32, #[zlink(fds)] fds: [OwnedFd; 1] },
+                "needs a parameter marked with `#[zlink(fd_index)]`",
+            ),
+            (
+                quote! { #[zlink(fd_index)] file: u32 },
+                "is for a method whose `#[zlink(fds)]` parameter takes an array",
+            ),
+            (
+                quote! { #[zlink(fd_index)] file: u32, #[zlink(fds, fd_index)] fds: [OwnedFd; 1] },
+                "is for a parameter of the call, on the wire",
+            ),
+            (
+                quote! {
+                    #[zlink(state, fd_index)] state: &State,
+                    #[zlink(fd_index)] file: u32,
+                    #[zlink(fds)] fds: [OwnedFd; 1]
+                },
+                "is for a parameter of the call, on the wire",
+            ),
+        ] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self, #params) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{params}` must be rejected");
+            };
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fd_index_names_the_error() {
+        for (params, name) in [
+            (
+                quote! {
+                    #[zlink(fd_index)] input: u32,
+                    #[zlink(fd_index)] output: u32,
+                    #[zlink(fds)] fds: [OwnedFd; 2]
+                },
+                "input",
+            ),
+            (
+                quote! {
+                    input: u32,
+                    #[zlink(fd_index, rename = "outputIndex")] output: u32,
+                    #[zlink(fds)] fds: [OwnedFd; 2]
+                },
+                "outputIndex",
+            ),
+            (
+                quote! {
+                    #[zlink(rename = "inputIndex")]
+                    #[zlink(fd_index)]
+                    input: u32,
+                    #[zlink(fds)] fds: [OwnedFd; 1]
+                },
+                "inputIndex",
+            ),
+            // An alias of an array: the compiler, not the macro, sees that it is one.
+            (
+                quote! { #[zlink(fd_index)] file: u32, #[zlink(fds)] fds: Pair },
+                "file",
+            ),
+        ] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self, #params) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+            let (fds, wire_name) = method.fds_array_param().unwrap();
+            assert_eq!(fds.name, "fds");
+            assert_eq!(wire_name, name);
         }
     }
 

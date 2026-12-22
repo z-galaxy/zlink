@@ -72,6 +72,9 @@ A few things worth noting:
   structs.
 * **Nullable types** are spelled with a `?` prefix: `?string`. Yes — unlike D-Bus, Varlink has
   nullable types, so Rust's `Option<T>` maps directly to the wire format. 🎉
+* **Floats** can't be NaN or infinite, as JSON can't represent such values, so zlink fails to send
+  a message with one. An interface that needs them maps them to `null` in a nullable field, or
+  sends them as strings.
 * **Errors** (`error`) are first-class citizens of the interface definition, with typed parameters
   of their own.
 

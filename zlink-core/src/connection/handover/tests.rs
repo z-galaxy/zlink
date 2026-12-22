@@ -375,12 +375,14 @@ async fn unreceived_messages_come_first() {
     let (read_end, write_end) = pipe();
     let (read, _) = MockSocket::with_reads(&reads, vec![vec![write_end], Vec::new()]).split();
     let mut conn = ReadConnection::new(read, 0);
+    conn.set_receive_fds(true);
     let (call, fds) = conn.receive_call::<Method>().await.unwrap();
     assert_eq!((call.method(), fds.len()), (&Method::A, 0));
 
     let (read, unreceived, fds) = conn.into_unreceived();
     assert_eq!(&unreceived[..10], b"{\"method\":");
     let mut conn = ReadConnection::with_unreceived(read, 1, unreceived, fds, None);
+    conn.set_receive_fds(true);
     let (call, fds) = conn.receive_call::<Method>().await.unwrap();
     assert_eq!((call.method(), fds.len()), (&Method::B, 0));
     let (call, fds) = conn.receive_call::<Method>().await.unwrap();

@@ -415,6 +415,47 @@ async fn write_all_flushes_a_buffering_socket() {
     assert_eq!(socket.sent, b"hello");
 }
 
+#[tokio::test]
+async fn non_finite_floats_fail_to_be_sent() {
+    #[derive(Debug, serde::Serialize)]
+    struct Measure {
+        value: Option<f64>,
+        weight: f32,
+    }
+
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 1);
+    for (value, weight) in [
+        // Even in a field that can be `null`.
+        (f64::NAN, 1.0),
+        (f64::INFINITY, 1.0),
+        (f64::NEG_INFINITY, 1.0),
+        (1.0, f32::NAN),
+        (1.0, f32::INFINITY),
+    ] {
+        let measure = Measure {
+            value: Some(value),
+            weight,
+        };
+        let result = enqueue(&mut write_conn, &measure);
+        assert!(
+            matches!(result, Err(crate::Error::Json(_))),
+            "{measure:?}: {result:?}"
+        );
+    }
+
+    // Nothing of them was queued, so the next message goes out intact.
+    let measure = Measure {
+        value: Some(0.5),
+        weight: 2.0,
+    };
+    enqueue(&mut write_conn, &measure).unwrap();
+    write_conn.flush().await.unwrap();
+    assert_eq!(
+        write_conn.write_half().written_data(),
+        b"{\"value\":0.5,\"weight\":2.0}\0"
+    );
+}
+
 /// A write half that holds on to what is written to it until it's flushed, as a TLS stream does.
 #[derive(Debug, Default)]
 struct BufferingWriteHalf {
@@ -443,4 +484,14 @@ impl crate::connection::socket::WriteHalf for BufferingWriteHalf {
 
         Ok(())
     }
+}
+
+fn enqueue<T>(write_conn: &mut WriteConnection<MockWriteHalf>, value: &T) -> crate::Result<()>
+where
+    T: serde::Serialize + core::fmt::Debug,
+{
+    #[cfg(feature = "std")]
+    return write_conn.enqueue(value, vec![]);
+    #[cfg(not(feature = "std"))]
+    return write_conn.enqueue(value);
 }

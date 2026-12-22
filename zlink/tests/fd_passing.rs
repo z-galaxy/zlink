@@ -26,6 +26,7 @@ async fn fds_arrive_with_their_call() {
     let mut listener = unix::bind(&path).unwrap();
     let mut client = unix::connect(&path).await.unwrap();
     let mut server = listener.accept().await.unwrap().unwrap();
+    server.read_mut().set_receive_fds(true);
 
     // Send all the calls before the server reads any of them, so the kernel is free to return
     // several of them in one read, including calls sent along with FDs, the way it does when the
@@ -63,6 +64,7 @@ async fn fds_arrive_close_on_exec() {
     let mut listener = unix::bind(&path).unwrap();
     let mut client = unix::connect(&path).await.unwrap();
     let mut server = listener.accept().await.unwrap().unwrap();
+    server.read_mut().set_receive_fds(true);
 
     client.send_call(&call(0), vec![fd().into()]).await.unwrap();
 

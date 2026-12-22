@@ -68,6 +68,19 @@ where
     /// an object containing `method` and `parameter` fields. This can be easily achieved using the
     /// `serde::Deserialize` derive (See the code snippet in
     /// [`crate::connection::WriteConnection::send_call`] documentation for an example).
+    ///
+    /// It also gets the vendor extensions of a call, the members whose names have a `.`, and should
+    /// ignore those that it doesn't know, as the specification recommends.
+    ///
+    /// A server closes the connection on a call that this type fails to be deserialized from,
+    /// unless the type fails on one of the parameters of the call and tells which. The server then
+    /// answers the call with an `org.varlink.service.InvalidParameter` error that names the
+    /// parameter, unless the call is oneway, and goes on serving the connection. A type that the
+    /// `Deserialize` derive implements tells which parameter it fails on, one that it doesn't have
+    /// (with `deny_unknown_fields`), that it needs and the call lacks, that the call passes twice
+    /// or whose value doesn't fit, unless it buffers the call before it reads the parameters, as an
+    /// untagged or an internally tagged enum does, or one with a `#[serde(flatten)]` field that
+    /// takes `parameters`.
     type MethodCall<'de>: Deserialize<'de> + Debug;
     /// The type of the successful reply.
     ///
@@ -87,7 +100,7 @@ where
     type ReplyStreamError: Serialize + Debug;
     /// The type of the multi-reply stream.
     ///
-    /// If the client asks for multiple replies, this stream will be used to send them. Each
+    /// The replies of a method that can send more than one (see [`MethodReply::Multi`]). Each
     /// stream item is either a success [`Reply`] or an error of type [`Self::ReplyStreamError`].
     type ReplyStream: Stream<Item = ReplyStreamItem<Self::ReplyStreamParams, Self::ReplyStreamError>>
         + Unpin;
@@ -108,6 +121,27 @@ where
     /// carries what the new protocol needs from the method call. Services that don't support
     /// upgrades can set this to `()`.
     type Upgrade: TakeOver<Sock>;
+
+    /// Whether the service receives file descriptors, which its method calls can come with (`std`
+    /// only).
+    ///
+    /// The Varlink specification has a service receive file descriptors only if it implements an
+    /// interface that makes use of them, so it receives none by default, and has the listening
+    /// socket refuse them. A server sets its listener (see [`Listener::set_pass_fds`]) and each
+    /// connection that it serves (see [`ReadConnection::set_receive_fds`] and
+    /// [`ReadHalf::set_pass_fds`]) to what this says: a service whose methods take none can't be
+    /// made to take in file descriptors that it never asked for. The same goes for the protocol
+    /// that a connection is upgraded to (see [`TakeOver`]).
+    ///
+    /// The `Service` derive macro sets this if any of its interfaces receives them (see
+    /// `Interface::RECEIVES_FDS`), and the `interface` attribute macro if any of its methods takes
+    /// them. A service that wraps another has to set it as the service that it wraps does.
+    ///
+    /// [`Listener::set_pass_fds`]: crate::Listener::set_pass_fds
+    /// [`ReadConnection::set_receive_fds`]: crate::connection::ReadConnection::set_receive_fds
+    /// [`ReadHalf::set_pass_fds`]: crate::connection::socket::ReadHalf::set_pass_fds
+    #[cfg(feature = "std")]
+    const RECEIVES_FDS: bool = false;
 
     /// Handle a method call.
     ///
@@ -162,6 +196,12 @@ pub enum MethodReply<Params, ReplyStream, ReplyError, Upgrade = ()> {
     /// An error reply.
     Error(ReplyError),
     /// A multi-reply stream.
+    ///
+    /// A call that set `more` gets the replies of the stream up to the final one: the first that
+    /// doesn't set `continues`, or an error reply. Any other call gets the first reply alone,
+    /// without `continues`, and a `oneway` call gets none. The server drops the stream once it gave
+    /// the final reply, and closes the connection if the stream ends before then, as the client
+    /// would wait for the final reply forever.
     Multi(ReplyStream),
     /// A single reply confirming the upgrade that the call asked for (see [`Call::upgrade`]).
     ///

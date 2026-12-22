@@ -7,6 +7,10 @@ mod ser;
 mod params;
 #[doc(hidden)]
 pub use params::OptionalParams;
+#[cfg(feature = "server")]
+mod incoming;
+#[cfg(feature = "server")]
+pub(crate) use incoming::Incoming;
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +22,8 @@ pub struct Call<M> {
     pub(super) oneway: bool,
     pub(super) more: bool,
     pub(super) upgrade: bool,
+    #[cfg(feature = "std")]
+    pub(super) return_fds: bool,
 }
 
 impl<M> Call<M> {
@@ -28,6 +34,8 @@ impl<M> Call<M> {
             oneway: false,
             more: false,
             upgrade: false,
+            #[cfg(feature = "std")]
+            return_fds: false,
         }
     }
 
@@ -46,6 +54,14 @@ impl<M> Call<M> {
     /// Set the upgrade flag.
     pub fn set_upgrade(mut self, upgrade: bool) -> Self {
         self.upgrade = upgrade;
+        self
+    }
+
+    /// Set whether the replies to the call can come with file descriptors, which the client then
+    /// receives (see [`Call::return_fds`]).
+    #[cfg(feature = "std")]
+    pub fn set_return_fds(mut self, return_fds: bool) -> Self {
+        self.return_fds = return_fds;
         self
     }
 
@@ -68,8 +84,45 @@ impl<M> Call<M> {
     ///
     /// The service confirms the upgrade by replying with a single successful reply, after which
     /// neither side speaks Varlink on the connection anymore. An error reply refuses the upgrade.
+    ///
+    /// The file descriptors that the service sends after its reply are part of the new protocol, so
+    /// [`Connection::call_method`] reads from the socket with room for them while it receives the
+    /// reply to such a call, and leaves them for the read half of the socket to return, with the
+    /// data that they came with (see [`ReadConnection::into_read_half`]).
+    ///
+    /// [`Connection::call_method`]: crate::Connection::call_method
+    /// [`ReadConnection::into_read_half`]: crate::connection::ReadConnection::into_read_half
     pub fn upgrade(&self) -> bool {
         self.upgrade
+    }
+
+    /// If the replies to the method call can come with file descriptors, which the client then
+    /// receives.
+    ///
+    /// The Varlink specification has clients receive file descriptors only for the methods that
+    /// return them, so a connection receives none by default (see
+    /// [`ReadConnection::set_receive_fds`]). [`Connection::call_method`] and the chains of calls
+    /// (see [`Chain::send`]) hand out those of the replies to a call that sets this, and to any
+    /// call if the connection receives them. The other receives, such as
+    /// [`ReadConnection::receive_reply`], can't tell which call a reply is to, so they hand them
+    /// out only if the connection receives them, and close them otherwise: set the connection to
+    /// receive them, with `conn.read_mut().set_receive_fds(true)`, before you receive the replies
+    /// to such a call yourself, as you do those after the first to a call with `more`, which
+    /// `call_method` doesn't receive. If you send such a call before you've received the replies
+    /// to the calls sent before it, set the connection to receive them before you receive the
+    /// first of those replies: receiving a reply can read the replies after it from the socket
+    /// too, whose file descriptors are closed then unless the connection receives them.
+    ///
+    /// This isn't part of the call that is sent, so it's always `false` for a call that was
+    /// received.
+    ///
+    /// [`ReadConnection::set_receive_fds`]: crate::connection::ReadConnection::set_receive_fds
+    /// [`ReadConnection::receive_reply`]: crate::connection::ReadConnection::receive_reply
+    /// [`Connection::call_method`]: crate::Connection::call_method
+    /// [`Chain::send`]: crate::connection::Chain::send
+    #[cfg(feature = "std")]
+    pub fn return_fds(&self) -> bool {
+        self.return_fds
     }
 }
 

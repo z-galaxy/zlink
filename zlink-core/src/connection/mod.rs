@@ -38,29 +38,42 @@
 //!
 //! # File descriptor passing
 //!
-//! Over Unix domain sockets, messages can carry file descriptors (with the `std` feature). This is
-//! not part of the Varlink protocol but a feature of the transport: the file descriptors travel out
-//! of band, as `SCM_RIGHTS` ancillary data alongside the bytes of the message. Sockets declare
-//! whether they support this through [`Socket::CAN_TRANSFER_FDS`]. The methods sending messages
-//! take the file descriptors to pass along, and the ones receiving messages return the file
-//! descriptors that came with them. The file descriptors to send can be owned, shared or borrowed
-//! (see [`Fd`]).
+//! Over Unix domain sockets, messages can carry file descriptors (with the `std` feature), which
+//! travel out of band, as `SCM_RIGHTS` ancillary data alongside the bytes of the message. Sockets
+//! declare whether they support this through [`Socket::CAN_TRANSFER_FDS`]. The methods sending
+//! messages take the file descriptors to pass along, and the ones receiving messages return the
+//! file descriptors that came with them. The file descriptors to send can be owned, shared or
+//! borrowed (see [`Fd`]).
 //!
-//! The Varlink specification doesn't cover file descriptor passing, so zlink follows the convention
-//! systemd's `sd-varlink` established, and interoperates with it. The convention is the model D-Bus
-//! has used to pass file descriptors for more than a decade:
+//! Varlink recommends sending data in-band when feasible, since file descriptors don't cross the
+//! other transports that Varlink can be carried over. Interfaces may pass file descriptors when
+//! sending the data in-band would be impossible, unreasonably inefficient or insecure, such as to
+//! transfer large amounts of data through a pipe or a memory file. The Varlink specification sets
+//! the rules for passing them, those that systemd's `sd-varlink` established. zlink follows them,
+//! and so interoperates with `sd-varlink`. They're the model D-Bus has used to pass file
+//! descriptors for more than a decade:
 //!
 //! * The file descriptors of a message are sent along with its first byte, and the file descriptors
 //!   received belong to the message whose first byte came with them.
 //! * The peers don't negotiate the capability. Whether a method call or reply comes with file
 //!   descriptors, and what they are, is part of the interface. Since the Varlink IDL has no type
-//!   for file descriptors, parameters typically refer to them by their index in the list of file
-//!   descriptors of the message.
-//! * The receiver has to accept the file descriptors. Since Linux 6.16, a socket can refuse them by
-//!   turning off the `SO_PASSRIGHTS` socket option (on by default), which makes sending file
-//!   descriptors to it fail with `EPERM`. A peer can also choose to not receive them, in which case
-//!   they are dropped. `sd-varlink`, for example, only receives them on connections set up to
-//!   accept file descriptors. zlink always receives them and leaves `SO_PASSRIGHTS` on.
+//!   for file descriptors, parameters refer to them by their index in the list of file descriptors
+//!   of the message.
+//! * Receiving file descriptors is opt-in, so that a peer can't make another take in file
+//!   descriptors that it never asked for. A connection receives none unless it's set to (see
+//!   `ReadConnection::set_receive_fds`) or the call whose reply it receives returns some (see
+//!   `Call::return_fds`): it reads from the socket without room for them, so that they're closed
+//!   before they reach the process, as far as the socket can tell, and closes those that reach it
+//!   all the same. A server has the connections of its service receive them only if the service
+//!   takes some (see `Service::RECEIVES_FDS`), and has its listener and their sockets refuse them
+//!   otherwise, where the kernel can: since Linux 6.16, a socket can turn its `SO_PASSRIGHTS`
+//!   option off, which makes sending file descriptors to it fail with `EPERM` (see
+//!   `ReadHalf::set_pass_fds`). The socket of a connection upgraded to another protocol stays as
+//!   the server set it (see `TakeOver`). Clients leave their sockets as they are, as whether a
+//!   client expects file descriptors changes from call to call.
+//! * A method that takes file descriptors has to cope with a call that comes with a number of them
+//!   other than it expects, and should answer it with the `org.varlink.service.InvalidParameter`
+//!   error.
 //! * A message gets all of its file descriptors or none. Linux drops them from the first that the
 //!   receiving process can't take, such as when it has as many open as its limit (`RLIMIT_NOFILE`)
 //!   allows or when a security module refuses it one, and hands out the message all the same. zlink
@@ -93,6 +106,8 @@ mod read_connection;
 pub use credentials::Credentials;
 #[cfg(feature = "std")]
 pub use credentials::PassedCredentials;
+#[cfg(feature = "std")]
+use read_connection::ExpectedFds;
 pub use read_connection::ReadConnection;
 mod rewind;
 pub use rewind::Rewind;
@@ -105,6 +120,8 @@ mod tests;
 mod write_connection;
 #[cfg(feature = "std")]
 use crate::Fd;
+#[cfg(feature = "server")]
+use crate::call::Incoming;
 use crate::{
     Call, Result,
     reply::{self, Reply},
@@ -223,7 +240,11 @@ where
 
     /// Sends a method call.
     ///
-    /// Convenience wrapper around [`WriteConnection::send_call`].
+    /// Convenience wrapper around [`WriteConnection::send_call`], except that it sends nothing
+    /// once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]): it fails with [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn send_call<Method>(
         &mut self,
         call: &Call<Method>,
@@ -232,6 +253,7 @@ where
     where
         Method: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(feature = "std")]
         {
             self.write.send_call(call, fds).await
@@ -258,7 +280,13 @@ where
     /// Call a method and receive a reply.
     ///
     /// This is a convenience method that combines [`Connection::send_call`] and
-    /// [`Connection::receive_reply`].
+    /// [`Connection::receive_reply`]. Unlike the latter, it knows whether the reply may continue,
+    /// which only one to a call that set `more` may (see [`Call::more`]). Any other reply that
+    /// continues breaks the Varlink protocol, as the replies after it would be taken for those to
+    /// the next calls: the call fails with [`Error::ProtocolViolation`] then, and the connection
+    /// receives nothing after it (see [`ReadConnection`]).
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn call_method<'r, Method, ReplyParams, ReplyError>(
         &'r mut self,
         call: &Call<Method>,
@@ -274,7 +302,13 @@ where
         #[cfg(not(feature = "std"))]
         self.send_call(call).await?;
 
-        self.receive_reply().await
+        self.read
+            .receive_reply_to(
+                call.more(),
+                #[cfg(feature = "std")]
+                ExpectedFds::of(call),
+            )
+            .await
     }
 
     /// Receive a method call over the socket.
@@ -287,9 +321,25 @@ where
         self.read.receive_call().await
     }
 
+    /// Receives a method call, as a server does (see [`ReadConnection::receive_incoming`]).
+    #[cfg(feature = "server")]
+    pub(crate) async fn receive_incoming<'m, Method>(
+        &'m mut self,
+    ) -> Result<RecvResult<Incoming<Method>>>
+    where
+        Method: Deserialize<'m> + Debug,
+    {
+        self.read.receive_incoming().await
+    }
+
     /// Send a reply over the socket.
     ///
-    /// Convenience wrapper around [`WriteConnection::send_reply`].
+    /// Convenience wrapper around [`WriteConnection::send_reply`], except that it sends nothing
+    /// once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]), not even what was enqueued before it: it fails with
+    /// [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn send_reply<ReplyParams>(
         &mut self,
         reply: &Reply<ReplyParams>,
@@ -298,6 +348,7 @@ where
     where
         ReplyParams: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(all(feature = "std", target_os = "macos"))]
         self.drain_held_fds();
         #[cfg(feature = "std")]
@@ -312,7 +363,12 @@ where
 
     /// Send an error reply over the socket.
     ///
-    /// Convenience wrapper around [`WriteConnection::send_error`].
+    /// Convenience wrapper around [`WriteConnection::send_error`], except that it sends nothing
+    /// once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]), not even what was enqueued before it: it fails with
+    /// [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn send_error<ReplyError>(
         &mut self,
         error: &ReplyError,
@@ -321,6 +377,7 @@ where
     where
         ReplyError: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(all(feature = "std", target_os = "macos"))]
         self.drain_held_fds();
         #[cfg(feature = "std")]
@@ -335,11 +392,16 @@ where
 
     /// Enqueue a call to the server.
     ///
-    /// Convenience wrapper around [`WriteConnection::enqueue_call`].
+    /// Convenience wrapper around [`WriteConnection::enqueue_call`], except that it enqueues
+    /// nothing once the connection has received a message that broke the protocol (see
+    /// [`ReadConnection`]): it fails with [`Error::ProtocolViolation`] instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub fn enqueue_call<Method>(&mut self, method: &Call<Method>) -> Result<()>
     where
         Method: Serialize + Debug,
     {
+        self.read.fail_if_broken()?;
         #[cfg(feature = "std")]
         {
             self.write.enqueue_call(method, vec![])
@@ -352,8 +414,14 @@ where
 
     /// Flush the connection.
     ///
-    /// Convenience wrapper around [`WriteConnection::flush`].
+    /// Convenience wrapper around [`WriteConnection::flush`], except that it writes nothing once
+    /// the connection has received a message that broke the protocol (see [`ReadConnection`]), not
+    /// even the calls and replies enqueued before it: it fails with [`Error::ProtocolViolation`]
+    /// instead.
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn flush(&mut self) -> Result<()> {
+        self.read.fail_if_broken()?;
         self.write.flush().await
     }
 
@@ -507,6 +575,13 @@ where
     ///
     /// Instead of multiple write operations, the chain sends all calls in a single
     /// write operation, reducing context switching and therefore minimizing latency.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::ProtocolViolation`] once the connection has received a message that
+    /// broke the protocol (see [`ReadConnection`]).
+    ///
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub fn chain_call<'c, #[cfg(feature = "std")] 'f, Method>(
         &'c mut self,
         call: &Call<Method>,
@@ -532,7 +607,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyChain`] if the iterator is empty.
+    /// Returns [`Error::EmptyChain`] if the iterator is empty, fails with
+    /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
+    /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a call can't be
+    /// serialized, which leaves the calls before it queued.
     ///
     /// # Examples
     ///
@@ -581,6 +659,7 @@ where
     /// ```
     ///
     /// [`Error::EmptyChain`]: crate::Error::EmptyChain
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub fn chain_from_iter<'c, Method, MethodCall, MethodCalls>(
         &'c mut self,
         calls: MethodCalls,
@@ -621,8 +700,11 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyChain`] if the iterator is empty, and fails like
-    /// [`Chain::append`] if a borrowed file descriptor can't be duplicated.
+    /// Returns [`Error::EmptyChain`] if the iterator is empty, fails with
+    /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
+    /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a call can't be
+    /// serialized or a borrowed file descriptor can't be duplicated, which leaves the calls before
+    /// it queued.
     ///
     /// # Examples
     ///
@@ -666,6 +748,7 @@ where
     /// ```
     ///
     /// [`Error::EmptyChain`]: crate::Error::EmptyChain
+    /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     #[cfg(feature = "std")]
     pub fn chain_from_iter_with_fds<'c, 'f, Method, MethodCall, MethodCalls, Fds>(
         &'c mut self,

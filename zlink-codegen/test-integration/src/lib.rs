@@ -8,6 +8,18 @@ mod tests {
     use serde_json::json;
     use zlink::{Connection, test_utils::mock_socket::MockSocket};
 
+    #[test]
+    fn none_fields_are_left_out() {
+        let person = Person {
+            name: "Bob Jones".into(),
+            age: 25,
+            email: None,
+        };
+        let json = serde_json::to_value(&person).unwrap();
+        assert_eq!(json, json!({ "name": "Bob Jones", "age": 25 }));
+        assert_eq!(serde_json::from_value::<Person>(json).unwrap(), person);
+    }
+
     #[tokio::test]
     async fn test_example_proxy() {
         // Prepare all responses for ExampleProxy tests.

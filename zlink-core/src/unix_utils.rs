@@ -57,6 +57,40 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
     Ok(result)
 }
 
+/// Receive a message from a Unix socket, without the file descriptors that come along.
+///
+/// This is [`recvmsg`] for a reader that expects no file descriptors. On Linux, where the socket
+/// passes credentials, as those of zlink's runtime crates do, the kernel closes the file
+/// descriptors rather than put them in the process. Elsewhere, they are closed once read. Unlike
+/// `recvmsg`, this doesn't warn of the file descriptors that it closes, as any peer can send some.
+#[doc(hidden)]
+pub fn recvmsg_without_fds(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
+    let received = zocket::recvmsg_without_fds(fd, buf)?;
+    if received.control_truncated {
+        trace!("Closed the file descriptors of a read that expected none");
+    }
+    let result = ReadResult::new(received.len);
+    #[cfg(target_os = "linux")]
+    let result = result.set_credentials(received.credentials.map(passed_credentials));
+
+    Ok(result)
+}
+
+/// Set whether the peer of a Unix socket can pass file descriptors over it, or for a listening
+/// socket, the peers of the connections that it accepts.
+///
+/// This sets the `SO_PASSRIGHTS` option of the socket: while it's off, the sends of file
+/// descriptors to the socket fail with `EPERM`. Linux has the option since 6.16, and this does
+/// nothing on earlier versions.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn set_pass_fds(fd: impl AsFd, pass: bool) -> io::Result<()> {
+    match zocket::set_pass_rights(fd, pass) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
+        result => result,
+    }
+}
+
 /// Enable receiving of peer credentials (`SO_PASSCRED`) on the given unix socket.
 ///
 /// Without this, the kernel discards any `SCM_CREDENTIALS` ancillary data sent by the peer.
@@ -114,6 +148,21 @@ pub fn tag_socket(fd: impl AsFd, role: SocketRole) {
     }
 }
 
+/// Announce a listening socket to its clients: tag it, and the socket inode at `path`, with their
+/// Varlink roles (see [`tag_listener`]), and then update the timestamps of the inode (see
+/// [`touch_entrypoint`]).
+///
+/// The order is the one that the Varlink specification (UAPI.20) recommends, so that the clients
+/// that the update of the timestamps wakes find the `entrypoint` tag in place. The timestamps are
+/// updated whatever came of the tagging, even where the kernel can't tag sockets. Best effort,
+/// like [`tag_socket`].
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn announce_listener(fd: impl AsFd, path: Option<&Path>) {
+    tag_listener(fd, path);
+    touch_entrypoint(path);
+}
+
 /// Tag a listening socket as `listen` and, when `path` is an absolute path, the socket inode at
 /// `path` as `entrypoint`.
 ///
@@ -128,8 +177,7 @@ pub fn tag_socket(fd: impl AsFd, role: SocketRole) {
 /// enumerate listening sockets first and read the tag afterwards, so the microsecond-long window
 /// at startup is of no practical consequence. Best effort, like [`tag_socket`].
 #[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn tag_listener(fd: impl AsFd, path: Option<&Path>) {
+fn tag_listener(fd: impl AsFd, path: Option<&Path>) {
     if !socket_xattr_supported() {
         return;
     }
@@ -142,6 +190,32 @@ pub fn tag_listener(fd: impl AsFd, path: Option<&Path>) {
     if let Err(e) = lsetxattr(path, VARLINK_XATTR, b"entrypoint") {
         debug!(
             "Failed to set user.varlink to entrypoint: {:?}",
+            debug2format(&e)
+        );
+    }
+}
+
+/// Update the timestamps of the entrypoint socket inode at `path`, once the socket listens.
+///
+/// The inode appears in the file system when `bind()` is called, but the socket accepts connections
+/// only once `listen()` is, so a client that watches the file system for the inode to appear (with
+/// `inotify(7)`, say) may try to connect too early, and fail. The update makes the file system
+/// report a change of the inode's attributes (`IN_ATTRIB`), which the Varlink specification
+/// (UAPI.20) has such clients retry their connection on.
+///
+/// As with [`tag_listener`], `path` must be the very path that was handed to `bind()`, and only an
+/// absolute one is used: a listener adopted from a file descriptor, or bound to a relative path,
+/// passes `None`, and its inode isn't updated. A symlink that took the place of the inode isn't
+/// followed. Best effort, like [`tag_socket`].
+#[cfg(target_os = "linux")]
+fn touch_entrypoint(path: Option<&Path>) {
+    let Some(path) = path.filter(|path| path.is_absolute()) else {
+        return;
+    };
+
+    if let Err(e) = touch(path) {
+        debug!(
+            "Failed to update the timestamps of the entrypoint socket inode: {:?}",
             debug2format(&e)
         );
     }
@@ -408,6 +482,32 @@ fn lsetxattr(path: &Path, name: &CStr, value: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Set the access and modification times of the inode at `path`, without following symlinks, to
+/// the current time.
+#[cfg(target_os = "linux")]
+fn touch(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: libc::UTIME_NOW,
+    };
+    let times = [now, now];
+    // SAFETY: `path` is a C string, and `times` holds the two times that the call reads.
+    let ret = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
 /// The value of the socket option `name` of `fd`, at the `SOL_SOCKET` level, which is an `int`.
 #[cfg(all(feature = "handover", target_os = "linux"))]
 fn socket_option(fd: BorrowedFd<'_>, name: libc::c_int) -> io::Result<libc::c_int> {
@@ -445,6 +545,19 @@ mod tests {
 
     use super::*;
     use crate::connection::{Gid, Uid};
+
+    /// The peer of a socket that refuses file descriptors fails to send them, where the kernel can
+    /// refuse them, until the socket takes them again.
+    #[test]
+    fn sockets_refuse_fds_once_set_to() {
+        use crate::test_utils::fds::{check_refused, send_fd};
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        set_pass_fds(&ours, false).unwrap();
+        check_refused(send_fd(&theirs));
+        set_pass_fds(&ours, true).unwrap();
+        send_fd(&theirs).unwrap();
+    }
 
     #[test]
     fn socket_role_tags_round_trip() {

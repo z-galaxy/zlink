@@ -204,7 +204,8 @@ request/response traffic. Connections are cheap — this is the Varlink way. ✨
   that came with the reply, as a `Vec<OwnedFd>`: whether the service sent them owned, borrowed
   or shared, the caller receives file descriptors of its own, which it closes by dropping them.
   As on D-Bus, the convention is for the JSON parameters to carry *indexes* into the descriptor
-  array.
+  array. As the Varlink specification has it, the connection receives file descriptors only for
+  the methods marked with `#[zlink(return_fds)]`: those that come with other replies are closed.
 - `#[zlink(upgrade)]`: ask for the connection to be upgraded to another protocol. See
   [Upgrading connections](service.html#upgrading-connections).
 - Methods can be generic over their parameter types, with the usual `Serialize` bounds.

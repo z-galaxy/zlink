@@ -17,11 +17,18 @@ use crate::Fd;
 ///
 /// The low-level API to send messages.
 ///
+/// A message with a float that is NaN or infinite fails to be sent, with [`Error::Json`], and
+/// nothing of it is queued: JSON can't represent such floats, and the Varlink specification
+/// forbids sending them. An interface that needs them can map them to `null` in a field that can
+/// be `null`, or send them as strings, as the specification suggests.
+///
 /// # Cancel safety
 ///
 /// All async methods of this type are cancel safe unless explicitly stated otherwise in its
 /// documentation. If the future of a method that writes is dropped before it completes, the
 /// unwritten data stays queued, and the next flush or send writes it first.
+///
+/// [`Error::Json`]: crate::Error::Json
 #[derive(Debug)]
 pub struct WriteConnection<Write: WriteHalf> {
     pub(super) socket: Write,
@@ -330,6 +337,9 @@ impl<Write: WriteHalf> WriteConnection<Write> {
                     return Err(crate::Error::Json(serde::ser::Error::custom(
                         "key must be a string",
                     )));
+                }
+                Err(e @ crate::json_ser::Error::NonFiniteFloat) => {
+                    return Err(crate::Error::Json(serde::ser::Error::custom(e)));
                 }
             }
         };

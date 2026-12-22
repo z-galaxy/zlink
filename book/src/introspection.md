@@ -97,7 +97,9 @@ the interface's errors. An interface without errors gets no such enum, as its me
 they return just `zlink::Result<ReplyParams>`, or a stream of those for the streaming ones, and any
 error reply to them comes as a `zlink::Error`. IDL types map the way you'd expect: `?T` →
 `Option<T>`, `[]T` → `Vec<T>`, `[string]T` → `HashMap<String, T>`; input parameters use borrowed
-types (`&str`, `&[T]`) for zero-copy calls.
+types (`&str`, `&[T]`) for zero-copy calls. A field of a custom type that's `None` is left out of
+what's sent rather than sent as `null`, as a parameter that's `None` is, since a service of an older
+version of the interface, which doesn't have the field, may refuse it.
 
 The IDL can't express which flags a method can or must be called with, so systemd marks its methods
 with comments right before them, and so do zlink services: `[Supports 'more' flag]`,

@@ -391,6 +391,11 @@ counterpart of what D-Bus offers through signals and property-change notificatio
 * takes `more: bool` as its first parameter (after `self`) — the flag from the incoming call,
 * returns a `Stream` of `Reply` values (each with `continues` set appropriately).
 
+For a call with the `more` flag, the server sends the replies of the stream up to the final one: an
+error reply, or the first reply whose `continues` isn't `Some(true)`. A call without the flag gets
+the first reply alone, without `continues`, and a `oneway` call none, as the Varlink specification
+requires.
+
 The `notified::State` helper makes the most common case — "let clients monitor a value" — a
 one-liner. Here's the relevant part of the FTL (faster-than-light drive 🚀) example from zlink's
 test suite:
@@ -444,10 +449,22 @@ varlinkctl call --more /run/org.example.ftl org.example.ftl.GetDriveCondition '{
 ## Passing file descriptors
 
 Over Unix domain sockets, messages can carry file descriptors alongside their JSON. A method
-receives those of the call through a parameter marked with `#[zlink(fds)]`, a `Vec<OwnedFd>`, and a
-method marked with `#[zlink(return_fds)]` returns the ones to send along with its reply, next to the
-reply in a tuple. Since the Varlink IDL has no type for file descriptors, the convention is for the
-parameters to refer to them by their index in the list.
+receives those of the call through a parameter marked with `#[zlink(fds)]`, a `Vec<OwnedFd>`, or an
+array, such as `[OwnedFd; 2]`, for a method that takes exactly as many, and a method marked with
+`#[zlink(return_fds)]` returns the ones to send along with its reply, next to the reply in a tuple.
+Since the Varlink IDL has no type for file descriptors, the parameters of a call refer to them by
+their index in the list, as the specification has it.
+
+Receiving file descriptors is opt-in, as the Varlink specification has it, so that clients can't
+make a service take in file descriptors that it never asked for. A service receives them only if one
+of its methods takes some: the server of any other service reads from its connections without them,
+and has their sockets refuse them, on Linux 6.16 and later. A method that takes an array of them is
+called only with as many as the array holds: a call that comes with more or fewer gets the
+`org.varlink.service.InvalidParameter` error, as the specification recommends, naming the parameter
+that refers to them by their index, which the method marks with `#[zlink(fd_index)]` (the first, if
+it marks several). Only their number is checked: the method still has to check that each index that
+it's called with is within the array. A method that takes a `Vec` has to cope with a call that comes
+with more or fewer than it expects.
 
 A method can return file descriptors that it owns, such as a `Vec<OwnedFd>`, which zlink closes once
 it has sent them, or ones that the service keeps, borrowed from the interface or from the service's
@@ -571,6 +588,12 @@ Some things to note:
   can't refuse the upgrade anymore. Do the checks that the upgrade depends on, e.g. of the peer's
   credentials, in the upgrade method instead, using a `#[zlink(peer_info)]` parameter, and return an
   error to refuse the upgrade.
+* The socket of the upgraded connection stays as the server set it up for the service: it passes
+  file descriptors if a method of the service takes some, and refuses them otherwise, where the
+  kernel can. So the new protocol of such a service gets file descriptors with no further step. On
+  a socket that refuses them, a protocol that takes them has the socket pass them, with
+  `set_pass_fds(true)` on the read half, before the client sends any. The specification puts the
+  new protocol under the same opt-in rules for file descriptors as Varlink itself.
 * The `interface` macro refuses what wouldn't make sense, without calling the method: a call to an
   upgrade method that doesn't ask for an upgrade gets the `ExpectedUpgrade` error that systemd's
   services reply with as well, and a call that asks for an upgrade of any other method gets the
@@ -654,6 +677,8 @@ The `Service` derive implements the standard `org.varlink.service` interface for
   time from your method signatures and the `types = [...]` list.
 * Calls to unknown methods or interfaces automatically get the standard `MethodNotFound` /
   `InterfaceNotFound` error replies, the former naming the method that was called.
+* Calls with parameters that don't fit their method, such as one that it doesn't have, get the
+  standard `InvalidParameter` error reply, naming the parameter.
 
 ## Socket activation and inherited sockets
 
@@ -675,6 +700,13 @@ Extended attributes are only readable by users who may read the inode itself, so
 umask at `bind` time also hides the tag from other users. Like `sd-varlink`, zlink only tags the
 inode when `bind` was given an absolute path; listeners adopted from a file descriptor or bound
 to a relative path only get the `listen` tag, since their inode cannot be located safely.
+
+The inode appears in the file system as soon as `bind` creates it, but clients can only connect
+to the socket once it listens, so a client that waits for the inode to appear, watching the file
+system with `inotify(7)`, may try too early. Once the listener is tagged, zlink hence updates the
+timestamps of the inode, on Linux, as the [Varlink specification][uapi-listening] recommends:
+clients retry on the change of attributes that this reports. As with the `entrypoint` tag, only the
+inode of an absolute path is updated.
 
 A service can publish attributes of its own on its entrypoint inode with `Listener::set_xattr`, so
 that clients and tooling learn something about it before connecting. systemd's user database, for
@@ -702,18 +734,21 @@ The `zlink::Service` trait is what a `Server` serves. Its `handle` method receiv
 `Call` and returns a `MethodReply` (single reply, error, stream, or upgrade). An upgrade reply comes
 with a value of the trait's `Upgrade` type, which implements `TakeOver` to take the connection over
 once the reply is sent. You can implement the trait by hand for maximum control — the generated
-introspection then becomes your responsibility — but for nearly all services, the two macros are the
-way to go.
+introspection then becomes your responsibility, and so does `RECEIVES_FDS`, which a service with
+methods that take file descriptors sets to `true`, for its server to have its connections receive
+them — but for nearly all services, the two macros are the way to go.
 
 `service::Interface` is the `Service` trait for a single interface, which also gets the state that
 the interfaces share. The `interface` macro implements it for the type of the `impl` block: it
 generates the call type that the methods deserialize from, the dispatch to the methods, the IDL
 description, and the `Upgrade` type, which it sets to the state that the upgrade methods return, and
-to `()`, which just closes the connection, if there are none. `#[derive(Service)]` implements
-`Service` for the struct that holds the interfaces, by handing every call to the field it is for,
-and answering the calls of `org.varlink.service` itself.
+to `()`, which just closes the connection, if there are none. It also sets `RECEIVES_FDS` if a
+method takes file descriptors. `#[derive(Service)]` implements `Service` for the struct that holds
+the interfaces, by handing every call to the field it is for, and answering the calls of
+`org.varlink.service` itself.
 
 [rustc-100013]: https://github.com/rust-lang/rust/issues/100013
 [`LocalSet`]: https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html
 [`LocalRuntime`]: https://docs.rs/tokio/latest/tokio/runtime/struct.LocalRuntime.html
 [`Fd`]: https://docs.rs/zlink/latest/zlink/struct.Fd.html
+[uapi-listening]: https://uapi-group.org/specifications/specs/varlink/#listening-sockets-and-access-control

@@ -9,6 +9,8 @@ use serde::{
 
 mod infallible;
 pub use infallible::Infallible;
+mod received;
+pub(crate) use received::Received;
 
 /// A successful method call reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]

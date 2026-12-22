@@ -90,6 +90,30 @@ where
             return self.socket.read(buf).await;
         }
 
+        Ok(self.read_buffer(buf))
+    }
+
+    #[cfg(feature = "std")]
+    async fn read_without_fds(&mut self, buf: &mut [u8]) -> crate::Result<ReadResult> {
+        if self.pos == self.buffer.len() {
+            return self.socket.read_without_fds(buf).await;
+        }
+
+        let mut result = self.read_buffer(buf);
+        let _ = result.take_fds();
+
+        Ok(result)
+    }
+
+    #[cfg(feature = "std")]
+    fn set_pass_fds(&self, pass: bool) -> crate::Result<()> {
+        self.socket.set_pass_fds(pass)
+    }
+}
+
+impl<Read> Rewind<Read> {
+    // Reads from the buffer, which holds data that wasn't returned yet.
+    fn read_buffer(&mut self, buf: &mut [u8]) -> ReadResult {
         let len = buf.len().min(self.buffer.len() - self.pos);
         #[cfg(feature = "std")]
         let (len, fds) = self.take_fds(len);
@@ -105,7 +129,7 @@ where
         #[cfg(feature = "std")]
         let result = result.set_fds(fds);
 
-        Ok(result)
+        result
     }
 }
 

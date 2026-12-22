@@ -45,6 +45,12 @@ async fn single_interface() {
     );
 }
 
+#[test]
+fn receives_fds_if_a_method_takes_them() {
+    const { assert!(!<Greeter as Service<MockSocket>>::RECEIVES_FDS) };
+    const { assert!(<FdTaker as Service<MockSocket>>::RECEIVES_FDS) };
+}
+
 #[test_log::test(tokio::test)]
 async fn several_interfaces_in_one_block() {
     let mut service = CaseDistinct;
@@ -89,6 +95,52 @@ async fn per_interface_types() {
     assert!(music.contains("type Album ("), "{music}");
     assert!(music.contains("type AlbumList ("), "{music}");
     assert!(!music.contains("Book"), "{music}");
+}
+
+#[test_log::test(tokio::test)]
+async fn unknown_parameters() {
+    let mut greeter = Greeter;
+
+    // The methods of the service ignore the parameters that they don't have: refusing them would
+    // close the connection, as the method call type of the service loses which one didn't fit.
+    let json = r#"{"method":"org.example.greeter.Greet","parameters":{"name":"world","x":1}}"#;
+    assert_eq!(
+        dispatch(&mut greeter, json).await,
+        r#"{"text":"hello world"}"#
+    );
+
+    // Those of `org.varlink.service` refuse them, as they do in any service.
+    for json in [
+        r#"{"method":"org.varlink.service.GetInfo","parameters":{"x":1}}"#,
+        concat!(
+            r#"{"method":"org.varlink.service.GetInterfaceDescription","#,
+            r#""parameters":{"interface":"org.example.greeter","x":1}}"#
+        ),
+    ] {
+        serde_json::from_str::<Call<<Greeter as Service<MockSocket>>::MethodCall<'_>>>(json)
+            .unwrap_err();
+    }
+}
+
+#[test_log::test(tokio::test)]
+async fn vendor_extensions_are_ignored() {
+    let mut greeter = Greeter;
+    let json = r#"{"method":"org.example.greeter.Greet","org.x":1,"parameters":{"name":"world"}}"#;
+    assert_eq!(
+        dispatch(&mut greeter, json).await,
+        r#"{"text":"hello world"}"#
+    );
+
+    let json = r#"{"method":"org.varlink.service.GetInfo","org.x":[]}"#;
+    let info = dispatch(&mut greeter, json).await;
+    assert!(info.starts_with(r#"{"vendor":"Test Vendor""#), "{info}");
+
+    let json = concat!(
+        r#"{"method":"org.varlink.service.GetInterfaceDescription","org.x":{},"#,
+        r#""parameters":{"interface":"org.example.greeter"}}"#
+    );
+    let description = dispatch(&mut greeter, json).await;
+    assert!(description.contains("method Greet("), "{description}");
 }
 
 /// The description of `interface` that `service` replies with.
@@ -138,6 +190,16 @@ impl Greeter {
         Text {
             text: format!("hello {name}"),
         }
+    }
+}
+
+// A service with a method that takes file descriptors.
+struct FdTaker;
+
+#[zlink::service(interface = "org.example.fds")]
+impl FdTaker {
+    async fn take(&self, #[zlink(fds)] fds: Vec<std::os::fd::OwnedFd>) {
+        let _ = fds;
     }
 }
 

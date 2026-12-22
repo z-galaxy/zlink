@@ -1,5 +1,7 @@
 #![cfg(test)]
 
+use core::fmt::Debug;
+
 use crate::{
     ReplyError,
     connection::{
@@ -9,7 +11,7 @@ use crate::{
     reply::Infallible,
     test_utils::mock_socket::MockSocket,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 // Test method and reply types for deserialization testing.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -561,28 +563,50 @@ async fn unterminated_message() {
 }
 
 #[tokio::test]
-async fn malformed_message_is_skipped() {
-    // A message that can't be deserialized doesn't affect the ones after it.
-    let malformed = br#"{"method":"org.example.Test","parameters":{"value":"one"}}"#;
-    let read = [&malformed[..], b"\0", &call(2)].concat();
-    let reads: [&[u8]; 1] = [&read];
-    let socket = MockSocket::with_reads(
-        &reads,
+async fn call_that_does_not_fit_is_skipped() {
+    // A call whose method or parameters don't fit the type that it's received as breaks no
+    // protocol, so it doesn't affect the calls after it.
+    for not_fitting in [
+        &br#"{"method":"org.example.Test","parameters":{"value":"one"}}"#[..],
+        br#"{"method":"org.example.Unknown","parameters":{"value":1}}"#,
+    ] {
+        let read = [not_fitting, b"\0", &call(2)].concat();
+        let reads: [&[u8]; 1] = [&read];
+        let socket = MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            vec![],
+        );
+        let (read, _write) = socket.split();
+        let mut conn = ReadConnection::new(read, 0);
+
+        let result = conn.receive_call::<TestMethod>().await;
+        assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+
+        let result = conn.receive_call::<TestMethod>().await.unwrap();
         #[cfg(feature = "std")]
-        vec![],
-    );
-    let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+        let (call, _fds) = result;
+        #[cfg(not(feature = "std"))]
+        let call = result;
+        assert_eq!(call.method, TestMethod::Test { value: 2 });
+    }
+}
 
-    let result = conn.receive_call::<TestMethod>().await;
-    assert!(matches!(result, Err(crate::Error::Json(_))));
-
-    let result = conn.receive_call::<TestMethod>().await.unwrap();
-    #[cfg(feature = "std")]
-    let (call, _fds) = result;
-    #[cfg(not(feature = "std"))]
-    let call = result;
-    assert_eq!(call.method, TestMethod::Test { value: 2 });
+#[tokio::test]
+async fn call_that_is_malformed_breaks_the_protocol() {
+    for malformed in [
+        &br#"{"method":"org.example.Test","parameters":{"value":1}"#[..],
+        b"[]",
+        br#"{"parameters":{"value":1}}"#,
+        br#"{"method":1}"#,
+        br#"{"method":"org.example.Test","parameters":{"value":1},"extra":1}"#,
+        br#"{"method":"org.example.Test","parameters":{"value":1},"oneway":1}"#,
+        br#"{"method":"org.example.Test","parameters":{"value":1},"oneway":true,"more":true}"#,
+    ] {
+        // Whatever the method type, even one that takes any method and parameters.
+        receive_malformed_call::<TestMethod>(malformed).await;
+        receive_malformed_call::<serde_json::Value>(malformed).await;
+    }
 }
 
 #[tokio::test]
@@ -623,12 +647,12 @@ async fn trailing_characters_after_message() {
     let result = conn.receive_call::<TestMethod>().await;
     assert!(matches!(result, Err(crate::Error::Json(_))));
 
-    let result = conn.receive_call::<TestMethod>().await.unwrap();
-    #[cfg(feature = "std")]
-    let (call, _fds) = result;
-    #[cfg(not(feature = "std"))]
-    let call = result;
-    assert_eq!(call.method, TestMethod::Test { value: 2 });
+    // It isn't valid JSON, so the connection receives nothing after it.
+    let result = conn.receive_call::<TestMethod>().await;
+    assert!(
+        matches!(result, Err(crate::Error::ProtocolViolation)),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -646,12 +670,12 @@ async fn empty_message() {
     let result = conn.receive_call::<TestMethod>().await;
     assert!(matches!(result, Err(crate::Error::Json(_))));
 
-    let result = conn.receive_call::<TestMethod>().await.unwrap();
-    #[cfg(feature = "std")]
-    let (call, _fds) = result;
-    #[cfg(not(feature = "std"))]
-    let call = result;
-    assert_eq!(call.method, TestMethod::Test { value: 1 });
+    // It isn't valid JSON, so the connection receives nothing after it.
+    let result = conn.receive_call::<TestMethod>().await;
+    assert!(
+        matches!(result, Err(crate::Error::ProtocolViolation)),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -751,21 +775,52 @@ async fn rewind_into_parts_returns_unreturned_data() {
     assert_eq!(read_all(&mut socket, 64).await, [b"rest"]);
 }
 
-// Deserializing a message doesn't check that the values its type ignores are valid UTF-8, so a
-// message can be received even if it isn't valid UTF-8. It must be logged nonetheless.
-#[test_log::test(tokio::test)]
-#[test_log(default_log_filter = "trace")]
-async fn receive_message_with_invalid_utf8_in_ignored_value() {
-    let msg =
-        b"{\"method\":\"org.example.Test\",\"parameters\":{\"value\":42,\"note\":\"\xff\"}}\0";
-    let mut conn = ReadConnection::new(BytesReadHalf(msg), 0);
+// A message has to be valid UTF-8 as a whole, even in the values that its type ignores, which
+// deserializing it doesn't check.
+#[tokio::test]
+async fn receive_call_with_invalid_utf8_in_ignored_value() {
+    let reads: [&'static [u8]; 2] = [
+        b"{\"method\":\"org.example.Test\",\"parameters\":{\"value\":42,\"note\":\"\xff\"}}\0\
+          {\"method\":\"org.example.Test\",\"parameters\":{\"value\":2}}\0",
+        b"{\"method\":\"org.example.Test\",\"parameters\":{\"value\":42},\"org.example\":\"\xff\"}\
+          \0{\"method\":\"org.example.Test\",\"parameters\":{\"value\":2}}\0",
+    ];
+    for read in reads {
+        let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
 
-    let result = conn.receive_call::<TestMethod>().await.unwrap();
-    #[cfg(feature = "std")]
-    let (call, _) = result;
-    #[cfg(not(feature = "std"))]
-    let call = result;
-    assert_eq!(call.method(), &TestMethod::Test { value: 42 });
+        let result = conn.receive_call::<TestMethod>().await;
+        assert!(
+            matches!(result, Err(crate::Error::InvalidUtf8(_))),
+            "{result:?}"
+        );
+
+        // The connection receives nothing after a message that breaks the protocol.
+        let result = conn.receive_call::<TestMethod>().await;
+        assert!(
+            matches!(result, Err(crate::Error::ProtocolViolation)),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn receive_reply_with_invalid_utf8_in_ignored_value() {
+    let read = b"{\"parameters\":{\"result\":\"ok\",\"note\":\"\xff\"}}\0\
+                 {\"parameters\":{\"result\":\"ok\"}}\0";
+    let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+    let result = conn.receive_reply::<TestReply, TestReply>().await;
+    assert!(
+        matches!(result, Err(crate::Error::InvalidUtf8(_))),
+        "{result:?}"
+    );
+
+    // The connection receives nothing after a message that breaks the protocol.
+    let result = conn.receive_reply::<TestReply, TestReply>().await;
+    assert!(
+        matches!(result, Err(crate::Error::ProtocolViolation)),
+        "{result:?}"
+    );
 }
 
 // Unknown Error Reply Tests.
@@ -807,6 +862,96 @@ async fn receive_reply_unknown_error_with_parameters() {
     let reply = result;
     let reply = reply.unwrap();
     assert_eq!(reply.parameters().unwrap().field.as_deref(), Some("value"));
+}
+
+#[tokio::test]
+async fn receive_reply_with_unknown_members() {
+    // Vendors can only add members whose names have a `.`.
+    for read in [
+        &b"{\"parameters\":{\"field\":\"value\"},\"extra\":1}\0{}\0"[..],
+        b"{\"error\":\"org.example.NotFound\",\"extra\":1}\0{}\0",
+        b"{\"X-Extra\":{},\"continues\":false}\0{}\0",
+    ] {
+        let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+        let result = conn.receive_reply::<FieldReply, TestError>().await;
+        assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+
+        // The connection receives nothing after a message that breaks the protocol.
+        let result = conn.receive_reply::<FieldReply, TestError>().await;
+        assert!(
+            matches!(result, Err(crate::Error::ProtocolViolation)),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn receive_reply_after_a_malformed_one() {
+    for read in [
+        &b"{\"parameters\":{\"field\":\"value\"}\0{}\0"[..],
+        b"[]\0{}\0",
+        b"{\"parameters\":{},\"continues\":1}\0{}\0",
+        b"{\"error\":1}\0{}\0",
+    ] {
+        let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+        let result = conn.receive_reply::<FieldReply, TestError>().await;
+        assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+
+        // The connection receives nothing after a message that breaks the protocol.
+        let result = conn.receive_reply::<FieldReply, TestError>().await;
+        assert!(
+            matches!(result, Err(crate::Error::ProtocolViolation)),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn receive_reply_with_parameters_of_another_type() {
+    let read = b"{\"parameters\":{\"field\":1},\"continues\":true}\0\
+                 {\"parameters\":{\"field\":\"value\"}}\0";
+    let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+    let result = conn.receive_reply::<FieldReply, TestError>().await;
+    assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+
+    // It's the client that doesn't know the type of the parameters, so the replies after it are
+    // received all the same.
+    let result = conn.receive_reply::<FieldReply, TestError>().await.unwrap();
+    #[cfg(feature = "std")]
+    let (reply, _fds) = result;
+    #[cfg(not(feature = "std"))]
+    let reply = result;
+    assert_eq!(
+        reply.unwrap().parameters().unwrap().field.as_deref(),
+        Some("value")
+    );
+}
+
+#[tokio::test]
+async fn receive_reply_with_vendor_extensions() {
+    let read =
+        b"{\"org.example\":{\"x\":1},\"parameters\":{\"field\":\"value\"},\"continues\":true}\0\
+                 {\"error\":\"org.example.NotFound\",\"com.example.a\":[]}\0";
+    let mut conn = ReadConnection::new(BytesReadHalf(read), 0);
+
+    let result = conn.receive_reply::<FieldReply, TestError>().await.unwrap();
+    #[cfg(feature = "std")]
+    let (reply, _fds) = result;
+    #[cfg(not(feature = "std"))]
+    let reply = result;
+    let reply = reply.unwrap();
+    assert_eq!(reply.parameters().unwrap().field.as_deref(), Some("value"));
+    assert_eq!(reply.continues(), Some(true));
+
+    let result = conn.receive_reply::<FieldReply, TestError>().await.unwrap();
+    #[cfg(feature = "std")]
+    let (reply, _fds) = result;
+    #[cfg(not(feature = "std"))]
+    let reply = result;
+    assert_eq!(reply.unwrap_err(), TestError::NotFound);
 }
 
 #[tokio::test]
@@ -929,6 +1074,33 @@ enum TestError {
 #[derive(Debug, Deserialize)]
 struct FieldReply {
     field: Option<String>,
+}
+
+/// Check that `malformed`, received as a call of `M`, breaks the protocol, so that the call after
+/// it isn't received.
+async fn receive_malformed_call<M>(malformed: &[u8])
+where
+    M: DeserializeOwned + Debug,
+{
+    let read = [malformed, b"\0", &call(2)].concat();
+    let reads: [&[u8]; 1] = [&read];
+    let socket = MockSocket::with_reads(
+        &reads,
+        #[cfg(feature = "std")]
+        vec![],
+    );
+    let (read, _write) = socket.split();
+    let mut conn = ReadConnection::new(read, 0);
+
+    let result = conn.receive_call::<M>().await;
+    assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+
+    // The connection receives nothing after a message that breaks the protocol.
+    let result = conn.receive_call::<M>().await;
+    assert!(
+        matches!(result, Err(crate::Error::ProtocolViolation)),
+        "{result:?}"
+    );
 }
 
 /// A call to `org.example.Test` with `value`, as it's sent over the socket.

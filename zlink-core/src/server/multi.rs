@@ -12,7 +12,7 @@ use core::{
 use futures_util::StreamExt;
 
 use super::{
-    NextStep, handle_call, listener,
+    NextStep, Replies, SetUp, handle_call, listener,
     service::{self, TakeOver, Upgraded},
 };
 use crate::{Connection, connection::Socket};
@@ -80,6 +80,10 @@ where
     /// A closure that's bound to a variable before it's passed needs the type of its argument, as
     /// in `|_conn: &mut _| ...`, for the compiler to infer that it takes a reference of any
     /// lifetime. Without it, the compiler finds no `run` or `run_until` method on the server.
+    ///
+    /// As it runs, the server has its listener and the connections that it serves take file
+    /// descriptors only if the services receive them (see `Service::RECEIVES_FDS`, `std` only),
+    /// and sets each connection up so before it makes the service of the connection.
     ///
     /// [`PeerInfo`]: crate::connection::PeerInfo
     pub fn new(listener: Listener, make_service: Make) -> Self
@@ -180,14 +184,19 @@ where
             connections,
         } = self;
         let mut stop = pin!(stop);
+        Make::Service::set_up_listener(&listener);
         // Each connection that comes with the server first writes what it still has to write, such
         // as the rest of a reply that a server that stopped interrupted.
         let mut slots: Vec<Slot<Listener::Socket, Make::Service, _, _>> = connections
             .into_iter()
-            .map(|(conn, service)| Slot::Writing {
-                conn,
-                service,
-                next: NextStep::Receive,
+            .map(|(mut conn, service)| {
+                Make::Service::take_in(&mut conn);
+
+                Slot::Writing {
+                    conn,
+                    service,
+                    next: NextStep::Receive,
+                }
             })
             .collect();
         let mut stopped = false;
@@ -293,6 +302,7 @@ where
             // What the round accepted is taken care of whether `stop` cut it short or not.
             match accepted {
                 Some(Ok(Some(mut conn))) => {
+                    Make::Service::take_in(&mut conn);
                     let service = make_service.make_service(&mut conn);
                     slots.push(Slot::Reading { conn, service });
                     // The server yields once it has accepted a connection, as it does after a
@@ -480,7 +490,7 @@ where
     Streaming {
         conn: Connection<Sock>,
         service: Service,
-        stream: Service::ReplyStream,
+        stream: Replies<Service::ReplyStream>,
     },
     /// Upgraded to another protocol, and served by the future that took the connection over. The
     /// service is dropped once the future completes, as it is with the connection otherwise.
@@ -613,6 +623,15 @@ where
 
                         continue;
                     };
+                    let Ok(item) = item else {
+                        warn!(
+                            "The replies to client {} ended without the final one, closing it",
+                            conn.id()
+                        );
+                        *self = Slot::Closed;
+
+                        return self;
+                    };
                     #[cfg(feature = "std")]
                     let (item, fds) = item;
                     #[cfg(feature = "std")]
@@ -710,7 +729,7 @@ where
     // borrow of `conn` doesn't cover, and nothing writes to that allocation while the call lives:
     // `handle_call` reads nothing into the buffer (see its documentation), and `conn` isn't dropped
     // before the call is.
-    let handling = match unsafe { &mut *conn_ptr }.receive_call().await {
+    let handling = match unsafe { &mut *conn_ptr }.receive_incoming().await {
         #[cfg(feature = "std")]
         Ok((call, fds)) => handle_call(&mut service, call, &mut conn, fds).await,
         #[cfg(not(feature = "std"))]
@@ -836,10 +855,7 @@ mod tests {
         assert_eq!(calls.counted.get(), 1);
         let [(conn, service)] = <[_; 1]>::try_from(stopped.connections).unwrap();
         // The call under way got its reply before the server stopped.
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
 
         // Another server serves the connection on with its service, starting with the call that
         // the first one read, and makes no service for it.
@@ -904,10 +920,7 @@ mod tests {
             .expect("the server didn't stop once the call in progress completed");
         assert_eq!(gate.passed.get(), 1);
         let [(conn, _)] = <[_; 1]>::try_from(stopped.unwrap().connections).unwrap();
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     }
 
     #[tokio::test]
@@ -1172,6 +1185,30 @@ mod tests {
         panic!("the server didn't serve the second connection");
     }
 
+    #[test]
+    fn call_with_an_invalid_parameter_keeps_its_connection() {
+        // The first call gets an error, as its parameter is of the wrong type, and the connection
+        // is served on.
+        let echo: &[u8] =
+            b"{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":\"AAAAAAAA\"}}\0";
+        let invalid: &[u8] = b"{\"method\":\"org.example.Echo\",\"parameters\":{\"name\":1}}\0";
+        let sockets = [socket(&[invalid, echo])];
+        let echoed = Rc::new(Cell::new(0));
+        let server = MultiServer::new(Sockets(Some(sockets.into())), |_| Echo(echoed.clone()));
+
+        let mut run = pin!(server.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
+                result.unwrap();
+                assert_eq!(echoed.get(), 1);
+
+                return;
+            }
+        }
+        panic!("the server didn't serve the call after the invalid one");
+    }
+
     #[tokio::test]
     async fn streaming_and_upgraded_connections_are_closed_on_stop() {
         let calls: [&[u8]; 2] = [
@@ -1197,24 +1234,21 @@ mod tests {
 
     #[tokio::test]
     async fn stop_cuts_off_a_reply_that_waits_for_its_client() {
-        // The client reads 4 bytes of the reply and makes room for more after a while, by which
+        // The client reads 1 byte of the reply and makes room for more after a while, by which
         // time the stop that the call raised has completed.
         let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Count\"}\0"];
         let calls = Rc::new(Calls::stopping_after(1));
         let server = MultiServer::new(
-            Sockets(Some([socket(&reads).writing_in_chunks(4)].into())),
+            Sockets(Some([socket(&reads).writing_in_chunks(1)].into())),
             |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
         );
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
         let [(mut conn, _)] = <[_; 1]>::try_from(stopped.connections).unwrap();
-        assert_eq!(conn.write().write_half().written_data(), b"{\"co");
+        assert_eq!(conn.write().write_half().written_data(), b"{");
 
         // The connection has the rest of the reply to write, which goes once.
         conn.flush().await.unwrap();
-        assert_eq!(
-            conn.write().write_half().written_data(),
-            b"{\"continues\":false}\0"
-        );
+        assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     }
 
     #[test]
@@ -1281,14 +1315,14 @@ mod tests {
     #[tokio::test]
     async fn upgrade_is_taken_over_once_its_reply_went_in_full() {
         // The reply that confirms the upgrade goes in full, and the server then stops, closing the
-        // upgraded connection, or the client reads 4 bytes of it and makes room for more after a
+        // upgraded connection, or the client reads 1 byte of it and makes room for more after a
         // while, by which time the stop has completed, and the server closes the connection without
         // handing it over.
         for chunked in [false, true] {
             let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Upgrade\",\"upgrade\":true}\0"];
             let mut socket = socket(&reads);
             if chunked {
-                socket = socket.writing_in_chunks(4);
+                socket = socket.writing_in_chunks(1);
             }
             let calls = Rc::new(Calls::stopping_after(1));
             let server = MultiServer::new(
