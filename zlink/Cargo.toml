@@ -106,6 +106,7 @@ name = "resolved"
 required-features = ["proxy", "zruntime"]
 
 # The tests of the hand-over restart services through zoter's fake service manager.
+# The book's restart example needs zoter 0.3 to pass `Some(&passed)` to `Store::from_env`.
 [target.'cfg(target_os = "linux")'.dev-dependencies.zoter]
 version = "0.3.0"
 features = ["testing"]

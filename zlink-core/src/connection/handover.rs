@@ -142,8 +142,8 @@ where
 /// instance of a service that restarts, which goes on with it from where it was (see
 /// [`Connection::take_over`]).
 ///
-/// It goes to the other process as a record of bytes and file descriptors, through zoter's
-/// [`Save`](zoter::Save) and [`Restore`](zoter::Restore), as an item of a hand-over that
+/// It goes to the other process as a record of bytes and file descriptors, through the
+/// [`Save`](zoter::Save) and [`Restore`](zoter::Restore) traits of zoter 0.3, as an item that
 /// [`zoter::Store::hand_over`] stores. A server gives its connections back between method calls as
 /// it stops, for that (see `Server::run_until`), or hands them over itself, along with the state
 /// of its services (see `Stopped::hand_over` and `MultiStopped::hand_over`). The record is a JSON

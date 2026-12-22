@@ -122,7 +122,7 @@ async fn run(
     mut passed: Passed,
     sigterm: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut store = match Store::from_env("greeter", &passed) {
+    let mut store = match Store::from_env("greeter", Some(&passed)) {
         Ok(store) => Some(store),
         // systemd takes no notifications from the service, as when it doesn't run it, so there
         // is no store to restart through.
@@ -166,8 +166,8 @@ handed over, so the service doesn't. The unit of the service sets `FileDescripto
 systemd to keep a store, and a socket unit has systemd keep the socket that the service listens on,
 and the clients that connect while no instance runs. The unit of the service has `Requires=` on the
 socket unit, as systemd would otherwise start the service without the socket where the socket unit
-isn't active, and `Store::from_env` fails with `zoter::Error::NoSocket` for a service that has no
-socket. zoter's documentation tells more.
+isn't active. The greeter passes `Some(&passed)` to `Store::from_env` so that it reports
+`zoter::Error::NoSocket` if systemd passed no socket. zoter's documentation tells more.
 
 The state goes over as JSON, which the next instance reads as its own `Resume::State`, so a version
 of the program reads what the previous one saved as long as its state reads that JSON, as a struct
