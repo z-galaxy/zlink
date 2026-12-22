@@ -112,6 +112,8 @@ Some things to note:
   instead, and must be listed in `types = [...]` on the `interface` attribute, as in
   `#[interface(interface = "org.zlink.MyGreeter", types = [...])]`. Forgetting one is a
   *compile-time* error, so you can't accidentally publish an incomplete interface description.
+  Giving one the name of a method or an error of the interface is an error too, since they all share
+  one namespace.
 * The metadata that `org.varlink.service.GetInfo` reports (`vendor`, `product`, `version` and
   `url`) goes on the struct that derives `Service`, as above; all of it is optional.
 * The struct is what you hand to the `Server`. A service with several interfaces has one field for

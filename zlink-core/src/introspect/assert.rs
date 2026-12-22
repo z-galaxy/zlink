@@ -1,8 +1,8 @@
-//! Compile-time assertions for custom type declarations.
+//! Compile-time assertions for interface descriptions.
 //!
 //! These const functions are used by the `#[interface]` macro to verify at compile time that
 //! any custom types referenced in method signatures, errors and other custom types are declared in
-//! `types = [...]`.
+//! `types = [...]`, and that the types, methods and errors have unique names.
 
 use crate::{idl, names::TypeName};
 
@@ -96,6 +96,26 @@ pub const fn assert_type_declared(ty: &idl::Type<'_>, declared: &[&TypeName<'_>]
     }
 }
 
+/// Assert at compile time that the types, methods and errors of an interface have unique names,
+/// given the names of its types and methods, and its merged errors.
+///
+/// # Panics
+///
+/// Panics at compile time if one of `names` is the name of another one, or of an error.
+pub const fn assert_names_unique(names: &[&TypeName<'_>], errors: &[&idl::Error<'_>]) {
+    let mut i = 0;
+    while i < names.len() {
+        assert_name_unused(names[i], names.split_at(i).0);
+        i += 1;
+    }
+
+    let mut i = 0;
+    while i < errors.len() {
+        assert_name_unused(errors[i].name(), names);
+        i += 1;
+    }
+}
+
 // Manual const-compatible string comparison helpers.
 //
 // `PartialEq` for `[u8]`/`str` is not yet const-stable (see
@@ -117,6 +137,16 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+const fn assert_name_unused(name: &TypeName<'_>, used: &[&TypeName<'_>]) {
+    assert!(
+        !name_in_list(name, used),
+        "two of the types, methods and errors of the interface have the same name; rename one of \
+         them with `#[zlink(rename = \"...\")]`, or, if it's the type of a reply, derive \
+         `introspect::Type` for it instead of listing it in `types = [...]`; if they are one type, \
+         listed by two different paths, use the same path everywhere"
+    );
 }
 
 const fn name_in_list(name: &TypeName<'_>, declared: &[&TypeName<'_>]) -> bool {
@@ -193,6 +223,11 @@ mod tests {
     }
 
     #[test]
+    fn unique_names_pass() {
+        const _: () = assert_names_unique(DECLARED, &[ALREADY_LENT]);
+    }
+
+    #[test]
     #[should_panic(expected = "not declared in `types = [...]`")]
     fn undeclared_custom_type_panics() {
         assert_type_declared(&Type::Custom("Missing".try_into().unwrap()), DECLARED);
@@ -222,6 +257,21 @@ mod tests {
     #[should_panic(expected = "not declared in `types = [...]`")]
     fn undeclared_custom_type_in_error_panics() {
         assert_errors_declared(&[ALREADY_LENT], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "have the same name")]
+    fn type_named_like_a_method_panics() {
+        let name = TypeName::from_static_str_unchecked("Lend");
+        assert_names_unique(&[&name, &name], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "have the same name")]
+    fn error_named_like_a_type_panics() {
+        let not_found = Error::new(TypeName::from_static_str_unchecked("NotFound"), &[], &[]);
+        let name = TypeName::from_static_str_unchecked("AlreadyLent");
+        assert_names_unique(&[&name], &[&not_found, ALREADY_LENT]);
     }
 
     /// An inline object that references the type `Book`.

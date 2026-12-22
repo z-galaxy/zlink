@@ -1338,6 +1338,10 @@ fn generate_interface_descriptions(
             })
             .collect();
 
+        let method_names = interface_methods.iter().map(|method| {
+            crate::introspect::shared::type_name_expr(&method.varlink_name, crate_path)
+        });
+
         let interface_comment_objects =
             crate::introspect::shared::generate_comment_objects(impl_comments, crate_path);
 
@@ -1358,6 +1362,12 @@ fn generate_interface_descriptions(
                     const __DECLARED: &[&#crate_path::names::TypeName<'static>] =
                         &[#(#declared_names),*];
                     #crate_path::introspect::assert::assert_errors_declared(__ERRORS, __DECLARED);
+                };
+                // Verify that the types, methods and errors have unique names.
+                const _: () = {
+                    const __NAMES: &[&#crate_path::names::TypeName<'static>] =
+                        &[#(#declared_names,)* #(&#method_names),*];
+                    #crate_path::introspect::assert::assert_names_unique(__NAMES, __ERRORS);
                 };
                 #crate_path::idl::Interface::new(
                     #crate_path::names::InterfaceName::from_static_str_unchecked(#interface),

@@ -754,7 +754,7 @@ enum Methods {
     Large,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, introspect::Type)]
 struct Count {
     count: u32,
 }
@@ -797,7 +797,7 @@ impl Counter {
     }
 }
 
-#[zlink::interface(interface = "org.example.counter", types = [Count, Text])]
+#[zlink::interface(interface = "org.example.counter", types = [Text])]
 impl Counter {
     async fn count(&self) -> Count {
         let count = self.count.get() + 1;

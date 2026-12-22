@@ -1691,6 +1691,30 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// }
 /// ```
 ///
+/// The types, methods and errors of an interface share one namespace, so it's also a compile error
+/// if two of them have the same name, such as a method and the custom type that it returns:
+///
+/// ```rust,compile_fail,E0080
+/// use serde::{Deserialize, Serialize};
+/// use zlink::{interface, introspect::CustomType};
+///
+/// #[derive(Debug, Serialize, Deserialize, CustomType)]
+/// struct Count { count: u64 }
+///
+/// struct Counter;
+///
+/// #[interface("org.example.counter", types = [Count])]
+/// impl Counter {
+///     async fn count(&self) -> Count {
+///         Count { count: 1 }
+///     }
+/// }
+/// ```
+///
+/// Rename one of them with `#[zlink(rename = "...")]`. If the type is only used for replies, you
+/// can also derive `introspect::Type` for it, rather than `introspect::CustomType`, and not list
+/// it.
+///
 /// Similarly, parameter names starting with `_` are rejected because they are not valid in the
 /// Varlink IDL. Specify the wire name explicitly with `#[zlink(rename = "...")]`.
 ///
