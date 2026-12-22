@@ -1,7 +1,7 @@
 //! Compile-time assertions for custom type declarations.
 //!
 //! These const functions are used by the `#[interface]` macro to verify at compile time that
-//! any custom types referenced in method signatures and other custom types are declared in
+//! any custom types referenced in method signatures, errors and other custom types are declared in
 //! `types = [...]`.
 
 use crate::{idl, names::TypeName};
@@ -25,6 +25,24 @@ pub const fn assert_custom_types_declared(
                 .expect("the fields of a custom type in a constant are borrowed");
             assert_params_declared(fields, declared);
         }
+        i += 1;
+    }
+}
+
+/// Assert at compile time that every custom type referenced by a field of an error in `errors` is
+/// listed in `declared`.
+///
+/// # Panics
+///
+/// Panics at compile time if any field type is (or contains) a `Custom(name)` that is not in
+/// `declared`.
+pub const fn assert_errors_declared(errors: &[&idl::Error<'_>], declared: &[&TypeName<'_>]) {
+    let mut i = 0;
+    while i < errors.len() {
+        let fields = errors[i]
+            .fields_as_slice()
+            .expect("the fields of an error in a constant are borrowed");
+        assert_params_declared(fields, declared);
         i += 1;
     }
 }
@@ -61,7 +79,7 @@ pub const fn assert_type_declared(ty: &idl::Type<'_>, declared: &[&TypeName<'_>]
     match ty {
         idl::Type::Custom(name) => assert!(
             name_in_list(name, declared),
-            "custom type used in method signature or other type is not declared in \
+            "custom type used in method signature, error or other type is not declared in \
              `types = [...]`; add it to the `types` list on the \
              `#[zlink(interface = \"...\", types = [...])]` attribute"
         ),
@@ -116,7 +134,7 @@ const fn name_in_list(name: &TypeName<'_>, declared: &[&TypeName<'_>]) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        idl::{CustomObject, CustomType, Field, List, Type, TypeRef},
+        idl::{CustomObject, CustomType, Error, Field, List, Type, TypeRef},
         names::FieldName,
     };
 
@@ -170,6 +188,11 @@ mod tests {
     }
 
     #[test]
+    fn custom_type_in_error_passes_when_declared() {
+        const _: () = assert_errors_declared(&[ALREADY_LENT], DECLARED);
+    }
+
+    #[test]
     #[should_panic(expected = "not declared in `types = [...]`")]
     fn undeclared_custom_type_panics() {
         assert_type_declared(&Type::Custom("Missing".try_into().unwrap()), DECLARED);
@@ -195,6 +218,12 @@ mod tests {
         assert_custom_types_declared(&[SHELF], &[]);
     }
 
+    #[test]
+    #[should_panic(expected = "not declared in `types = [...]`")]
+    fn undeclared_custom_type_in_error_panics() {
+        assert_errors_declared(&[ALREADY_LENT], &[]);
+    }
+
     /// An inline object that references the type `Book`.
     const LOAN: &Type<'static> = &Type::Object(List::Borrowed(&[BOOK]));
 
@@ -204,6 +233,13 @@ mod tests {
         &[BOOK],
         &[],
     ));
+
+    /// An error that references the type `Book`.
+    const ALREADY_LENT: &Error<'static> = &Error::new(
+        TypeName::from_static_str_unchecked("AlreadyLent"),
+        &[BOOK],
+        &[],
+    );
 
     const BOOK: &Field<'static> = &{
         const TYPE: &Type<'static> = &Type::Custom(TypeName::from_static_str_unchecked("Book"));

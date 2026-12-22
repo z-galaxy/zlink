@@ -1353,6 +1353,12 @@ fn generate_interface_descriptions(
                     ) = #crate_path::introspect::merge_errors(&[#(#error_variants),*]);
                     __MERGED.0.split_at(__MERGED.1).0
                 };
+                // Verify all custom types in errors are declared.
+                const _: () = {
+                    const __DECLARED: &[&#crate_path::names::TypeName<'static>] =
+                        &[#(#declared_names),*];
+                    #crate_path::introspect::assert::assert_errors_declared(__ERRORS, __DECLARED);
+                };
                 #crate_path::idl::Interface::new(
                     #crate_path::names::InterfaceName::from_static_str_unchecked(#interface),
                     &[#(#method_refs),*],

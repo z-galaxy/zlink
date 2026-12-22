@@ -1,7 +1,7 @@
 //! Tests for the error types of methods, and the errors in the descriptions of interfaces.
 
 use futures_util::{Stream, stream};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zlink::{
     Reply, ReplyError, introspect,
     service::{Infallible, Interface},
@@ -38,7 +38,8 @@ fn description_lists_errors_of_all_types() {
         errors,
         [
             ("NotFound", vec!["title"]),
-            ("AlreadyLent", vec![]),
+            ("AlreadyLent", vec!["loan"]),
+            ("Overdue", vec!["reminder"]),
             ("Closed", vec![]),
             ("Interrupted", vec![]),
         ]
@@ -74,7 +75,7 @@ impl Janitor {
 
 struct Library;
 
-#[zlink::interface("org.example.library")]
+#[zlink::interface(interface = "org.example.library", types = [Loan])]
 impl Library {
     async fn audit(&self) -> Result<(), AuditError> {
         Err(varlink_service::Error::PermissionDenied.into())
@@ -85,11 +86,24 @@ impl Library {
             return Err(LendError::NotFound { title });
         }
 
-        Err(LendError::AlreadyLent)
+        let borrower = "Ada".to_string();
+        Err(LendError::AlreadyLent {
+            loan: Loan { borrower },
+        })
     }
 
     async fn renew(&self, title: String) -> Result<(), LendError> {
-        Err(LendError::NotFound { title })
+        if title.is_empty() {
+            return Err(LendError::NotFound { title });
+        }
+
+        let borrower = "Ada".to_string();
+        Err(LendError::Overdue {
+            reminder: Reminder {
+                loan: Loan { borrower },
+                days: 3,
+            },
+        })
     }
 
     async fn give_back(&self, title: String) -> Result<(), GiveBackError> {
@@ -141,7 +155,21 @@ enum AuditError {
 #[zlink(interface = "org.example.library")]
 enum LendError {
     NotFound { title: String },
-    AlreadyLent,
+    AlreadyLent { loan: Loan },
+    Overdue { reminder: Reminder },
+}
+
+/// An inline object of the description, with a custom type in it.
+#[derive(Debug, Serialize, Deserialize, introspect::Type)]
+struct Reminder {
+    loan: Loan,
+    days: u32,
+}
+
+/// A custom type that only errors use.
+#[derive(Debug, Serialize, Deserialize, introspect::CustomType)]
+struct Loan {
+    borrower: String,
 }
 
 /// An error type with an error that [`LendError`] defines too.

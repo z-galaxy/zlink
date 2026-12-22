@@ -1665,6 +1665,32 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// }
 /// ```
 ///
+/// And for those that the errors of the interface reference:
+///
+/// ```rust,compile_fail,E0080
+/// use serde::{Deserialize, Serialize};
+/// use zlink::{ReplyError, interface, introspect};
+///
+/// #[derive(Debug, Serialize, Deserialize, introspect::CustomType)]
+/// struct Loan { borrower: String }
+///
+/// #[derive(Debug, ReplyError, introspect::ReplyError)]
+/// #[zlink(interface = "org.example.library")]
+/// enum LibraryError {
+///     AlreadyLent { loan: Loan },
+/// }
+///
+/// struct Library;
+///
+/// // Missing `types = [Loan]` even though `AlreadyLent` holds one.
+/// #[interface("org.example.library")]
+/// impl Library {
+///     async fn lend(&self, title: String) -> Result<(), LibraryError> {
+///         Ok(())
+///     }
+/// }
+/// ```
+///
 /// Similarly, parameter names starting with `_` are rejected because they are not valid in the
 /// Varlink IDL. Specify the wire name explicitly with `#[zlink(rename = "...")]`.
 ///
