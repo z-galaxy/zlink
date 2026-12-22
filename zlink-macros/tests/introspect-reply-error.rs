@@ -168,6 +168,15 @@ fn mixed_tuple_and_named_error() {
 }
 
 #[test]
+fn interface_is_the_declared_one() {
+    assert_eq!(
+        GenericError::INTERFACE.unwrap().as_str(),
+        "org.example.Test"
+    );
+    assert!(ServiceError::INTERFACE.is_none());
+}
+
+#[test]
 fn varlink_service_variant_is_left_out() {
     let variants = GenericError::VARIANTS;
     assert_eq!(variants.len(), 1);
@@ -230,6 +239,7 @@ enum TupleError {
 
 // Test an enum that also covers the errors of `org.varlink.service`, which aren't the interface's
 #[derive(ReplyError)]
+#[zlink(interface = "org.example.Test")]
 #[allow(unused)]
 enum GenericError {
     NotFound,

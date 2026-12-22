@@ -2,7 +2,11 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DataEnum, DeriveInput, Error, Fields};
 
-use crate::{naming, reply_error::is_varlink_service_error, utils};
+use crate::{
+    naming,
+    reply_error::{is_varlink_service_error, parse_interface_from_attrs},
+    utils,
+};
 
 use super::shared;
 
@@ -28,6 +32,15 @@ fn derive_reply_error_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
          by `#[zlink(interface)]`. Rename individual variants instead.",
     )?;
     let rename_all = naming::parse_rename_all(&input.attrs, naming::Grammar::Type)?;
+    let interface = parse_interface_from_attrs(&input.attrs)?.map(|interface| {
+        quote! {
+            const INTERFACE: ::core::option::Option<
+                &'static #crate_path::names::InterfaceName<'static>,
+            > = ::core::option::Option::Some(
+                &#crate_path::names::InterfaceName::from_static_str_unchecked(#interface),
+            );
+        }
+    });
 
     let expanded = match &input.data {
         Data::Enum(data_enum) => {
@@ -35,6 +48,8 @@ fn derive_reply_error_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
 
             quote! {
                 impl #impl_generics #crate_path::introspect::ReplyError for #name #ty_generics #where_clause {
+                    #interface
+
                     const VARIANTS: &'static [&'static #crate_path::idl::Error<'static>] = &[
                         #(#error_variants),*
                     ];

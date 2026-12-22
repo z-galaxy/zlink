@@ -80,7 +80,12 @@ fn derive_reply_error_impl(input: &DeriveInput) -> Result<TokenStream2, Error> {
     let generics = &input.generics;
 
     // Parse the interface from zlink attributes (mandatory).
-    let interface = parse_interface_from_attrs(&input.attrs)?;
+    let interface = parse_interface_from_attrs(&input.attrs)?.ok_or_else(|| {
+        Error::new(
+            proc_macro2::Span::call_site(),
+            "ReplyError macro requires #[zlink(interface = \"...\")] attribute",
+        )
+    })?;
     let crate_path = utils::parse_crate_path(&input.attrs)?;
 
     naming::reject_container_rename(
@@ -111,8 +116,10 @@ fn derive_reply_error_impl(input: &DeriveInput) -> Result<TokenStream2, Error> {
     })
 }
 
-/// Parse interface attribute from #[zlink(interface = "...")].
-fn parse_interface_from_attrs(attrs: &[syn::Attribute]) -> Result<String, Error> {
+/// Parse interface attribute from #[zlink(interface = "...")], if there is one.
+pub(crate) fn parse_interface_from_attrs(
+    attrs: &[syn::Attribute],
+) -> Result<Option<String>, Error> {
     for attr in attrs {
         if !attr.path().is_ident("zlink") {
             continue;
@@ -133,14 +140,12 @@ fn parse_interface_from_attrs(attrs: &[syn::Attribute]) -> Result<String, Error>
             Ok(())
         })?;
 
-        if let Some(interface) = interface_result {
-            return Ok(interface);
+        if interface_result.is_some() {
+            return Ok(interface_result);
         }
     }
-    Err(Error::new(
-        proc_macro2::Span::call_site(),
-        "ReplyError macro requires #[zlink(interface = \"...\")] attribute",
-    ))
+
+    Ok(None)
 }
 
 /// Validate that enum variants are supported by the `ReplyError` derive macro.

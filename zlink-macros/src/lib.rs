@@ -458,6 +458,8 @@ pub fn derive_introspect_custom_type(input: proc_macro::TokenStream) -> proc_mac
 ///
 /// The following attributes can be used to customize the behavior of this derive macro:
 ///
+/// * `#[zlink(interface = "...")]` - Specifies the interface that the errors belong to, as it does
+///   for [`macro@ReplyError`].
 /// * `#[zlink(crate = "path")]` - Specifies the crate path to use for zlink types. Defaults to
 ///   `::zlink`.
 /// * `#[zlink(varlink_service)]` - On a variant, leaves it out of the definitions, as it holds an

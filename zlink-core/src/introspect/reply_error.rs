@@ -1,7 +1,12 @@
-use crate::idl::Error;
+use crate::{idl::Error, names::InterfaceName};
 
 /// Trait providing description of a interface method reply error type.
 pub trait ReplyError {
+    /// The interface that the errors belong to, if the type declares one.
+    ///
+    /// An error is sent under the name of this interface.
+    const INTERFACE: Option<&'static InterfaceName<'static>> = None;
+
     /// The list of possible errors variants.
     const VARIANTS: &'static [&'static Error<'static>];
 }
