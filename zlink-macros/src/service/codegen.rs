@@ -1109,29 +1109,25 @@ fn generate_interface_descriptions(
             .filter(|m| m.interface.as_ref() == Some(interface))
             .collect();
 
-        // Collect custom types scoped to this interface from method-level `types = [...]`,
-        // deduplicating by type path string representation.
+        // The `types = [...]` of a block of several interfaces doesn't say which of them the types
+        // belong to.
+        let block_types: &[Type] = if interfaces.len() == 1 {
+            &service_attrs.custom_types
+        } else {
+            &[]
+        };
+
+        // Collect custom types scoped to this interface from the `types = [...]` of the block and
+        // of its methods, deduplicating by type path string representation.
         let mut seen_custom_types = HashSet::new();
-        let per_interface_types: Vec<&Type> = methods_info
+        let types_source: Vec<&Type> = block_types
             .iter()
-            .filter(|m| m.interface.as_ref() == Some(interface))
-            .flat_map(|m| m.custom_types.iter())
+            .chain(interface_methods.iter().flat_map(|m| m.custom_types.iter()))
             .filter(|ty| {
                 let type_str = ty.to_token_stream().to_string();
                 seen_custom_types.insert(type_str)
             })
             .collect();
-
-        // Use per-interface types if any were specified; otherwise fall back to the global list.
-        // This maintains backward compatibility for single-interface services that use the
-        // top-level `types = [...]` attribute.
-        let types_source: Vec<&Type> = if !per_interface_types.is_empty() {
-            per_interface_types
-        } else if interfaces.len() == 1 {
-            service_attrs.custom_types.iter().collect()
-        } else {
-            Vec::new()
-        };
 
         // Pre-compute the declared-names token slice used in const assertions for both
         // input parameters (outer block) and output parameters (inner per-method block).

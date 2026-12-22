@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use zlink::{
     Server,
     introspect::{self, CustomType},
+    service::Interface,
+    test_utils::mock_socket::MockSocket,
     tokio::unix::{bind, connect},
 };
 
@@ -29,6 +31,17 @@ async fn per_interface_types() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[test]
+fn types_of_the_interface_and_its_methods() {
+    let description = <Films as Interface<MockSocket>>::DESCRIPTION;
+
+    let type_names: Vec<_> = description
+        .custom_types()
+        .map(|t| t.name().as_str())
+        .collect();
+    assert_eq!(type_names, ["Film", "FilmList"]);
 }
 
 async fn run_client(socket_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -224,6 +237,33 @@ impl Music {
             Err(MusicError::NotFound)
         }
     }
+}
+
+/// The films, whose interface lists the custom types, one of which a method lists again.
+struct Films;
+
+#[zlink::interface("org.example.films", types = [Film, FilmList])]
+impl Films {
+    async fn list_films(&self) -> FilmList {
+        FilmList { films: Vec::new() }
+    }
+
+    #[zlink(types = [Film])]
+    async fn get_film(&self, title: String) -> Film {
+        Film { title }
+    }
+}
+
+/// Wrapper struct for list_films reply.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
+struct FilmList {
+    films: Vec<Film>,
+}
+
+/// A film (belongs to org.example.films).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
+struct Film {
+    title: String,
 }
 
 #[zlink::proxy("org.example.books")]
