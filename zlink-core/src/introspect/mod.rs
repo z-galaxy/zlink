@@ -19,6 +19,8 @@ pub use reply_error::{errors_of, merge_errors};
 #[doc(hidden)]
 pub mod assert;
 
+mod eq;
+
 // Re-export the the derive macro so it's available alongside the traits.
 pub use zlink_macros::{
     IntrospectCustomType as CustomType, IntrospectReplyError as ReplyError, IntrospectType as Type,

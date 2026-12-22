@@ -4,6 +4,7 @@
 //! any custom types referenced in method signatures, errors and other custom types are declared in
 //! `types = [...]`, and that the types, methods and errors have unique names.
 
+use super::eq::str_eq;
 use crate::{idl, names::TypeName};
 
 /// Assert at compile time that every custom type referenced by a field of a type in `types` is
@@ -114,29 +115,6 @@ pub const fn assert_names_unique(names: &[&TypeName<'_>], errors: &[&idl::Error<
         assert_name_unused(errors[i].name(), names);
         i += 1;
     }
-}
-
-// Manual const-compatible string comparison helpers.
-//
-// `PartialEq` for `[u8]`/`str` is not yet const-stable (see
-// https://github.com/rust-lang/rust/issues/143874), so we roll our own
-// byte-by-byte comparison. Remove these once const `PartialEq` is stabilized.
-pub(super) const fn str_eq(a: &str, b: &str) -> bool {
-    bytes_eq(a.as_bytes(), b.as_bytes())
-}
-
-const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 const fn assert_name_unused(name: &TypeName<'_>, used: &[&TypeName<'_>]) {
