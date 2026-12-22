@@ -12,7 +12,7 @@ authors.workspace = true
 parse = ["dep:winnow"]
 
 [dependencies]
-winnow = { version = "0.7", default-features = false, features = [
+winnow = { version = "1.0", default-features = false, features = [
     "alloc",
 ], optional = true }
 zlink-names = { path = "../zlink-names", version = "=0.10.0" }
