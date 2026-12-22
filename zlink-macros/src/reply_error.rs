@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Data, DataEnum, DeriveInput, Error, Fields, FieldsNamed, parse_quote};
+use syn::{Data, DataEnum, DeriveInput, Error, Fields, FieldsNamed, parse_quote, spanned::Spanned};
 
 use crate::{
     naming::{self, RenameAll},
@@ -14,6 +14,8 @@ use crate::{
 /// 2. Generates `serde::Deserialize` via helper enum with adjacently tagged format
 /// 3. Requires `#[zlink(interface = "...")]` to automatically generate qualified error names
 /// 4. Handles unit variants, with or without `parameters`, and named variants with `parameters`
+/// 5. Serializes a variant marked with `#[zlink(varlink_service)]` as the error of the
+///    `org.varlink.service` interface that it holds, and implements `From` for that error
 pub(crate) fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let ast = syn::parse_macro_input!(input as DeriveInput);
 
@@ -25,12 +27,61 @@ pub(crate) fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::
     }
 }
 
+/// Whether an error variant is marked with `#[zlink(varlink_service)]`, as one that holds an error
+/// of the `org.varlink.service` interface, and is sent as that error.
+///
+/// The variant holds nothing else, and has no name on the wire, nor do its fields, to rename.
+pub(crate) fn is_varlink_service_error(variant: &syn::Variant) -> Result<bool, Error> {
+    let mut marked = false;
+    for attr in &variant.attrs {
+        if !attr.path().is_ident("zlink") {
+            continue;
+        }
+
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("varlink_service") {
+                return utils::skip_unknown_meta(&meta);
+            }
+            if meta.input.peek(syn::Token![=]) || meta.input.peek(syn::token::Paren) {
+                return Err(meta.error("`varlink_service` takes no value"));
+            }
+            marked = true;
+
+            Ok(())
+        })?;
+    }
+    if !marked {
+        return Ok(false);
+    }
+
+    let renamed = naming::parse_rename(&variant.attrs)?.is_some()
+        || naming::parse_rename_all(&variant.attrs, naming::Grammar::Field)?.is_some();
+    if renamed {
+        return Err(Error::new_spanned(
+            variant,
+            "a variant marked with `#[zlink(varlink_service)]` is sent as the error that it holds, \
+             so it has nothing to rename",
+        ));
+    }
+
+    match &variant.fields {
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => Ok(true),
+        _ => Err(Error::new_spanned(
+            variant,
+            "a variant marked with `#[zlink(varlink_service)]` holds an error of the \
+             `org.varlink.service` interface, and nothing else: \
+             `Service(zlink::varlink_service::Error<'static>)`",
+        )),
+    }
+}
+
 fn derive_reply_error_impl(input: &DeriveInput) -> Result<TokenStream2, Error> {
     let name = &input.ident;
     let generics = &input.generics;
 
     // Parse the interface from zlink attributes (mandatory).
     let interface = parse_interface_from_attrs(&input.attrs)?;
+    let crate_path = utils::parse_crate_path(&input.attrs)?;
 
     naming::reject_container_rename(
         &input.attrs,
@@ -48,11 +99,15 @@ fn derive_reply_error_impl(input: &DeriveInput) -> Result<TokenStream2, Error> {
         generate_serialize_impl(name, data_enum, generics, &interface, &input.attrs)?;
 
     // For Deserialize, generate a helper enum with serde derives and convert to original.
-    let deserialize_impl = generate_deserialize_with_derive(input, data_enum, &interface)?;
+    let deserialize_impl =
+        generate_deserialize_with_derive(input, data_enum, &interface, &crate_path)?;
+
+    let from_impl = generate_from_varlink_service_error(name, data_enum, generics, &crate_path);
 
     Ok(quote! {
         #serialize_impl
         #deserialize_impl
+        #from_impl
     })
 }
 
@@ -89,8 +144,22 @@ fn parse_interface_from_attrs(attrs: &[syn::Attribute]) -> Result<String, Error>
 }
 
 /// Validate that enum variants are supported by the `ReplyError` derive macro.
+///
+/// A tuple variant of an enum that passes is the one marked with `#[zlink(varlink_service)]`.
 fn validate_enum_variants(data_enum: &DataEnum) -> Result<(), Error> {
+    let mut has_varlink_service = false;
     for variant in &data_enum.variants {
+        if is_varlink_service_error(variant)? {
+            if has_varlink_service {
+                return Err(Error::new_spanned(
+                    variant,
+                    "at most one variant can be marked with `#[zlink(varlink_service)]`",
+                ));
+            }
+            has_varlink_service = true;
+            continue;
+        }
+
         match &variant.fields {
             Fields::Unit | Fields::Named(_) => {
                 // Unit variants and named field variants are fine.
@@ -98,7 +167,9 @@ fn validate_enum_variants(data_enum: &DataEnum) -> Result<(), Error> {
             Fields::Unnamed(_) => {
                 return Err(Error::new_spanned(
                     variant,
-                    "ReplyError derive macro does not support tuple variants",
+                    "ReplyError derive macro does not support tuple variants, except for one that \
+                     holds an error of the `org.varlink.service` interface, marked with \
+                     `#[zlink(varlink_service)]`",
                 ));
             }
         }
@@ -169,13 +240,23 @@ fn generate_serialize_variant_arm(
     rename_all: Option<RenameAll>,
 ) -> Result<TokenStream2, Error> {
     let variant_name = &variant.ident;
+    let fields = match &variant.fields {
+        Fields::Unit => None,
+        Fields::Named(fields) => Some(fields),
+        // The variant marked with `#[zlink(varlink_service)]`, sent as the error that it holds.
+        Fields::Unnamed(_) => {
+            return Ok(quote! {
+                Self::#variant_name(error) => serde::Serialize::serialize(error, serializer),
+            });
+        }
+    };
     let resolved = naming::error_name(&variant.attrs, variant_name, rename_all)?;
     let qualified_name = format!("{interface}.{resolved}");
     let field_rename_all = naming::parse_rename_all(&variant.attrs, naming::Grammar::Field)?;
 
-    match &variant.fields {
+    match fields {
         // Unit variant - serialize as tagged enum with just error field.
-        Fields::Unit => Ok(quote! {
+        None => Ok(quote! {
             Self::#variant_name => {
                 use serde::ser::SerializeMap;
                 let mut map = serializer.serialize_map(Some(1))?;
@@ -183,7 +264,7 @@ fn generate_serialize_variant_arm(
                 map.end()
             }
         }),
-        Fields::Named(fields) => {
+        Some(fields) => {
             // Named fields - serialize as tagged enum with parameters.
             let field_info = FieldInfo::extract(fields, field_rename_all)?;
             let field_count = field_info.names.len();
@@ -238,10 +319,6 @@ fn generate_serialize_variant_arm(
                 }
             })
         }
-        Fields::Unnamed(_) => Err(Error::new_spanned(
-            variant,
-            "ReplyError derive macro does not support tuple variants",
-        )),
     }
 }
 
@@ -250,6 +327,7 @@ fn generate_deserialize_with_derive(
     input: &DeriveInput,
     data_enum: &DataEnum,
     interface: &str,
+    crate_path: &TokenStream2,
 ) -> Result<TokenStream2, Error> {
     let name = &input.ident;
     let generics = &input.generics;
@@ -267,8 +345,6 @@ fn generate_deserialize_with_derive(
         })
         .collect::<Result<Vec<_>, Error>>()?;
 
-    let crate_path = utils::parse_crate_path(&input.attrs)?;
-
     // Clone and modify the enum to add serde attributes.
     let mut modified_enum = data_enum.clone();
 
@@ -276,6 +352,15 @@ fn generate_deserialize_with_derive(
 
     // Now modify the variants.
     for (i, variant) in modified_enum.variants.iter_mut().enumerate() {
+        // The variant marked with `#[zlink(varlink_service)]` isn't deserialized: a client receives
+        // the errors of `org.varlink.service` as `zlink::Error::VarlinkService`. The helper still
+        // needs one in its place, as it can be the only one to use the generics of the enum.
+        if let Fields::Unnamed(fields) = &variant.fields {
+            let ty = &fields.unnamed[0].ty;
+            *variant = parse_quote!(#[serde(skip)] __VarlinkService(#ty));
+            continue;
+        }
+
         let field_info = &variant_field_info[i];
         let resolved = naming::error_name(&variant.attrs, &variant.ident, rename_all)?;
         let qualified_name = format!("{interface}.{resolved}");
@@ -360,10 +445,9 @@ fn generate_deserialize_with_derive(
                             #name::#variant_name { #(#field_names),* }
                     }
                 }
-                Fields::Unnamed(_) => {
-                    // Already validated that tuple variants are not supported.
-                    unreachable!()
-                }
+                Fields::Unnamed(_) => quote! {
+                    __ZlinkDeserHelper::__VarlinkService(error) => #name::#variant_name(error)
+                },
             }
         })
         .collect();
@@ -391,6 +475,40 @@ fn generate_deserialize_with_derive(
                 Ok(match helper {
                     #(#conversion_arms),*
                 })
+            }
+        }
+    })
+}
+
+/// Generate the conversion of an error of the `org.varlink.service` interface into the enum, if it
+/// has a variant marked with `#[zlink(varlink_service)]`.
+///
+/// The compiler checks there that the variant holds such an error, as its type can be an alias.
+fn generate_from_varlink_service_error(
+    name: &syn::Ident,
+    data_enum: &DataEnum,
+    generics: &syn::Generics,
+    crate_path: &TokenStream2,
+) -> Option<TokenStream2> {
+    let (variant_name, fields) =
+        data_enum
+            .variants
+            .iter()
+            .find_map(|variant| match &variant.fields {
+                Fields::Unnamed(fields) => Some((&variant.ident, fields)),
+                _ => None,
+            })?;
+    let ty = &fields.unnamed[0].ty;
+    // Where the compiler reports another type.
+    let error = syn::Ident::new("error", ty.span());
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    Some(quote! {
+        impl #impl_generics ::core::convert::From<#ty> for #name #ty_generics #where_clause {
+            fn from(#error: #ty) -> Self {
+                let error: #crate_path::varlink_service::Error<'_> = #error;
+
+                Self::#variant_name(error)
             }
         }
     })
@@ -430,5 +548,67 @@ impl<'a> FieldInfo<'a> {
             name_strings,
             borrow_flags,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varlink_service_variant_is_checked() {
+        for (variants, message) in [
+            (
+                quote! { Service(Error<'static>) },
+                "does not support tuple variants, except for one",
+            ),
+            (
+                quote! { #[zlink(varlink_service)] Service },
+                "holds an error of the `org.varlink.service` interface, and nothing else",
+            ),
+            (
+                quote! { #[zlink(varlink_service)] Service { error: Error<'static> } },
+                "holds an error of the `org.varlink.service` interface, and nothing else",
+            ),
+            (
+                quote! { #[zlink(varlink_service)] Service(Error<'static>, u32) },
+                "holds an error of the `org.varlink.service` interface, and nothing else",
+            ),
+            (
+                quote! { #[zlink(varlink_service = false)] Service(Error<'static>) },
+                "`varlink_service` takes no value",
+            ),
+            (
+                quote! { #[zlink(varlink_service(Error))] Service(Error<'static>) },
+                "`varlink_service` takes no value",
+            ),
+            (
+                quote! { #[zlink(varlink_service, rename = "Generic")] Service(Error<'static>) },
+                "has nothing to rename",
+            ),
+            (
+                quote! {
+                    #[zlink(varlink_service, rename_all = "camelCase")]
+                    Service(Error<'static>)
+                },
+                "has nothing to rename",
+            ),
+            (
+                quote! {
+                    #[zlink(varlink_service)]
+                    Service(Error<'static>),
+                    #[zlink(varlink_service)]
+                    Other(Error<'static>),
+                },
+                "at most one variant can be marked",
+            ),
+        ] {
+            let input = parse_quote! {
+                #[zlink(interface = "org.example.files")]
+                enum FilesError { #variants }
+            };
+            let error = derive_reply_error_impl(&input).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
     }
 }

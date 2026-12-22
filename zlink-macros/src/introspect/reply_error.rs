@@ -2,7 +2,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DataEnum, DeriveInput, Error, Fields};
 
-use crate::{naming, utils};
+use crate::{naming, reply_error::is_varlink_service_error, utils};
 
 use super::shared;
 
@@ -66,6 +66,11 @@ fn generate_error_definitions(
     let mut error_variants = Vec::new();
 
     for variant in &data_enum.variants {
+        // Its errors are part of the description of `org.varlink.service`, not of this interface.
+        if is_varlink_service_error(variant)? {
+            continue;
+        }
+
         let variant_name = naming::error_name(&variant.attrs, &variant.ident, rename_all)?;
         let variant_name_expr = shared::type_name_expr(&variant_name, crate_path);
         // The variant's own `rename_all` governs its fields, kept separate from the enum-level

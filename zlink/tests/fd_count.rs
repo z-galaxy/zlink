@@ -1,6 +1,7 @@
-//! Test that a method that takes a fixed number of file descriptors, as an array, is called with
-//! exactly as many: a call that comes with more or fewer gets `InvalidParameter`, which names the
-//! parameter that references them, and the file descriptors that it came with are closed.
+//! Test that a call that comes with more or fewer file descriptors than its method expects gets
+//! `InvalidParameter`, which names the parameter that references them, and that the file
+//! descriptors that it came with are closed: a method that takes a fixed number of them, as an
+//! array, is called with exactly as many, and one that takes a `Vec` returns the error itself.
 
 #![cfg(feature = "service")]
 
@@ -12,10 +13,11 @@ use std::{
     },
 };
 
+use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use zlink::{
-    Connection, Server, connection::PeerInfo, introspect, test_utils::fds::peer_closed, unix_utils,
-    varlink_service,
+    Connection, Reply, Server, connection::PeerInfo, introspect, test_utils::fds::peer_closed,
+    unix_utils, varlink_service,
 };
 
 #[cfg(all(feature = "smol", not(feature = "tokio")))]
@@ -31,7 +33,9 @@ type Stream = zlink::zruntime::unix::Stream;
 /// Both kinds of methods, those that the macro calls and those whose bodies it inlines, as it does
 /// those with a `#[zlink(peer_info)]` parameter, name the first parameter that they mark with
 /// `#[zlink(fd_index)]`, as it's named on the wire, which `rename` sets, whether they take an array
-/// or an alias of one. The calls are valid but for the number of file descriptors that they come
+/// or an alias of one. The methods that take a `Vec` return the error through their error type, one
+/// of them as the item of its stream, and the client receives it like any other error of
+/// `org.varlink.service`. The calls are valid but for the number of file descriptors that they come
 /// with. The connection is served on after a refused call.
 #[test_log::test(tokio::test)]
 async fn calls_with_another_number_of_fds_get_invalid_parameter() -> Result<(), Box<dyn Error>> {
@@ -49,6 +53,8 @@ async fn calls_with_another_number_of_fds_get_invalid_parameter() -> Result<(), 
             for (method, parameters, parameter) in [
                 ("Pair", r#"{"first":0,"second":1}"#, "first"),
                 ("PairFrom", r#"{"first":0,"pairedWith":1}"#, "pairedWith"),
+                ("PairList", r#"{"indexes":[0,1]}"#, "indexes"),
+                ("PairStream", r#"{"indexes":[0,1]}"#, "indexes"),
             ] {
                 for count in [0, 1, 3] {
                     let kept = send_call(&client, method, parameters, count)?;
@@ -146,6 +152,26 @@ impl<Sock> Pairs {
             second,
         }
     }
+
+    async fn pair_list(
+        &self,
+        indexes: Vec<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<Paired, PairError> {
+        Paired::with_indexes(&indexes, &fds)
+    }
+
+    #[zlink(more)]
+    async fn pair_stream(
+        &self,
+        _more: bool,
+        indexes: Vec<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> impl stream::Stream<Item = Result<Reply<Paired>, PairError>> + Unpin {
+        let paired = Paired::with_indexes(&indexes, &fds);
+
+        stream::iter([paired.map(|paired| Reply::new(Some(paired)).set_continues(Some(false)))])
+    }
 }
 
 /// The file descriptors of a call to a method that takes two of them.
@@ -158,6 +184,25 @@ struct Paired {
     second: u32,
 }
 
-#[derive(Debug, zlink::ReplyError)]
+impl Paired {
+    /// The reply to a call that comes with a file descriptor for each of the two `indexes`.
+    fn with_indexes(indexes: &[u32], fds: &[OwnedFd]) -> Result<Self, PairError> {
+        if fds.len() != indexes.len() {
+            let parameter = "indexes".into();
+            return Err(varlink_service::Error::InvalidParameter { parameter }.into());
+        }
+
+        Ok(Self {
+            count: fds.len() as u32,
+            first: indexes[0],
+            second: indexes[1],
+        })
+    }
+}
+
+#[derive(Debug, zlink::ReplyError, introspect::ReplyError)]
 #[zlink(interface = "org.example.pairs")]
-enum PairError {}
+enum PairError {
+    #[zlink(varlink_service)]
+    Service(varlink_service::Error<'static>),
+}
