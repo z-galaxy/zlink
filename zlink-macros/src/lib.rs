@@ -1796,12 +1796,44 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// Methods can return `Result<T, E>` with any error type `E` that implements `Serialize`, `Debug`
 /// and `zlink::introspect::ReplyError`. Different methods can use different error types, which the
 /// generated code combines, and the description of the interface lists the errors of all of them.
-/// If several of them define an error of the same name, the description only has the one that comes
-/// first, in the order of the methods. So all of them should give that error the same parameters.
 ///
 /// The errors of a type are sent under the name of the interface that it declares through
 /// `#[zlink(interface = "...")]`, so the description leaves out those of a type that declares
 /// another interface.
+///
+/// The errors of an interface have unique names, so if several types define an error of the same
+/// name, it needs the same parameters in all of them, in the same order. Otherwise, rename it in
+/// one of them, or you'll get a compile error:
+///
+/// ```rust,compile_fail,E0080
+/// use zlink::{ReplyError, interface, introspect};
+///
+/// #[derive(Debug, ReplyError, introspect::ReplyError)]
+/// #[zlink(interface = "org.example.library")]
+/// enum LendError {
+///     NotFound { title: String },
+/// }
+///
+/// #[derive(Debug, ReplyError, introspect::ReplyError)]
+/// #[zlink(interface = "org.example.library")]
+/// enum GiveBackError {
+///     // Without the `title` that `LendError::NotFound` has.
+///     NotFound,
+/// }
+///
+/// struct Library;
+///
+/// #[interface("org.example.library")]
+/// impl Library {
+///     async fn lend(&self, title: String) -> Result<(), LendError> {
+///         Ok(())
+///     }
+///
+///     async fn give_back(&self, title: String) -> Result<(), GiveBackError> {
+///         Ok(())
+///     }
+/// }
+/// ```
 ///
 /// A method can also return the generic errors of the `org.varlink.service` interface, such as
 /// `PermissionDenied`, through a variant of its error type that is marked with

@@ -386,8 +386,8 @@ An `Err` return is sent as a Varlink error reply — for the wire format, see th
 macro unifies them internally, and the description of the interface lists the errors of all of them.
 It leaves out those of a type whose `#[zlink(interface = "...")]` names another interface, since
 they are sent under that name. The errors of an interface have unique names, so if several types
-define an error of the same name, the description keeps the first definition: give that error the
-same parameters in all of them, or rename it in one.
+define an error of the same name, give it the same parameters in the same order in all of them, or
+rename it in one. Anything else is a *compile-time* error.
 
 The `org.varlink.service` interface defines generic errors, which any method can return as well,
 such as `InvalidParameter`, for a parameter that's out of range, or `PermissionDenied`. To return
