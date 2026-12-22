@@ -61,7 +61,7 @@ zocket = { version = "0.2.0", optional = true }
 # The bytes of the record of a hand-over, in base64.
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"], optional = true }
 # The traits through which a connection is handed over to the next instance of a service.
-zoter = { version = "0.2.0", default-features = false, optional = true }
+zoter = { version = "0.3.0", default-features = false, optional = true }
 
 [dev-dependencies]
 doc-comment = "0.3.3"

@@ -107,7 +107,7 @@ required-features = ["proxy", "zruntime"]
 
 # The tests of the hand-over restart services through zoter's fake service manager.
 [target.'cfg(target_os = "linux")'.dev-dependencies.zoter]
-version = "0.2.0"
+version = "0.3.0"
 features = ["testing"]
 
 # And take a connection over on a local zruntime runtime. The examples of the book's chapter on
