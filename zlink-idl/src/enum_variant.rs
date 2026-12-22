@@ -47,7 +47,7 @@ impl<'a> EnumVariant<'a> {
     }
 
     /// Returns the name of the variant.
-    pub fn name(&self) -> &FieldName<'a> {
+    pub const fn name(&self) -> &FieldName<'a> {
         &self.name
     }
 
