@@ -84,7 +84,7 @@ struct PingService(Ping);
 
 struct Ping;
 
-#[zlink::interface(interface = "org.example.ping", types = [Pong])]
+#[zlink::interface(interface = "org.example.ping")]
 impl Ping {
     async fn ping(&self) -> Pong {
         Pong { ok: true }

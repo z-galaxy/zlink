@@ -120,7 +120,7 @@ impl BankAccount {
 }
 
 /// A simple bank account interface for testing.
-#[zlink::interface("org.example.bank", types = [Balance])]
+#[zlink::interface("org.example.bank")]
 impl BankAccount {
     /// Get the current account balance.
     async fn get_balance(&self) -> Balance {

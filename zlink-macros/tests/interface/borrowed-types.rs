@@ -76,7 +76,7 @@ struct CalculatorService(Calculator);
 
 struct Calculator;
 
-#[zlink::interface("org.example.BorrowedCalc", types = [CalculationResult, Greeting])]
+#[zlink::interface("org.example.BorrowedCalc")]
 impl Calculator {
     async fn divide(
         &self,

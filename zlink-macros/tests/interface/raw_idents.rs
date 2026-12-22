@@ -75,7 +75,7 @@ struct ProbeService(Probe);
 
 struct Probe;
 
-#[zlink::interface("org.example.probe", types = [Probed])]
+#[zlink::interface("org.example.probe")]
 impl Probe {
     /// Echo back the raw-named parameter.
     async fn r#type(&mut self, r#type: String) -> Result<Probed, ProbeError> {

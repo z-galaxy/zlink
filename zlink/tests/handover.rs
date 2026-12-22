@@ -797,7 +797,7 @@ impl Counter {
     }
 }
 
-#[zlink::interface(interface = "org.example.counter", types = [Text])]
+#[zlink::interface(interface = "org.example.counter")]
 impl Counter {
     async fn count(&self) -> Count {
         let count = self.count.get() + 1;
@@ -998,7 +998,7 @@ impl Drop for Session {
     }
 }
 
-#[zlink::interface(interface = "org.example.session", types = [Calls])]
+#[zlink::interface(interface = "org.example.session")]
 impl Session {
     async fn count(&mut self) -> Calls {
         self.calls += 1;

@@ -222,10 +222,7 @@ mod server {
     #[derive(Default)]
     struct MockMachinedInterface;
 
-    #[zlink::interface(
-        interface = "io.systemd.Machine",
-        types = [AcquireMetadata, MachineOpenMode, ProcessId, Timestamp, Address]
-    )]
+    #[zlink::interface(interface = "io.systemd.Machine")]
     impl<Sock> MockMachinedInterface
     where
         Sock::ReadHalf: FetchPeerCredentials,

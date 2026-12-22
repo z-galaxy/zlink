@@ -89,7 +89,7 @@ struct LauncherService(Launcher);
 
 struct Launcher;
 
-#[zlink::interface("org.example.launcher", types = [Launched])]
+#[zlink::interface("org.example.launcher")]
 impl<Sock> Launcher {
     /// Uninstall a launcher, ignoring the options.
     async fn uninstall(
