@@ -221,17 +221,6 @@ where
         }
     }
 
-    /// Release sent FDs that the read half has confirmed receiving via `recvmsg`.
-    /// See `WriteConnection::held_fds` for details on the macOS kernel issue.
-    #[cfg(all(feature = "std", target_os = "macos"))]
-    fn drain_held_fds(&mut self) {
-        let to_drain = self.read.fd_recvs;
-        for _ in 0..to_drain {
-            self.write.held_fds.pop_front();
-        }
-        self.read.fd_recvs -= to_drain;
-    }
-
     /// The unique identifier of the connection.
     pub fn id(&self) -> usize {
         assert_eq!(self.read.id(), self.write.id());
@@ -300,6 +289,10 @@ where
         ReplyParams: Deserialize<'r> + Debug,
         ReplyError: Deserialize<'r> + Debug,
     {
+        // Whether the next reply is to this call, as the calls before it have all of theirs.
+        #[cfg(all(feature = "std", target_os = "macos"))]
+        let in_step = self.write.num_calls == self.read.num_answered_calls;
+
         #[cfg(feature = "std")]
         self.send_call(call, fds).await?;
         #[cfg(not(feature = "std"))]
@@ -313,13 +306,30 @@ where
             return Ok(reply);
         }
 
-        self.read
+        let reply = self
+            .read
             .receive_reply_to(
                 call.more(),
                 #[cfg(feature = "std")]
                 ExpectedFds::of(call),
             )
-            .await
+            .await;
+        // Any reply to this call, even an error or one that can't be deserialized, tells that the
+        // service has received the call, and so all of the sockets sent.
+        #[cfg(all(feature = "std", target_os = "macos"))]
+        if in_step
+            && matches!(
+                reply,
+                Ok(_)
+                    | Err(crate::Error::VarlinkService(_)
+                        | crate::Error::UnknownErrorReply(_)
+                        | crate::Error::Json(_))
+            )
+        {
+            self.write.held_sockets.clear();
+        }
+
+        reply
     }
 
     /// Receive a method call over the socket.
@@ -360,8 +370,6 @@ where
         ReplyParams: Serialize + Debug,
     {
         self.read.fail_if_broken()?;
-        #[cfg(all(feature = "std", target_os = "macos"))]
-        self.drain_held_fds();
         #[cfg(feature = "std")]
         {
             self.write.send_reply(reply, fds).await
@@ -389,8 +397,6 @@ where
         ReplyError: Serialize + Debug,
     {
         self.read.fail_if_broken()?;
-        #[cfg(all(feature = "std", target_os = "macos"))]
-        self.drain_held_fds();
         #[cfg(feature = "std")]
         {
             self.write.send_error(error, fds).await
@@ -855,8 +861,6 @@ where
             self.id(),
             crate::log::debug2format(value)
         );
-        #[cfg(all(feature = "std", target_os = "macos"))]
-        self.drain_held_fds();
         #[cfg(feature = "std")]
         {
             self.write.enqueue(value, fds)

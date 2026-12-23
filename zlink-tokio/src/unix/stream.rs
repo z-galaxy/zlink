@@ -250,14 +250,9 @@ mod tests {
         assert!(Stream::join(read, write).is_err());
     }
 
-    /// Verify that FD passing works when sender and receiver use **separate** connections (as in
-    /// cross-process communication). On macOS, same-connection FD passing requires a workaround
-    /// (see `WriteConnection::held_fds`), but separate connections should work without it because
-    /// FD number reuse between `sendmsg` and `recvmsg` cannot happen across different FD tables.
-    ///
-    /// This test intentionally uses split halves (`WriteConnection::send_reply`) rather than
-    /// `Connection::send_reply`, so the `drain_held_fds` workaround is never invoked. This
-    /// proves the workaround is not needed for cross-connection FD passing.
+    /// Sockets arrive along with what they have to read, even if the sender closes its own copies
+    /// before the receiver has them. On macOS, that takes the connection to keep these open for
+    /// longer (see `WriteConnection::held_sockets`).
     #[tokio::test]
     async fn fd_passing_across_separate_connections() {
         let (std_a, std_b) = StdUnixStream::pair().unwrap();

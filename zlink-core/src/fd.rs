@@ -37,10 +37,16 @@ use std::{
 /// written. Duplicating a borrowed file descriptor, or sharing one, keeps it open for as long as it
 /// takes.
 ///
+/// On macOS, a connection keeps the sockets that it sent open for longer, as the system could shut
+/// them down on their way to the peer otherwise. [`Connection::call_method`] closes them when it
+/// gets a reply to its call, unless an earlier call still has a reply to come. Those that it never
+/// closes stay open until the connection is dropped.
+///
 /// See [file descriptor passing](crate::connection#file-descriptor-passing) for how the file
 /// descriptors go along with a message, and how the peers agree on what they are.
 ///
 /// [`Connection::send_call`]: crate::Connection::send_call
+/// [`Connection::call_method`]: crate::Connection::call_method
 /// [`TcpStream`]: std::net::TcpStream
 /// [`Chain::append`]: crate::connection::Chain::append
 /// [`proxy`]: macro@crate::proxy

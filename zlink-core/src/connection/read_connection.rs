@@ -64,10 +64,6 @@ pub struct ReadConnection<Read: ReadHalf> {
     // File descriptors received along with data in `buffer` that haven't been returned yet.
     #[cfg(feature = "std")]
     pending_fds: VecDeque<PendingFds>,
-    // Number of `recvmsg` calls that returned FDs. Used by `Connection` to drain
-    // `WriteConnection::held_fds` on macOS. See that field's comment for details.
-    #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) fd_recvs: usize,
     #[cfg(all(feature = "std", target_os = "linux"))]
     received_credentials: Option<std::sync::Arc<PassedCredentials>>,
     // Whether the messages received come with the file descriptors that the peer sent with them.
@@ -75,6 +71,10 @@ pub struct ReadConnection<Read: ReadHalf> {
     receive_fds: bool,
     // Whether a message that broke the protocol was received, after which none is.
     broken: bool,
+    // The number of calls whose last reply was received. If that's all of
+    // `WriteConnection::num_calls`, the next reply is the one to the next call.
+    #[cfg(all(feature = "std", target_os = "macos"))]
+    pub(super) num_answered_calls: usize,
 }
 
 impl<Read: ReadHalf> ReadConnection<Read> {
@@ -89,13 +89,13 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             buffer: alloc::vec![0; BUFFER_SIZE],
             #[cfg(feature = "std")]
             pending_fds: VecDeque::new(),
-            #[cfg(all(feature = "std", target_os = "macos"))]
-            fd_recvs: 0,
             #[cfg(all(feature = "std", target_os = "linux"))]
             received_credentials: None,
             #[cfg(feature = "std")]
             receive_fds: false,
             broken: false,
+            #[cfg(all(feature = "std", target_os = "macos"))]
+            num_answered_calls: 0,
         }
     }
 
@@ -218,20 +218,20 @@ impl<Read: ReadHalf> ReadConnection<Read> {
 
         // An error reply ends its call whether it says that it continues or not, so only the others
         // are checked.
-        let check_continues = |continues| match continues {
+        let ends_call = |continues| match continues {
             Some(true) if !more => Err(Fault::Protocol(crate::Error::ProtocolViolation)),
-            _ => Ok(()),
+            _ => Ok(continues != Some(true)),
         };
 
         self.read_message(
             #[cfg(feature = "std")]
             fds,
-            |reply: serde_json::Result<Received<ReplyParams>>, json| {
+            |reply: serde_json::Result<Received<ReplyParams>>, json, is_last_reply| {
                 let error = match reply {
                     Ok(reply) => match reply.error {
                         Some(error) => error,
                         None => {
-                            check_continues(reply.continues)?;
+                            *is_last_reply = ends_call(reply.continues)?;
                             let reply = Reply::new(reply.parameters).set_continues(reply.continues);
 
                             return Ok(Ok(reply));
@@ -243,7 +243,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                         }) => error,
                         // The parameters aren't of the type they're received as.
                         Ok(Received { continues, .. }) => {
-                            check_continues(continues)?;
+                            *is_last_reply = ends_call(continues)?;
 
                             return Err(Fault::Message(e.into()));
                         }
@@ -251,6 +251,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                         Err(_) => return Err(Fault::Protocol(e.into())),
                     },
                 };
+                *is_last_reply = true;
 
                 match serde_json::from_str(json) {
                     // Varlink service interface error need to be returned as the top-level error.
@@ -292,7 +293,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.read_message(
             #[cfg(feature = "std")]
             ExpectedFds::NONE,
-            |call, json| match call {
+            |call, json, _| match call {
                 Ok(call) => Ok(call),
                 // A malformed call, as it isn't even one of any method and parameters, so `e` tells
                 // what's wrong with it.
@@ -317,7 +318,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.read_message(
             #[cfg(feature = "std")]
             ExpectedFds::NONE,
-            |call, json| Ok(Incoming::new(call, json)?),
+            |call, json, _| Ok(Incoming::new(call, json)?),
         )
         .await
     }
@@ -350,14 +351,15 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     // Receives the next message, reading from the socket first if no complete one is buffered.
     //
     // `f` is passed the result of deserializing the message as `M`, along with the message to
-    // deserialize it again as needed, e.g. as another type when it isn't an `M`. The connection
-    // receives nothing after a message that isn't valid UTF-8, or that `f` finds to break the
-    // protocol. The message comes with its file descriptors if the connection receives them or
-    // `expected` has it expect them, and without them otherwise, which are closed then.
+    // deserialize it again as needed, e.g. as another type when it isn't an `M`, and a flag to set
+    // if it's the last reply to a call, for `num_answered_calls`. The connection receives nothing
+    // after a message that isn't valid UTF-8, or that `f` finds to break the protocol. The message
+    // comes with its file descriptors if the connection receives them or `expected` has it expect
+    // them, and without them otherwise, which are closed then.
     async fn read_message<'m, M, T>(
         &'m mut self,
         #[cfg(feature = "std")] expected: ExpectedFds,
-        f: impl FnOnce(serde_json::Result<M>, &'m str) -> core::result::Result<T, Fault>,
+        f: impl FnOnce(serde_json::Result<M>, &'m str, &mut bool) -> core::result::Result<T, Fault>,
     ) -> Result<RecvResult<T>>
     where
         M: Deserialize<'m> + Debug,
@@ -406,7 +408,13 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         };
         trace!("connection {}: received a message: {}", self.id, json);
 
-        let msg = match f(serde_json::from_str(json), json) {
+        let mut is_last_reply = false;
+        let msg = f(serde_json::from_str(json), json, &mut is_last_reply);
+        #[cfg(all(feature = "std", target_os = "macos"))]
+        if is_last_reply {
+            self.num_answered_calls += 1;
+        }
+        let msg = match msg {
             Ok(msg) => msg,
             Err(Fault::Message(e)) => return Err(e),
             Err(Fault::Protocol(e)) => {
@@ -520,11 +528,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     pos,
                     fds: result.into_fds(),
                 });
-                // Track receipt so `Connection` can drain `WriteConnection::held_fds`.
-                #[cfg(target_os = "macos")]
-                {
-                    self.fd_recvs += 1;
-                }
             }
 
             // The last NUL byte read terminates the last message read completely, if any.

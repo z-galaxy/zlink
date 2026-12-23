@@ -283,6 +283,131 @@ async fn call_method_returns_an_empty_reply_to_a_oneway_call() {
     assert_eq!(reply.unwrap().parameters(), Some(&Sum { sum: 100 }));
 }
 
+#[tokio::test]
+async fn sent_sockets_are_closed_once_a_reply_tells_that_the_peer_has_them() {
+    use crate::Call;
+    use alloc::sync::Arc;
+    use futures_util::StreamExt;
+    use std::os::unix::net::UnixStream;
+
+    let call = Call::new(Add { a: 1, b: 2 });
+    let more = Call::new(Add { a: 1, b: 2 }).set_more(true);
+    let oneway = Call::new(Add { a: 1, b: 2 }).set_oneway(true);
+    let conflicting = Call::new(Add { a: 1, b: 2 })
+        .set_more(true)
+        .set_upgrade(true);
+
+    for reply in [
+        r#"{"parameters":{"sum":3}}"#,
+        r#"{"parameters":{"sum":3},"continues":false}"#,
+        r#"{"parameters":{"sum":"three"}}"#,
+        r#"{"error":"org.example.Overflow","continues":true}"#,
+        r#"{"error":"org.varlink.service.PermissionDenied"}"#,
+        r#"{"error":"org.example.Unknown"}"#,
+    ] {
+        let mut conn = Connection::new(MockSocket::with_responses(&[reply; 5]));
+
+        // The conflicting call isn't sent, and the others get their last replies here, so each
+        // reply below is to the call before it.
+        conn.send_call(&conflicting, []).await.unwrap_err();
+        conn.send_call(&call, []).await.unwrap();
+        let _ = conn.receive_reply::<Sum, AddError>().await;
+        conn.send_call(&call, []).await.unwrap();
+        let _ = conn.read_mut().receive_reply::<Sum, AddError>().await;
+        let chain = conn.chain_call(&more, []).unwrap();
+        let replies = chain.send::<Sum, AddError>().await.unwrap();
+        assert_eq!(replies.count().await, 1);
+
+        let socket = Arc::new(UnixStream::pair().unwrap().0);
+        for call in [&more, &call] {
+            conn.send_call(&oneway, [Arc::clone(&socket).into()])
+                .await
+                .unwrap();
+            let _ = conn
+                .call_method::<_, Sum, AddError>(call, [Arc::clone(&socket).into()])
+                .await;
+            assert_eq!(Arc::strong_count(&socket), 1, "{reply}");
+        }
+    }
+
+    // The first of several replies to a call tells that too.
+    let reply = r#"{"parameters":{"sum":3},"continues":true}"#;
+    let mut conn = Connection::new(MockSocket::with_responses(&[reply]));
+    let socket = Arc::new(UnixStream::pair().unwrap().0);
+    conn.call_method::<_, Sum, AddError>(&more, [Arc::clone(&socket).into()])
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(Arc::strong_count(&socket), 1);
+}
+
+/// The system can shut a socket down that is on its way, and open nowhere, on macOS only.
+#[tokio::test]
+async fn sent_sockets_stay_open_on_their_way_on_macos() {
+    use crate::Call;
+    use alloc::sync::Arc;
+    use core::pin::pin;
+    use futures_util::StreamExt;
+    use std::os::unix::net::UnixStream;
+
+    let on_its_way = if cfg!(target_os = "macos") { 2 } else { 1 };
+    let call = Call::new(Add { a: 1, b: 2 });
+    let more = Call::new(Add { a: 1, b: 2 }).set_more(true);
+    let last_reply = r#"{"parameters":{"sum":3}}"#;
+    let reply = r#"{"parameters":{"sum":3},"continues":true}"#;
+
+    // No reply comes.
+    let socket = Arc::new(UnixStream::pair().unwrap().0);
+    let mut conn = Connection::new(MockSocket::with_responses(&[]));
+    conn.call_method::<_, Sum, AddError>(&call, [Arc::clone(&socket).into()])
+        .await
+        .unwrap_err();
+    assert_eq!(Arc::strong_count(&socket), on_its_way);
+
+    // The reply is to an earlier call, as after a `call_method` that was cancelled, be it before or
+    // after its call was written.
+    for written in [false, true] {
+        let socket = Arc::new(UnixStream::pair().unwrap().0);
+        let mut conn = Connection::new(MockSocket::with_responses(&[last_reply]));
+        if written {
+            conn.send_call(&call, []).await.unwrap();
+        } else {
+            conn.enqueue_call(&call).unwrap();
+        }
+        conn.call_method::<_, Sum, AddError>(&call, [Arc::clone(&socket).into()])
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(Arc::strong_count(&socket), on_its_way);
+    }
+
+    // The reply is a further one to an earlier call, be it one of `call_method` or one whose stream
+    // of replies was dropped.
+    for stream in [false, true] {
+        let socket = Arc::new(UnixStream::pair().unwrap().0);
+        let mut conn = Connection::new(MockSocket::with_responses(&[reply, last_reply]));
+        if stream {
+            let chain = conn.chain_call(&more, []).unwrap();
+            let mut replies = pin!(chain.send::<Sum, AddError>().await.unwrap());
+            replies.next().await.unwrap().unwrap().0.unwrap();
+        } else {
+            conn.call_method::<_, Sum, AddError>(&more, [])
+                .await
+                .unwrap()
+                .0
+                .unwrap();
+        }
+        conn.call_method::<_, Sum, AddError>(&call, [Arc::clone(&socket).into()])
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(Arc::strong_count(&socket), on_its_way);
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 struct Add {
     a: u32,

@@ -403,8 +403,7 @@ async fn owned_fds_are_sent_as_is() {
 /// of it once it's written.
 #[tokio::test]
 async fn shared_fd_is_sent_as_is() {
-    let (r_fd, _w_fd) = UnixStream::pair().unwrap();
-    let shared = Arc::new(r_fd);
+    let shared = Arc::new(File::open("/dev/null").unwrap());
     let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
     let call = Call::new(TestMethod::Test { value: 42 });
 
@@ -417,8 +416,6 @@ async fn shared_fd_is_sent_as_is() {
         write_conn.write_half().raw_fds_written(),
         [[shared.as_raw_fd()]]
     );
-    // On macOS, the connection keeps the file descriptors that it sent until it receives a message.
-    #[cfg(not(target_os = "macos"))]
     assert_eq!(Arc::strong_count(&shared), 1);
 }
 
