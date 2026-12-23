@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Data, DataEnum, DeriveInput, Error, Fields};
+use syn::{Data, DataEnum, DeriveInput, Error, Fields, Type, parse_quote};
 
 use crate::{
     naming,
@@ -44,7 +44,9 @@ fn derive_reply_error_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
 
     let expanded = match &input.data {
         Data::Enum(data_enum) => {
-            let error_variants = generate_error_definitions(data_enum, &crate_path, rename_all)?;
+            let self_type = parse_quote! { #name #ty_generics };
+            let error_variants =
+                generate_error_definitions(data_enum, &self_type, &crate_path, rename_all)?;
 
             quote! {
                 impl #impl_generics #crate_path::introspect::ReplyError for #name #ty_generics #where_clause {
@@ -75,6 +77,7 @@ fn derive_reply_error_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
 
 fn generate_error_definitions(
     data_enum: &DataEnum,
+    self_type: &Type,
     crate_path: &TokenStream2,
     rename_all: Option<naming::RenameAll>,
 ) -> Result<Vec<TokenStream2>, Error> {
@@ -122,6 +125,7 @@ fn generate_error_definitions(
 
                 let (field_statics, field_refs_init) = shared::generate_field_definitions(
                     &Fields::Named(fields.clone()),
+                    self_type,
                     crate_path,
                     Some(&variant.ident),
                     field_rename_all,
@@ -150,7 +154,7 @@ fn generate_error_definitions(
                 }
 
                 let field_type =
-                    utils::remove_lifetimes_from_type(&fields.unnamed.first().unwrap().ty);
+                    utils::standalone_type(&fields.unnamed.first().unwrap().ty, self_type);
                 let comments = utils::extract_doc_comments(&variant.attrs);
                 let comment_objects = shared::generate_comment_objects(&comments, crate_path);
                 let error_variant = quote! {

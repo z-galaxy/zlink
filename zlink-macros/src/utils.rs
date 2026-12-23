@@ -155,21 +155,25 @@ pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
     comments
 }
 
-/// Recursively removes all lifetimes from a type.
+/// The type of a field of `self_type`, in a form that's also valid outside of the declaration of
+/// `self_type`: with all lifetimes elided, and with `self_type` in place of `Self`.
 #[cfg(feature = "introspection")]
-pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
+pub(crate) fn standalone_type(ty: &Type, self_type: &Type) -> Type {
     match ty {
         Type::Reference(type_ref) => Type::Reference(syn::TypeReference {
             attrs: type_ref.attrs.clone(),
             and_token: type_ref.and_token,
             lifetime: None,
             mutability: type_ref.mutability,
-            elem: Box::new(remove_lifetimes_from_type(&type_ref.elem)),
+            elem: Box::new(standalone_type(&type_ref.elem, self_type)),
         }),
+        Type::Path(type_path) if type_path.path.is_ident("Self") => {
+            standalone_type(self_type, self_type)
+        }
         Type::Path(type_path) => {
             let mut new_type_path = type_path.clone();
             if let Some(ref mut qself) = new_type_path.qself {
-                *qself.ty = remove_lifetimes_from_type(&qself.ty);
+                *qself.ty = standalone_type(&qself.ty, self_type);
             }
             for segment in &mut new_type_path.path.segments {
                 match &mut segment.arguments {
@@ -179,9 +183,9 @@ pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
                         for arg in args.args.iter() {
                             match arg {
                                 GenericArgument::Type(ty) => {
-                                    new_args.push(GenericArgument::Type(
-                                        remove_lifetimes_from_type(ty),
-                                    ));
+                                    new_args.push(GenericArgument::Type(standalone_type(
+                                        ty, self_type,
+                                    )));
                                 }
                                 GenericArgument::Lifetime(_) => {
                                     // Replace with elided lifetime '_
@@ -199,10 +203,10 @@ pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
                     }
                     PathArguments::Parenthesized(args) => {
                         for input in &mut args.inputs {
-                            input.ty = remove_lifetimes_from_type(&input.ty);
+                            input.ty = standalone_type(&input.ty, self_type);
                         }
                         if let syn::ReturnType::Type(_, ref mut output) = args.output {
-                            **output = remove_lifetimes_from_type(output);
+                            **output = standalone_type(output, self_type);
                         }
                     }
                     PathArguments::None => {}
@@ -213,33 +217,33 @@ pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
         Type::Tuple(type_tuple) => {
             let mut new_type_tuple = type_tuple.clone();
             for elem in &mut new_type_tuple.elems {
-                *elem = remove_lifetimes_from_type(elem);
+                *elem = standalone_type(elem, self_type);
             }
             Type::Tuple(new_type_tuple)
         }
         Type::Array(type_array) => {
             let mut new_type_array = type_array.clone();
-            *new_type_array.elem = remove_lifetimes_from_type(&type_array.elem);
+            *new_type_array.elem = standalone_type(&type_array.elem, self_type);
             Type::Array(new_type_array)
         }
         Type::Slice(type_slice) => {
             let mut new_type_slice = type_slice.clone();
-            *new_type_slice.elem = remove_lifetimes_from_type(&type_slice.elem);
+            *new_type_slice.elem = standalone_type(&type_slice.elem, self_type);
             Type::Slice(new_type_slice)
         }
         Type::Ptr(type_ptr) => {
             let mut new_type_ptr = type_ptr.clone();
-            *new_type_ptr.elem = remove_lifetimes_from_type(&type_ptr.elem);
+            *new_type_ptr.elem = standalone_type(&type_ptr.elem, self_type);
             Type::Ptr(new_type_ptr)
         }
         Type::Group(type_group) => {
             let mut new_type_group = type_group.clone();
-            *new_type_group.elem = remove_lifetimes_from_type(&type_group.elem);
+            *new_type_group.elem = standalone_type(&type_group.elem, self_type);
             Type::Group(new_type_group)
         }
         Type::Paren(type_paren) => {
             let mut new_type_paren = type_paren.clone();
-            *new_type_paren.elem = remove_lifetimes_from_type(&type_paren.elem);
+            *new_type_paren.elem = standalone_type(&type_paren.elem, self_type);
             Type::Paren(new_type_paren)
         }
         // For types that don't contain other types or lifetimes, return as-is

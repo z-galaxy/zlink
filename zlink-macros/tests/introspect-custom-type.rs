@@ -224,8 +224,8 @@ fn type_leads_to_the_definition() {
 fn type_can_use_itself() {
     let folder = Folder::CUSTOM_TYPE.as_object().unwrap();
     let field_types: Vec<_> = folder.fields().map(|field| field.ty()).collect();
-    let [folders, files, links] = field_types[..] else {
-        panic!("Expected 3 fields for Folder");
+    let [folders, files, links, parent] = field_types[..] else {
+        panic!("Expected 4 fields for Folder");
     };
 
     let nested = folders.as_array().unwrap().as_custom().unwrap();
@@ -237,6 +237,12 @@ fn type_can_use_itself() {
     assert_eq!(file.fields().next().unwrap().ty(), Folder::TYPE);
     let link = links.as_array().unwrap().as_object().unwrap();
     assert_eq!(link.iter().next().unwrap().ty(), Folder::TYPE);
+
+    // As `Self`, with a lifetime too.
+    assert_eq!(parent.as_optional().unwrap().inner(), Folder::TYPE);
+    let comment = Comment::CUSTOM_TYPE.as_object().unwrap();
+    let replies = comment.fields().last().unwrap().ty();
+    assert_eq!(replies.as_array().unwrap().inner(), Comment::TYPE);
 }
 
 #[test]
@@ -322,6 +328,14 @@ struct Folder {
     folders: Vec<Folder>,
     files: Vec<File>,
     links: Vec<Link>,
+    parent: Option<Box<Self>>,
+}
+
+#[derive(CustomType)]
+#[allow(unused)]
+struct Comment<'a> {
+    text: &'a str,
+    replies: Vec<Self>,
 }
 
 #[derive(CustomType)]

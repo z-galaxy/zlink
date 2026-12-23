@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Data, DataEnum, DeriveInput, Error, Fields};
+use syn::{Data, DataEnum, DeriveInput, Error, Fields, Type, parse_quote};
 
 use crate::{
     naming::{self, RenameAll},
@@ -59,8 +59,9 @@ fn derive_custom_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
     let custom_type = match &input.data {
         Data::Struct(data_struct) => {
             let fields = &data_struct.fields;
+            let self_type = parse_quote! { #name #ty_generics };
             let (field_statics, field_refs_init) =
-                generate_field_definitions(fields, &crate_path, rename_all)?;
+                generate_field_definitions(fields, &self_type, &crate_path, rename_all)?;
 
             quote!({
                 #(#field_statics)*
@@ -119,10 +120,11 @@ fn derive_custom_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
 
 fn generate_field_definitions(
     fields: &Fields,
+    self_type: &Type,
     crate_path: &TokenStream2,
     rename_all: Option<RenameAll>,
 ) -> Result<(Vec<TokenStream2>, TokenStream2), Error> {
-    shared::generate_field_definitions(fields, crate_path, None, rename_all)
+    shared::generate_field_definitions(fields, self_type, crate_path, None, rename_all)
 }
 
 fn generate_enum_variant_definitions(
