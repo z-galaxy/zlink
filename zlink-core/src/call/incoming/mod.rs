@@ -291,7 +291,8 @@ impl<'de> MapAccess<'de> for ParametersDeserializer<'de> {
         let Some((name, value)) = self.parameters.next() else {
             return Ok(None);
         };
-        let key = deserialize_str(&name, seed)?;
+        // As from the call itself, the method type can take the name in a newtype.
+        let key = deserialize_str(&name, MethodName(seed))?;
         self.value = Some((name, value));
 
         Ok(Some(key))
