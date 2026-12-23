@@ -130,6 +130,7 @@ use crate::{
 use alloc::vec;
 pub use chain::Chain;
 use core::{fmt::Debug, sync::atomic::AtomicUsize};
+use futures_util::future::try_join;
 #[cfg(feature = "std")]
 use socket::FetchPeerCredentials;
 pub use write_connection::WriteConnection;
@@ -271,12 +272,28 @@ where
     /// This is a convenience method that combines [`Connection::send_call`] and
     /// [`Connection::receive_reply`]. Unlike the latter, it knows whether the reply may continue,
     /// which only one to a call that set `more` may (see [`Call::more`]). Any other reply that
-    /// continues breaks the Varlink protocol, as the replies after it would be taken for those to
-    /// the next calls: the call fails with [`Error::ProtocolViolation`] then, and the connection
-    /// receives nothing after it (see [`ReadConnection`]).
+    /// continues breaks the Varlink protocol: the call fails with [`Error::ProtocolViolation`]
+    /// then, and the connection receives nothing after it (see [`ReadConnection`]).
     ///
-    /// A `oneway` call gets no reply (see [`Call::oneway`]), so this returns an empty one once the
-    /// call is sent.
+    /// The reply is to this call, rather than to an earlier one. A service answers the calls on a
+    /// connection in order, so the replies to earlier calls that weren't received come first, such
+    /// as the one to a call whose future was dropped before it completed, e.g. by a timeout, or the
+    /// rest of those to a call that set `more`. This waits for them, and discards them, before it
+    /// sends the call. If you don't want to wait for them, drop the connection, and call the method
+    /// on a new one. The earlier calls can still take effect then.
+    ///
+    /// A `oneway` call gets no reply (see [`Call::oneway`]), so this waits for none, and returns an
+    /// empty one once the call is sent.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the future is dropped while it waits for the replies to earlier calls, the call isn't
+    /// made. If it's dropped later, the service can still handle the call, as Varlink has no way to
+    /// cancel one, and the reply is discarded before the one to a later call. The connection can be
+    /// used either way, except after two kinds of calls, where it has to be dropped as well. If the
+    /// call set `more`, and its replies have no end, a later call would wait for good. If it asked
+    /// for an upgrade (see [`Call::upgrade`]), a service that accepted that takes the next call for
+    /// data of the other protocol.
     ///
     /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn call_method<'r, Method, ReplyParams, ReplyError>(
@@ -289,9 +306,14 @@ where
         ReplyParams: Deserialize<'r> + Debug,
         ReplyError: Deserialize<'r> + Debug,
     {
-        // Whether the next reply is to this call, as the calls before it have all of theirs.
-        #[cfg(all(feature = "std", target_os = "macos"))]
-        let in_step = self.write.num_calls == self.read.num_answered_calls;
+        // The service only gets to this call after the earlier ones, so the call can as well wait
+        // for their replies here. That way, a client that tries again after each timeout doesn't
+        // pile calls up in a busy service, and a large call doesn't get stuck behind a large reply:
+        // a service such as `Server` reads no call until it has written the reply, which the client
+        // has to read for that.
+        if !call.oneway() {
+            self.discard_replies().await?;
+        }
 
         #[cfg(feature = "std")]
         self.send_call(call, fds).await?;
@@ -317,15 +339,13 @@ where
         // Any reply to this call, even an error or one that can't be deserialized, tells that the
         // service has received the call, and so all of the sockets sent.
         #[cfg(all(feature = "std", target_os = "macos"))]
-        if in_step
-            && matches!(
-                reply,
-                Ok(_)
-                    | Err(crate::Error::VarlinkService(_)
-                        | crate::Error::UnknownErrorReply(_)
-                        | crate::Error::Json(_))
-            )
-        {
+        if matches!(
+            reply,
+            Ok(_)
+                | Err(crate::Error::VarlinkService(_)
+                    | crate::Error::UnknownErrorReply(_)
+                    | crate::Error::Json(_))
+        ) {
             self.write.held_sockets.clear();
         }
 
@@ -868,6 +888,26 @@ where
         {
             self.write.enqueue(value)
         }
+    }
+
+    // Receives the replies to the calls made so far that weren't received yet, and discards them.
+    async fn discard_replies(&mut self) -> Result<()> {
+        let calls = self.write.calls;
+        if calls.more(self.read.num_answered_calls).is_none() {
+            return Ok(());
+        }
+
+        self.read.fail_if_broken()?;
+        // Some of the calls can still be queued. The replies are read while these are written, as a
+        // service may read no more of them until it has written its replies.
+        let discarded = self.read.discard_replies(
+            calls,
+            #[cfg(feature = "std")]
+            ExpectedFds::NONE,
+        );
+        try_join(self.write.flush(), discarded).await?;
+
+        Ok(())
     }
 }
 

@@ -5,9 +5,10 @@
 //! file descriptors. It runs on whichever runtime the features enable, tokio first, as the other
 //! tests do. The calls read but not received go over with the credentials that came with them, a
 //! reply that the first instance interrupted as it stopped is finished by the next one, and a
-//! connection on a local zruntime runtime goes on on one too. The servers hand their connections
-//! over themselves, along with the state of their services, and of what makes those of a
-//! `MultiServer`, which the next instance resumes from, and close the connections whose state it
+//! connection on a local zruntime runtime goes on on one too. The connection of a client goes over
+//! as well, along with the calls that still have replies to come. The servers hand their
+//! connections over themselves, along with the state of their services, and of what makes those of
+//! a `MultiServer`, which the next instance resumes from, and close the connections whose state it
 //! can't read.
 
 #![cfg(all(feature = "handover", feature = "service", target_os = "linux"))]
@@ -23,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 use zlink::{
@@ -145,6 +147,88 @@ async fn credentials_of_calls_read_but_not_received_go_over() {
     server.receive_call::<Methods>().await.unwrap();
     let creds = server.read().received_credentials().unwrap();
     assert_eq!((creds.process_id(), creds.unix_user_id()), sender);
+}
+
+/// The calls that a client made go over with its connection: the replies to them that are still to
+/// come can be received after the hand-over, or are discarded otherwise, and the calls made after
+/// it get their own.
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn calls_with_replies_to_come_go_over() {
+    // The first call sets `more` and gets two replies, and each call after it gets one.
+    let replies: String = (1..=9)
+        .map(|count| {
+            let continues = count == 1;
+
+            format!("{{\"parameters\":{{\"count\":{count}}},\"continues\":{continues}}}\0")
+        })
+        .collect();
+    let more = Call::new(Methods::Count).set_more(true);
+    let call = Call::new(Methods::Count);
+
+    // Of the four replies to the first three calls, some are received before the hand-over, some
+    // after it, and the rest not at all.
+    for num_received in 0..=4 {
+        for num_before in 0..=num_received {
+            let (mut service, client_end) = StdUnixStream::pair().unwrap();
+            service.write_all(replies.as_bytes()).unwrap();
+            let mut client = Connection::new(Stream::try_from(client_end).unwrap());
+            for earlier in [&more, &call, &call] {
+                client.send_call(earlier, []).await.unwrap();
+            }
+            for count in 1..=num_before {
+                assert_eq!(received_count(&mut client).await, count);
+            }
+
+            let (record, fds) = saved(&client.hand_over().unwrap());
+            let handover = Handover::restore(&record, fds).unwrap();
+            let mut client = Connection::<Stream>::take_over(handover).unwrap();
+            for count in num_before + 1..=num_received {
+                assert_eq!(received_count(&mut client).await, count);
+            }
+
+            client.send_call(&call, []).await.unwrap();
+            let reply = client.call_method::<_, Count, CounterError>(&call, []);
+            let (reply, _) = reply.await.unwrap();
+            assert_eq!(reply.unwrap().into_parameters().unwrap().count, 6);
+            client.send_call(&call, []).await.unwrap();
+            let chain = client.chain_call(&call, []).unwrap();
+            let chain = chain.append(&call, []).unwrap();
+            let replies = chain.send::<Count, CounterError>().await.unwrap();
+            let counts: Vec<_> = replies
+                .map(|reply| reply.unwrap().0.unwrap().into_parameters().unwrap().count)
+                .collect()
+                .await;
+            assert_eq!(counts, [8, 9]);
+        }
+    }
+}
+
+/// Which of the calls set `more` goes over too: a reply that continues to one that didn't breaks
+/// the connection after the hand-over, as it would have before it.
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn a_continuing_reply_breaks_the_connection_after_the_hand_over() {
+    let (mut service, client_end) = StdUnixStream::pair().unwrap();
+    let mut client = Connection::new(Stream::try_from(client_end).unwrap());
+    let call = Call::new(Methods::Count);
+    client.send_call(&call, []).await.unwrap();
+    for reply in [
+        r#"{"parameters":{"count":1},"continues":true}"#,
+        r#"{"parameters":{"count":2}}"#,
+        r#"{"parameters":{"count":3}}"#,
+    ] {
+        service.write_all(format!("{reply}\0").as_bytes()).unwrap();
+    }
+
+    let (record, fds) = saved(&client.hand_over().unwrap());
+    let handover = Handover::restore(&record, fds).unwrap();
+    let mut client = Connection::<Stream>::take_over(handover).unwrap();
+    let result = client
+        .call_method::<_, Count, CounterError>(&call, [])
+        .await;
+    assert!(
+        matches!(result, Err(zlink::Error::ProtocolViolation)),
+        "{result:?}"
+    );
 }
 
 /// A connection that received a message that broke the protocol doesn't go over, as the next

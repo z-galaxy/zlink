@@ -23,8 +23,8 @@ use crate::{
 };
 
 /// A hand-over comes back from its record and its file descriptors as it was: the socket, what
-/// was read and enqueued, the file descriptors that go with them, each where it was, and the
-/// credentials that came with the latest read.
+/// was read and enqueued, the file descriptors that go with them, each where it was, the
+/// credentials that came with the latest read, and the calls with replies to come.
 #[test]
 fn record_round_trip() {
     let (socket, mut peer) = UnixStream::pair().unwrap();
@@ -58,12 +58,14 @@ fn record_round_trip() {
             len: 3,
         }]
         .into(),
+        unanswered_calls: vec![true, false],
         service: None,
     };
 
     let mut restored = round_trip(&handover).unwrap();
     assert_eq!(restored.unreceived, handover.unreceived);
     assert_eq!(restored.unwritten, handover.unwritten);
+    assert_eq!(restored.unanswered_calls, handover.unanswered_calls);
     let creds = restored.received_credentials.as_deref().unwrap();
     assert_eq!(creds.unix_user_id().as_raw(), 1000);
     assert_eq!(creds.unix_primary_group_id().as_raw(), 100);
@@ -117,6 +119,7 @@ fn record_is_json() {
             len: 18,
         }]
         .into(),
+        unanswered_calls: vec![true, false],
         service: None,
     };
 
@@ -129,12 +132,13 @@ fn record_is_json() {
             "unreceivedFds": [{ "pos": 3, "count": 1 }],
             "receivedCredentials": { "pid": 4242, "uid": 1000, "gid": 100 },
             "unwritten": "eyJwYXJhbWV0ZXJzIjp7fX0A",
-            "unwrittenFds": [{ "offset": 0, "len": 18, "count": 1 }]
+            "unwrittenFds": [{ "offset": 0, "len": 18, "count": 1 }],
+            "unansweredCalls": [true, false]
         })
     );
 }
 
-/// A hand-over of a connection with nothing left to receive or to write.
+/// A hand-over of a connection with nothing left to receive or to write, and no replies to come.
 #[test]
 fn record_of_nothing_left() {
     let (socket, _peer) = UnixStream::pair().unwrap();
@@ -145,6 +149,7 @@ fn record_of_nothing_left() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        unanswered_calls: Vec::new(),
         service: None,
     };
     let record: Value = serde_json::from_slice(&record(&handover)).unwrap();
@@ -156,13 +161,15 @@ fn record_of_nothing_left() {
             "unreceivedFds": [],
             "receivedCredentials": null,
             "unwritten": "",
-            "unwrittenFds": []
+            "unwrittenFds": [],
+            "unansweredCalls": []
         })
     );
     assert_eq!(handover.fds().len(), 1);
 
     let restored = round_trip(&handover).unwrap();
     assert!(restored.unreceived.is_empty() && restored.unwritten.is_empty());
+    assert!(restored.unanswered_calls.is_empty());
     assert!(restored.received_credentials.is_none());
 }
 
@@ -181,6 +188,7 @@ fn record_of_credentials_without_a_process() {
         ))),
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        unanswered_calls: Vec::new(),
         service: None,
     };
     let record: Value = serde_json::from_slice(&record(&handover)).unwrap();
@@ -209,6 +217,7 @@ fn record_of_the_state_of_a_service() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        unanswered_calls: Vec::new(),
         service: Some(serde_json::value::to_raw_value(&state).unwrap()),
     };
     let record = record(&handover);
@@ -253,6 +262,7 @@ fn refused_records() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        unanswered_calls: vec![false],
         service: None,
     };
     let record = record(&handover);
@@ -290,6 +300,8 @@ fn refused_records() {
         edited(&record, |json| {
             json["unwrittenFds"] = json!([{ "offset": 0, "len": 1, "count": 0 }]);
         }),
+        // The calls with replies to come, not as a list of booleans.
+        edited(&record, |json| json["unansweredCalls"] = 1.into()),
         // Credentials of no process.
         credentials(0, 1000, 100),
         credentials(-1, 1000, 100),
@@ -336,6 +348,12 @@ fn refused_records() {
     let longer = edited(&record, |json| json["later"] = true.into());
     let restored = Handover::restore(&longer, fds()).unwrap();
     assert_eq!(restored.unreceived, b"{}\0");
+    // Versions up to 0.10.2 didn't keep track of the calls with replies to come.
+    let shorter = edited(&record, |json| {
+        json.as_object_mut().unwrap().remove("unansweredCalls");
+    });
+    let restored = Handover::restore(&shorter, fds()).unwrap();
+    assert!(restored.unanswered_calls.is_empty());
     // Credentials of a process, a user and a group come back.
     let restored = Handover::restore(&credentials(1, 0, 0), fds()).unwrap();
     let creds = restored.received_credentials.unwrap();
@@ -353,6 +371,7 @@ fn record_saved_into_memory_of_its_length() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        unanswered_calls: Vec::new(),
         service: None,
     };
     let len = handover.saved_len().unwrap();
@@ -481,6 +500,7 @@ async fn unwritten_messages_with_no_fds_go() {
             },
         ]
         .into(),
+        unanswered_calls: Vec::new(),
         service: None,
     };
     let restored = round_trip(&handover).unwrap();

@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use super::Calls;
 use crate::{
     Error, Result,
-    connection::{ReadConnection, socket::ReadHalf},
+    connection::{ReadConnection, socket::ReadHalf, write_connection::QueuedCalls},
     reply,
 };
 
@@ -28,7 +28,9 @@ pub(crate) type ChainResult<Params, ReplyError> =
 #[cfg(not(feature = "std"))]
 pub(crate) type ChainResult<Params, ReplyError> = reply::Result<Params, ReplyError>;
 
-/// The stream of the replies to `reply_count` method calls, which `connection` receives.
+/// The stream of the replies to `reply_count` method calls, which `connection` receives. Before the
+/// first of these, it discards the replies to the `earlier_calls`, made before them, that weren't
+/// received yet.
 ///
 /// A call made with `more`, whose index among the calls is in `calls.more_calls`, gets replies
 /// until one doesn't continue, and any other call one reply, which mustn't continue. An error reply
@@ -39,6 +41,7 @@ pub(crate) type ChainResult<Params, ReplyError> = reply::Result<Params, ReplyErr
 /// `Calls::expected_fds`).
 pub(super) fn new<'c, Read, Params, ReplyError>(
     connection: &'c mut ReadConnection<Read>,
+    earlier_calls: QueuedCalls,
     reply_count: usize,
     calls: Calls,
 ) -> ReplyStream<impl Stream<Item = Result<ChainResult<Params, ReplyError>>> + 'c>
@@ -62,13 +65,22 @@ where
             let more = calls.more_calls.binary_search(&current_index).is_ok();
             #[cfg(feature = "std")]
             let fds = calls.expected_fds(current_index);
-            let item = conn
-                .receive_reply_to::<Params, ReplyError>(
+            let item = async {
+                conn.discard_replies(
+                    earlier_calls,
+                    #[cfg(feature = "std")]
+                    fds,
+                )
+                .await?;
+
+                conn.receive_reply_to::<Params, ReplyError>(
                     more,
                     #[cfg(feature = "std")]
                     fds,
                 )
-                .await;
+                .await
+            }
+            .await;
             let item_ref = item.as_ref();
             #[cfg(feature = "std")]
             // In std mode, we need to ignore the FDs.

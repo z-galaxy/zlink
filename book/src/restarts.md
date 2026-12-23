@@ -55,9 +55,10 @@ complete once the service is told to stop.
 With the `handover` feature, `Connection::hand_over` gives a connection up as a
 `zlink::connection::Handover`: its socket, what was read off it and not received yet, with the
 credentials that came with it, and what was to be written to it and wasn't yet, along with their
-file descriptors. [zoter] stores the hand-overs of a service, and its state, in the file descriptor
-store that systemd keeps for the service across its restarts, and gives them back in the next
-instance, where `Connection::take_over` goes on with each.
+file descriptors, and the calls made over it whose replies weren't all received. [zoter] stores the
+hand-overs of a service, and its state, in the file descriptor store that systemd keeps for the
+service across its restarts, and gives them back in the next instance, where `Connection::take_over`
+goes on with each.
 
 The servers do this themselves, for a service that implements `zlink::service::Resume`, which tells
 what the state of the service is, and how a service goes on from it: `Stopped::hand_over` hands the
