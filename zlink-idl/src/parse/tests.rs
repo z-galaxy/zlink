@@ -18,8 +18,9 @@ fn parse_primitive_types() {
 #[test]
 fn parse_custom_types() {
     match parse_type("Person").unwrap() {
-        Type::Custom(name) => {
-            assert_eq!(name, "Person");
+        Type::Custom(custom) => {
+            assert_eq!(custom, "Person");
+            assert_eq!(custom.definition(), None);
         }
         _ => panic!("Expected custom type"),
     }

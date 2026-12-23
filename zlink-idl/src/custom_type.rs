@@ -20,7 +20,7 @@ pub enum CustomType<'a> {
 
 impl<'a> CustomType<'a> {
     /// Returns the name of the custom type.
-    pub fn name(&self) -> &TypeName<'a> {
+    pub const fn name(&self) -> &TypeName<'a> {
         match self {
             CustomType::Object(obj) => obj.name(),
             CustomType::Enum(enm) => enm.name(),

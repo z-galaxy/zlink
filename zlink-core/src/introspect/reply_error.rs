@@ -1,6 +1,6 @@
-use super::assert::str_eq;
+use super::eq::{same_fields, str_eq};
 use crate::{
-    idl::{EnumVariant, Error, Field, Type},
+    idl::Error,
     names::{InterfaceName, TypeName},
 };
 
@@ -90,69 +90,11 @@ const fn contains(errors: &[&Error<'_>], error: &Error<'_>) -> bool {
     false
 }
 
-// These compare the definitions of errors, except for their comments. Constants can't use `==` for
-// that yet, and only have borrowed lists.
-const fn same_fields(a: Option<&[&Field<'_>]>, b: Option<&[&Field<'_>]>) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
-    };
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut i = 0;
-    while i < a.len() {
-        if !str_eq(a[i].name().as_str(), b[i].name().as_str()) || !same_type(a[i].ty(), b[i].ty()) {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
-}
-
-const fn same_type(a: &Type<'_>, b: &Type<'_>) -> bool {
-    match (a, b) {
-        (Type::Bool, Type::Bool)
-        | (Type::Int, Type::Int)
-        | (Type::Float, Type::Float)
-        | (Type::String, Type::String)
-        | (Type::ForeignObject, Type::ForeignObject)
-        | (Type::Any, Type::Any) => true,
-        (Type::Optional(a), Type::Optional(b))
-        | (Type::Array(a), Type::Array(b))
-        | (Type::Map(a), Type::Map(b)) => same_type(a.inner(), b.inner()),
-        (Type::Custom(a), Type::Custom(b)) => str_eq(a.as_str(), b.as_str()),
-        (Type::Enum(a), Type::Enum(b)) => same_variants(a.as_borrowed(), b.as_borrowed()),
-        (Type::Object(a), Type::Object(b)) => same_fields(a.as_borrowed(), b.as_borrowed()),
-        _ => false,
-    }
-}
-
-const fn same_variants(a: Option<&[&EnumVariant<'_>]>, b: Option<&[&EnumVariant<'_>]>) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
-    };
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut i = 0;
-    while i < a.len() {
-        if !str_eq(a[i].name().as_str(), b[i].name().as_str()) {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        idl::{Comment, List, TypeRef},
+        idl::{Comment, Field, Type},
         names::FieldName,
     };
 
@@ -233,53 +175,6 @@ mod tests {
             &Error::new(TypeName::from_static_str_unchecked("NotFound"), &[], &[]);
 
         merge_errors::<2>(&[&[NOT_FOUND], &[OTHER_NOT_FOUND]]);
-    }
-
-    #[test]
-    fn types_are_compared_by_their_definitions() {
-        const OPEN: &EnumVariant<'static> =
-            &EnumVariant::new(FieldName::from_static_str_unchecked("open"), &[]);
-        const CLOSED: &EnumVariant<'static> =
-            &EnumVariant::new(FieldName::from_static_str_unchecked("closed"), &[]);
-        const PAGES: &Field<'static> = &Field::new(
-            FieldName::from_static_str_unchecked("pages"),
-            &Type::Int,
-            &[],
-        );
-        const PAGES_READ: &Field<'static> = &{
-            const INTS: &Type<'static> = &Type::Array(TypeRef::new(&Type::Int));
-
-            Field::new(FieldName::from_static_str_unchecked("pages"), INTS, &[])
-        };
-
-        let types = [
-            Type::Bool,
-            Type::Int,
-            Type::Float,
-            Type::String,
-            Type::ForeignObject,
-            Type::Any,
-            Type::Optional(TypeRef::new(&Type::Int)),
-            Type::Optional(TypeRef::new(&Type::String)),
-            Type::Array(TypeRef::new(&Type::Int)),
-            Type::Array(TypeRef::new(&Type::String)),
-            Type::Map(TypeRef::new(&Type::Int)),
-            Type::Map(TypeRef::new(&Type::String)),
-            Type::Custom(TypeName::from_static_str_unchecked("Book")),
-            Type::Custom(TypeName::from_static_str_unchecked("Loan")),
-            Type::Enum(List::Borrowed(&[OPEN])),
-            Type::Enum(List::Borrowed(&[CLOSED])),
-            Type::Enum(List::Borrowed(&[OPEN, CLOSED])),
-            Type::Object(List::Borrowed(&[TITLE])),
-            Type::Object(List::Borrowed(&[PAGES])),
-            Type::Object(List::Borrowed(&[PAGES_READ])),
-            Type::Object(List::Borrowed(&[TITLE, PAGES])),
-        ];
-        for (i, a) in types.iter().enumerate() {
-            for (j, b) in types.iter().enumerate() {
-                assert_eq!(same_type(a, b), i == j, "{a} and {b}");
-            }
-        }
     }
 
     const NOT_FOUND: &Error<'static> = &Error::new(

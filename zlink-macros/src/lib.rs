@@ -1577,10 +1577,9 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///   given by key, as `interface = "org.example.bank"`. All the methods of the block belong to it:
 ///   a block implements one interface, and a service of several interfaces has a type, and a block,
 ///   for each.
-/// * `types = [Type1, Type2, ...]` - Custom types to include in the interface description. These
-///   types must implement `CustomType` (typically via `#[derive(CustomType)]`). Write a type the
-///   same way in all the lists and as the type of a reply: `Book` and `self::Book` count as two
-///   types.
+/// * `types = [Type1, Type2, ...]` - Custom types to add to the interface description, which
+///   includes those that the methods use in any case. These types must implement `CustomType`
+///   (typically via `#[derive(CustomType)]`). See [Custom Types](#custom-types).
 /// * `crate = "path"` - Specifies the crate path to use for zlink types. Defaults to `::zlink`.
 ///
 /// The metadata of the service goes on the struct that derives [`Service`](derive@Service), as
@@ -1589,7 +1588,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// ## On methods:
 ///
 /// * `#[zlink(rename = "MethodName")]` - Custom Varlink method name.
-/// * `#[zlink(types = [Type1, ...])]` - Custom types to include in the interface description, as
+/// * `#[zlink(types = [Type1, ...])]` - Custom types to add to the interface description, as
 ///   `types` on the impl block does.
 /// * `#[zlink(more)]` - Mark a method that can send multiple replies. See [Streaming
 ///   Methods](#streaming-methods).
@@ -1617,82 +1616,52 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// * `#[zlink(state)]` - Mark this parameter, of type `&T` or `&mut T`, to borrow the state that
 ///   the interfaces of the service share. See [Shared State](#shared-state).
 ///
-/// # Compile-time Type Checking
+/// # Custom Types
 ///
-/// The macro verifies at compile time that any custom type referenced in a method's input *or*
-/// output parameters is declared in `types = [...]`. If you forget to list a type, you'll get
-/// a compile error:
+/// The description of an interface defines the custom types that the parameters, replies and errors
+/// of its methods use, and those that these types use in turn. The macro finds them by itself,
+/// whether they derive `introspect::CustomType` or implement it by hand:
 ///
-/// ```rust,compile_fail
+/// ```rust
 /// use serde::{Deserialize, Serialize};
-/// use zlink::{interface, introspect::CustomType};
-///
-/// #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
-/// struct Book { title: String }
-///
-/// #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, CustomType)]
-/// struct BookList { books: Vec<Book> }
-///
-/// struct Library;
-///
-/// // Missing `BookList` in `types = [...]` even though it's returned by `list_books`.
-/// #[interface("org.example.library", types = [Book])]
-/// impl Library {
-///     async fn list_books(&self) -> BookList {
-///         BookList { books: vec![] }
-///     }
-/// }
-/// ```
-///
-/// The same goes for custom types inside other types, such as a listed one:
-///
-/// ```rust,compile_fail,E0080
-/// use serde::{Deserialize, Serialize};
-/// use zlink::{interface, introspect::CustomType};
+/// use zlink::{
+///     interface, introspect::CustomType, service::Interface, test_utils::mock_socket::MockSocket,
+/// };
 ///
 /// #[derive(Debug, Clone, Serialize, Deserialize, CustomType)]
-/// struct Book { title: String }
+/// struct Book {
+///     title: String,
+///     authors: Vec<Author>,
+/// }
 ///
 /// #[derive(Debug, Clone, Serialize, Deserialize, CustomType)]
-/// struct Shelf { books: Vec<Book> }
-///
-/// struct Library;
-///
-/// // Missing `Book` in `types = [...]` even though `Shelf` holds some.
-/// #[interface("org.example.library", types = [Shelf])]
-/// impl Library {
-///     async fn add(&self, shelf: Shelf) {}
-/// }
-/// ```
-///
-/// And for those that the errors of the interface reference:
-///
-/// ```rust,compile_fail,E0080
-/// use serde::{Deserialize, Serialize};
-/// use zlink::{ReplyError, interface, introspect};
-///
-/// #[derive(Debug, Serialize, Deserialize, introspect::CustomType)]
-/// struct Loan { borrower: String }
-///
-/// #[derive(Debug, ReplyError, introspect::ReplyError)]
-/// #[zlink(interface = "org.example.library")]
-/// enum LibraryError {
-///     AlreadyLent { loan: Loan },
+/// struct Author {
+///     name: String,
 /// }
 ///
 /// struct Library;
 ///
-/// // Missing `types = [Loan]` even though `AlreadyLent` holds one.
 /// #[interface("org.example.library")]
 /// impl Library {
-///     async fn lend(&self, title: String) -> Result<(), LibraryError> {
-///         Ok(())
-///     }
+///     async fn add(&self, books: Vec<Book>) {}
 /// }
+///
+/// let description = <Library as Interface<MockSocket>>::DESCRIPTION;
+/// let types: Vec<_> = description.custom_types().map(|ty| ty.to_string()).collect();
+/// assert_eq!(
+///     types,
+///     [
+///         "type Book (title: string, authors: []Author)",
+///         "type Author (name: string)",
+///     ],
+/// );
 /// ```
 ///
-/// The types, methods and errors of an interface share one namespace, so it's also a compile error
-/// if two of them have the same name, such as a method and the custom type that it returns:
+/// To add other types to the description, list them in `types = [...]`. The listed types come
+/// before all others.
+///
+/// The types, methods and errors of an interface share one namespace, so it's a compile error if
+/// two of them have the same name, such as a method and the custom type that it returns:
 ///
 /// ```rust,compile_fail,E0080
 /// use serde::{Deserialize, Serialize};
@@ -1703,7 +1672,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///
 /// struct Counter;
 ///
-/// #[interface("org.example.counter", types = [Count])]
+/// #[interface("org.example.counter")]
 /// impl Counter {
 ///     async fn count(&self) -> Count {
 ///         Count { count: 1 }
@@ -1712,8 +1681,12 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 /// ```
 ///
 /// Rename one of them with `#[zlink(rename = "...")]`. If the type is only used for replies, you
-/// can also derive `introspect::Type` for it, rather than `introspect::CustomType`, and not list
-/// it.
+/// can also derive `introspect::Type` for it, rather than `introspect::CustomType`, and remove it
+/// from any `types = [...]`.
+///
+/// Two custom types can only have the same name if they have the same definition, as the borrowed
+/// and the owned version of a type do. They count as one type then. Make sure that the custom types
+/// that they use in turn match as well, since the macro doesn't compare all of these.
 ///
 /// Similarly, parameter names starting with `_` are rejected because they are not valid in the
 /// Varlink IDL. Specify the wire name explicitly with `#[zlink(rename = "...")]`.
@@ -2447,8 +2420,7 @@ pub fn derive_reply_error(input: proc_macro::TokenStream) -> proc_macro::TokenSt
 ///
 /// struct Bank;
 ///
-/// // Include custom types in the interface for IDL generation.
-/// #[interface("org.example.bank", types = [Balance])]
+/// #[interface("org.example.bank")]
 /// impl Bank {
 ///     async fn get_balance(&self) -> Result<Balance, BankError> {
 ///         Ok(Balance { amount: 1000 })
@@ -2542,9 +2514,9 @@ pub fn interface(
 /// The arguments of the macro are those of [`interface`](macro@interface) (with the interface given
 /// by key only, and optional), and the metadata of the service: `vendor`, `product`, `version` and
 /// `url`, each an expression. A method can switch to another interface, for itself and the methods
-/// after it, with `#[zlink(interface = "...")]`, which can also give the custom types of that
-/// interface, as `#[zlink(interface = "...", types = [...])]`. `#[zlink(state)]` parameters aren't
-/// supported, since such a service has no state to lend.
+/// after it, with `#[zlink(interface = "...")]`, which can also add custom types to the description
+/// of that interface, as `#[zlink(interface = "...", types = [...])]`. `#[zlink(state)]` parameters
+/// aren't supported, since such a service has no state to lend.
 ///
 /// # Migrating
 ///
@@ -2608,8 +2580,6 @@ pub fn interface(
 ///   switches interfaces with `#[zlink(interface = "...")]`. The data that the methods of several
 ///   interfaces share goes in a `#[zlink(state)]` field of the struct, which they borrow through
 ///   `#[zlink(state)]` parameters.
-/// * The custom types of an interface are given by `types = [...]` on its
-///   [`interface`](macro@interface) attribute, or on its methods.
 /// * A call to a method that the service doesn't have gets a `MethodNotFound` error that names the
 ///   method, or an `InterfaceNotFound` error that names its interface, if the service has no such
 ///   interface, where a `service` block replies `MethodNotFound` with the name `unknown`.

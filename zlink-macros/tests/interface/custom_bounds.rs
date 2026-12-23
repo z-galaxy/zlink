@@ -57,7 +57,7 @@ struct CredentialChecker {
 // The first type parameter (Sock) is used as the socket type. The Socket bound is added
 // automatically, so we only specify additional bounds. The service that the interface is part of
 // is only served on the sockets that meet them.
-#[zlink::interface("org.example.creds", types = [Balance])]
+#[zlink::interface("org.example.creds")]
 impl<Sock> CredentialChecker
 where
     Sock::ReadHalf: FetchPeerCredentials,

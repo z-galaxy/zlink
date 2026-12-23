@@ -24,7 +24,7 @@ struct Echo;
 
 // The explicit lifetimes are the point of this test: the interface macro must handle them.
 #[allow(clippy::needless_lifetimes)]
-#[zlink::interface("org.example.ExplicitLifetimes", types = [EchoReply])]
+#[zlink::interface("org.example.ExplicitLifetimes")]
 impl Echo {
     async fn echo<'a>(&self, msg: &'a str) -> Result<EchoReply, EchoError<'_>> {
         if msg.is_empty() {

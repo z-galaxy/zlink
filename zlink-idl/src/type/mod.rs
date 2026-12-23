@@ -1,11 +1,12 @@
 //! Type definitions for Varlink IDL.
 
+mod custom_type_ref;
+pub use custom_type_ref::CustomTypeRef;
+
 mod type_ref;
 pub use type_ref::TypeRef;
 
 use core::fmt;
-
-use zlink_names::TypeName;
 
 use super::{EnumVariant, Field, List};
 
@@ -31,7 +32,7 @@ pub enum Type<'a> {
     /// Map type with string keys.
     Map(TypeRef<'a>),
     /// Custom named type reference.
-    Custom(TypeName<'a>),
+    Custom(CustomTypeRef<'a>),
     /// Inline enum type.
     Enum(List<'a, EnumVariant<'a>>),
     /// Inline struct type.
@@ -63,8 +64,8 @@ impl<'a> Type<'a> {
         }
     }
 
-    /// The custom type name if this type is a custom type.
-    pub const fn as_custom(&self) -> Option<&TypeName<'a>> {
+    /// The reference to the custom type if this type is a custom type.
+    pub const fn as_custom(&self) -> Option<&CustomTypeRef<'a>> {
         match self {
             Type::Custom(custom) => Some(custom),
             _ => None,
@@ -100,7 +101,7 @@ impl<'a> fmt::Display for Type<'a> {
             Type::Optional(optional) => write!(f, "?{optional}"),
             Type::Array(array) => write!(f, "[]{array}"),
             Type::Map(map) => write!(f, "[string]{map}"),
-            Type::Custom(name) => write!(f, "{name}"),
+            Type::Custom(custom) => write!(f, "{custom}"),
             Type::Enum(variants) => {
                 // Check if any variant has comments to determine formatting
                 let has_variant_comments = variants.iter().any(|v| v.has_comments());

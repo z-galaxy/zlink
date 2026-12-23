@@ -61,7 +61,7 @@ impl<'a> CustomObject<'a> {
     }
 
     /// Returns the name of the object type.
-    pub fn name(&self) -> &TypeName<'a> {
+    pub const fn name(&self) -> &TypeName<'a> {
         &self.name
     }
 

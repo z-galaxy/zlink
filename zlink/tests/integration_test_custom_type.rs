@@ -9,10 +9,24 @@
 //! 4. Both object and enum custom types work as expected
 
 use zlink::{
-    idl::{self, CustomEnum, CustomObject, EnumVariant, Field},
+    idl::{self, CustomEnum, CustomObject, CustomTypeRef, EnumVariant, Field},
     introspect::{CustomType, Type},
     names::{FieldName, TypeName},
 };
+
+#[test]
+fn type_leads_to_custom_type() {
+    let point = Point::TYPE.as_custom().unwrap();
+    assert_eq!(point.definition(), Some(Point::CUSTOM_TYPE));
+
+    // A type that uses itself.
+    let team = Team::CUSTOM_TYPE.as_object().unwrap();
+    let parent = team.fields().next().unwrap().ty().as_optional().unwrap();
+    assert_eq!(
+        parent.as_custom().unwrap().definition(),
+        Some(Team::CUSTOM_TYPE)
+    );
+}
 
 // Test struct that implements custom::Type
 struct Point;
@@ -41,7 +55,7 @@ impl CustomType for Point {
 
 impl Type for Point {
     const TYPE: &'static idl::Type<'static> =
-        &{ idl::Type::Custom(TypeName::from_static_str_unchecked("Point")) };
+        &idl::Type::Custom(CustomTypeRef::new(Self::CUSTOM_TYPE));
 }
 
 // Test enum that implements custom::Type
@@ -97,7 +111,33 @@ impl CustomType for Person {
 
 impl Type for Person {
     const TYPE: &'static idl::Type<'static> =
-        &{ idl::Type::Custom(TypeName::from_static_str_unchecked("Person")) };
+        &idl::Type::Custom(CustomTypeRef::new(Self::CUSTOM_TYPE));
+}
+
+// Struct that uses itself, so its definition is in a `static`
+struct Team;
+
+static TEAM: idl::CustomType<'static> = {
+    static FIELD_PARENT: Field = Field::new(
+        FieldName::from_static_str_unchecked("parent"),
+        <Option<Team>>::TYPE,
+        &[],
+    );
+    static FIELDS: &[&Field<'static>] = &[&FIELD_PARENT];
+
+    idl::CustomType::Object(CustomObject::new(
+        TypeName::from_static_str_unchecked("Team"),
+        FIELDS,
+        &[],
+    ))
+};
+
+impl CustomType for Team {
+    const CUSTOM_TYPE: &'static idl::CustomType<'static> = &TEAM;
+}
+
+impl Type for Team {
+    const TYPE: &'static idl::Type<'static> = &idl::Type::Custom(CustomTypeRef::new(&TEAM));
 }
 
 #[test]

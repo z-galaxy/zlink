@@ -7,9 +7,11 @@
 ///
 /// # Examples
 ///
+/// The derive macro implements both traits for a type. Here is how to do that by hand:
+///
 /// ```rust
-/// use zlink_core::introspect::CustomType;
-/// use zlink_core::idl::{self, Field, CustomObject};
+/// use zlink_core::introspect::{CustomType, Type};
+/// use zlink_core::idl::{self, CustomObject, CustomTypeRef, Field};
 /// use zlink_core::names::{FieldName, TypeName};
 ///
 /// struct Point {
@@ -18,25 +20,34 @@
 /// }
 ///
 /// impl CustomType for Point {
-///     const CUSTOM_TYPE: &'static idl::CustomType<'static> = &{
-///         // `const` items can't use the validating conversions, so the names are not checked.
-///         static FIELD_X: Field<'static> = Field::new(
-///             FieldName::from_static_str_unchecked("x"),
-///             &zlink_core::idl::Type::Float,
-///             &[],
-///         );
-///         static FIELD_Y: Field<'static> = Field::new(
-///             FieldName::from_static_str_unchecked("y"),
-///             &zlink_core::idl::Type::Float,
-///             &[],
-///         );
-///         static FIELDS: &[&Field<'static>] = &[&FIELD_X, &FIELD_Y];
-///
-///         let name = TypeName::from_static_str_unchecked("Point");
-///         idl::CustomType::Object(CustomObject::new(name, FIELDS, &[]))
-///     };
+///     const CUSTOM_TYPE: &'static idl::CustomType<'static> = &POINT;
 /// }
+///
+/// impl Type for Point {
+///     const TYPE: &'static idl::Type<'static> = &idl::Type::Custom(CustomTypeRef::new(&POINT));
+/// }
+///
+/// static POINT: idl::CustomType<'static> = {
+///     // `static` items can't use the validating conversions, so the names are not checked.
+///     static FIELD_X: Field<'static> = Field::new(
+///         FieldName::from_static_str_unchecked("x"),
+///         &zlink_core::idl::Type::Float,
+///         &[],
+///     );
+///     static FIELD_Y: Field<'static> = Field::new(
+///         FieldName::from_static_str_unchecked("y"),
+///         &zlink_core::idl::Type::Float,
+///         &[],
+///     );
+///     static FIELDS: &[&Field<'static>] = &[&FIELD_X, &FIELD_Y];
+///
+///     let name = TypeName::from_static_str_unchecked("Point");
+///     idl::CustomType::Object(CustomObject::new(name, FIELDS, &[]))
+/// };
 /// ```
+///
+/// The definition is in a `static`, rather than in the constant, so that the type can also use
+/// itself, directly or through other types: a constant can't depend on itself.
 pub trait CustomType {
     /// The custom type information including the type name.
     const CUSTOM_TYPE: &'static crate::idl::CustomType<'static>;

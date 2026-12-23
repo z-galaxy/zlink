@@ -61,13 +61,18 @@ impl<'a> CustomEnum<'a> {
     }
 
     /// Returns the name of the enum type.
-    pub fn name(&self) -> &TypeName<'a> {
+    pub const fn name(&self) -> &TypeName<'a> {
         &self.name
     }
 
     /// Returns an iterator over the variants of the enum type.
     pub fn variants(&self) -> impl Iterator<Item = &EnumVariant<'a>> {
         self.variants.iter()
+    }
+
+    /// The variants as a slice, if they are borrowed.
+    pub const fn variants_as_slice(&self) -> Option<&[&EnumVariant<'a>]> {
+        self.variants.as_borrowed()
     }
 
     /// Returns an iterator over the comments associated with this enum type.

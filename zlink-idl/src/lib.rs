@@ -21,7 +21,7 @@ mod list;
 pub use list::List;
 
 mod r#type;
-pub use r#type::{Type, TypeRef};
+pub use r#type::{CustomTypeRef, Type, TypeRef};
 
 mod custom_object;
 pub use custom_object::CustomObject;

@@ -67,7 +67,7 @@ impl<'a> Method<'a> {
     }
 
     /// Returns the name of the method.
-    pub fn name(&self) -> &TypeName<'a> {
+    pub const fn name(&self) -> &TypeName<'a> {
         &self.name
     }
 

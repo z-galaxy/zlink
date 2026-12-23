@@ -449,6 +449,15 @@ impl MethodInfo {
         self.params.iter().filter(|p| p.is_serialized())
     }
 
+    /// The type whose fields are the parameters of the replies of this method, if any.
+    pub(super) fn reply_type(&self) -> Option<&Type> {
+        if self.is_streaming {
+            self.stream_item_type.as_ref()
+        } else {
+            self.return_type.as_ref()
+        }
+    }
+
     /// The `#[zlink(state)]` parameter of this method, if any.
     pub(super) fn state_param(&self) -> Option<&ParamInfo> {
         self.params.iter().find(|p| p.is_state)

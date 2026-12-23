@@ -109,11 +109,11 @@ Some things to note:
   reply is wrapped in a struct deriving `introspect::Type`; the macro unwraps its fields into the
   method's output parameters (`-> (greeting: string)`), both on the wire and in the IDL above.
 * Types that should appear as *named* custom types in the IDL derive `introspect::CustomType`
-  instead, and must be listed in `types = [...]` on the `interface` attribute, as in
-  `#[interface(interface = "org.zlink.MyGreeter", types = [...])]`. Forgetting one is a
-  *compile-time* error, so you can't accidentally publish an incomplete interface description.
-  Giving one the name of a method or an error of the interface is an error too, since they all share
-  one namespace.
+  instead. The description of the interface includes the ones that its methods use, directly or in
+  other types. Giving one the name of a method, of an error or of a type with another definition is
+  a *compile-time* error, since they all share one namespace. Types with the same name and
+  definition, such as the borrowed and the owned version of one, share a single entry. Make sure
+  that the types that they use in turn match as well, since the macro doesn't compare all of these.
 * The metadata that `org.varlink.service.GetInfo` reports (`vendor`, `product`, `version` and
   `url`) goes on the struct that derives `Service`, as above; all of it is optional.
 * The struct is what you hand to the `Server`. A service with several interfaces has one field for
@@ -456,7 +456,7 @@ struct Ftl {
     drive_condition: notified::State<DriveCondition, DriveCondition>,
 }
 
-#[interface(interface = "org.example.ftl", types = [DriveCondition])]
+#[interface(interface = "org.example.ftl")]
 impl Ftl {
     /// When `more` is false, reply once with the current condition;
     /// when true, stream every change as it happens.
@@ -721,7 +721,7 @@ The `Service` derive implements the standard `org.varlink.service` interface for
   ```
 
 * **`GetInterfaceDescription`** returns the IDL of any implemented interface, generated at compile
-  time from your method signatures and the `types = [...]` list.
+  time from your method signatures.
 * Calls to unknown methods or interfaces automatically get the standard `MethodNotFound` /
   `InterfaceNotFound` error replies, the former naming the method that was called.
 * Calls with parameters that don't fit their method, such as one that it doesn't have, get the

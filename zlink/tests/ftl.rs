@@ -395,10 +395,7 @@ impl Ftl {
     }
 }
 
-#[zlink::interface(
-    interface = "org.example.ftl",
-    types = [DriveCondition, DriveConfiguration, Coordinate, Location]
-)]
+#[zlink::interface(interface = "org.example.ftl")]
 impl Ftl {
     /// Get the drive condition (streaming method).
     /// Uses concrete type to avoid boxing in the generated code.
