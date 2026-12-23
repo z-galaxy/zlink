@@ -1110,6 +1110,25 @@ mod tests {
         assert_eq!(*order, ["B", "A1", "B", "A2", "B", "A3", "B", "A"]);
     }
 
+    #[tokio::test]
+    async fn upgrade_answered_by_a_stream_closes_the_connection() {
+        let reads: [&[u8]; 2] = [
+            b"{\"method\":\"org.example.StreamAndStop\",\"upgrade\":true}\0",
+            // Not handled, since the connection is closed.
+            b"{\"method\":\"org.example.Count\"}\0",
+        ];
+        let calls = Rc::new(Calls::stopping_after(0));
+        let server = MultiServer::new(
+            Sockets(Some([socket(&reads)].into())),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        );
+        server.run().await.unwrap();
+
+        assert_eq!(calls.handled.get(), 1);
+        // The stream, which raises the stop with its first reply, gave none.
+        assert!(!calls.stop.raised.get());
+    }
+
     #[test]
     fn upgraded_connections_are_served_while_handling_calls() {
         let start: &[&[u8]] = &[b"{\"method\":\"org.example.Start\",\"upgrade\":true}\0"];
