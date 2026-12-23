@@ -39,7 +39,10 @@ type RecvResult<T> = T;
 ///
 /// A connection receives no file descriptors unless it's set to (see
 /// `ReadConnection::set_receive_fds`), or the call whose reply it receives expects them (see
-/// `Call::return_fds`), `std` only.
+/// `Call::return_fds`), `std` only. The peer has to send those of a message along with its first
+/// byte: file descriptors that come in the middle of a message break the protocol too. On Linux,
+/// these go unnoticed if the connection reads the start of a message along with them, that one or
+/// the next, as a single read can return the data of several writes.
 ///
 /// # Cancel safety
 ///
@@ -499,6 +502,20 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                 let pos = self.read_pos - 1;
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 let pos = read_start;
+
+                // They have to come with the first byte of a message. What was read before this
+                // read is the start of one, so unless that one ends before `pos`, they came in the
+                // middle of it. On Linux, that goes unnoticed if this read has the start of a
+                // message too, that one or the next, as they may have come with that.
+                if read_start > 0 && !self.buffer[read_start..pos].contains(&b'\0') {
+                    debug!(
+                        "connection {}: received file descriptors in the middle of a message",
+                        self.id
+                    );
+                    self.broken = true;
+
+                    return Err(crate::Error::ProtocolViolation);
+                }
                 self.pending_fds.push_back(PendingFds {
                     pos,
                     fds: result.into_fds(),
