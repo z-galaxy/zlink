@@ -252,47 +252,7 @@ impl<'de> Deserialize<'de> for OwnedError {
     where
         D: serde::Deserializer<'de>,
     {
-        use alloc::string::String;
-
-        // Helper enum that deserializes into owned strings.
-        #[derive(Deserialize)]
-        #[serde(tag = "error", content = "parameters")]
-        enum ErrorHelper {
-            #[serde(rename = "org.varlink.service.InterfaceNotFound")]
-            InterfaceNotFound { interface: String },
-            #[serde(rename = "org.varlink.service.MethodNotFound")]
-            MethodNotFound { method: String },
-            #[serde(rename = "org.varlink.service.MethodNotImplemented")]
-            MethodNotImplemented { method: String },
-            #[serde(rename = "org.varlink.service.InvalidParameter")]
-            InvalidParameter { parameter: String },
-            #[serde(rename = "org.varlink.service.PermissionDenied")]
-            PermissionDenied,
-            #[serde(rename = "org.varlink.service.ExpectedMore")]
-            ExpectedMore,
-            #[serde(rename = "org.varlink.service.ExpectedUpgrade")]
-            ExpectedUpgrade,
-        }
-
-        let helper = ErrorHelper::deserialize(deserializer)?;
-        let error = match helper {
-            ErrorHelper::InterfaceNotFound { interface } => Error::InterfaceNotFound {
-                interface: Cow::Owned(interface),
-            },
-            ErrorHelper::MethodNotFound { method } => Error::MethodNotFound {
-                method: Cow::Owned(method),
-            },
-            ErrorHelper::MethodNotImplemented { method } => Error::MethodNotImplemented {
-                method: Cow::Owned(method),
-            },
-            ErrorHelper::InvalidParameter { parameter } => Error::InvalidParameter {
-                parameter: Cow::Owned(parameter),
-            },
-            ErrorHelper::PermissionDenied => Error::PermissionDenied,
-            ErrorHelper::ExpectedMore => Error::ExpectedMore,
-            ErrorHelper::ExpectedUpgrade => Error::ExpectedUpgrade,
-        };
-        Ok(Self(error))
+        Error::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -442,9 +402,29 @@ mod tests {
 
     #[test]
     fn owned_error_deserialization() {
-        let json = r#"{"error":"org.varlink.service.ExpectedUpgrade"}"#;
+        // An error without parameters can come with an empty object of them, or `null`.
+        let jsons = [
+            r#"{"error":"org.varlink.service.ExpectedUpgrade"}"#,
+            r#"{"error":"org.varlink.service.ExpectedUpgrade","parameters":{}}"#,
+            r#"{"error":"org.varlink.service.ExpectedUpgrade","parameters":null}"#,
+        ];
+        for json in jsons {
+            let err: OwnedError = serde_json::from_str(json).unwrap();
+            assert_eq!(err.into_inner(), Error::ExpectedUpgrade, "{json}");
+        }
+
+        let json = r#"{
+            "error": "org.varlink.service.MethodNotFound",
+            "parameters": {"method": "org.example.\u0046oo"}
+        }"#;
+        let expected = Error::MethodNotFound {
+            method: Cow::Borrowed("org.example.Foo"),
+        };
         let err: OwnedError = serde_json::from_str(json).unwrap();
-        assert_eq!(err.into_inner(), Error::ExpectedUpgrade);
+        assert_eq!(err.into_inner(), expected);
+        // Not from borrowed data either.
+        let err: OwnedError = serde_json::from_reader(json.as_bytes()).unwrap();
+        assert_eq!(err.into_inner(), expected);
     }
 
     #[test]
