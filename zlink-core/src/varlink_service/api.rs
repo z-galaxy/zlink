@@ -289,7 +289,8 @@ where
         interface: InterfaceName<'a>,
     }
 
-    Parameters::deserialize(deserializer).map(|parameters| parameters.interface)
+    OptionalParams::<Parameters<'_>>::deserialize(deserializer)
+        .map(|OptionalParams(parameters)| parameters.interface)
 }
 
 #[cfg(test)]
@@ -446,6 +447,7 @@ mod tests {
         let jsons = [
             r#"{"method":"org.varlink.service.GetInfo","parameters":{"interface":"a"}}"#,
             r#"{"method":"org.varlink.service.GetInfo","parameters":1}"#,
+            r#"{"method":"org.varlink.service.GetInfo","parameters":[]}"#,
         ];
         for json in jsons {
             serde_json::from_str::<Call<Method<'_>>>(json).unwrap_err();
@@ -472,6 +474,11 @@ mod tests {
             concat!(
                 r#"{"method":"org.varlink.service.GetInterfaceDescription","#,
                 r#""parameters":{"interface":"org.example","extra":1}}"#,
+            ),
+            // The parameters are an object.
+            concat!(
+                r#"{"method":"org.varlink.service.GetInterfaceDescription","#,
+                r#""parameters":["org.example"]}"#,
             ),
         ];
         for json in jsons {

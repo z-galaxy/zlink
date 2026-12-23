@@ -156,6 +156,9 @@ fn malformed_calls() {
         // With parameters that aren't an object.
         r#"{"method":"org.example.Add","parameters":"a"}"#,
         r#"{"method":"org.example.Add","parameters":1}"#,
+        r#"{"method":"org.example.Add","parameters":[1,2]}"#,
+        r#"{"parameters":[1,2],"method":"org.example.Add"}"#,
+        r#"{"method":"org.example.Nothing","parameters":[]}"#,
         // With a member that the specification doesn't define.
         r#"{"method":"org.example.Add","parameters":{"a":"x","b":2},"extra":1}"#,
         // With more than one flag set, or a flag that isn't a boolean.

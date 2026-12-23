@@ -2,7 +2,10 @@ use core::{fmt, marker::PhantomData};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{self, Visitor, value::MapDeserializer},
+    de::{
+        self, MapAccess, Visitor,
+        value::{MapAccessDeserializer, MapDeserializer},
+    },
 };
 
 /// The parameters of a method call, which the call may leave out.
@@ -10,7 +13,9 @@ use serde::{
 /// The `parameters` of a method call are optional and callers differ in what they send when they
 /// have nothing to pass: some leave them out, others send an empty object. This deserializes a `T`
 /// from the parameters and, if the call has none (or `null`), from an empty object. `T` is then
-/// built from its optional fields only, or fails to be built if it has required ones.
+/// built from its optional fields only, or fails to be built if it has required ones. Any other
+/// parameters that aren't an object are refused, such as an array, which `serde` would build a
+/// struct from by the position of its fields.
 ///
 /// It is meant to be the content of a newtype variant of an adjacently tagged enum
 /// (`#[serde(tag = "method", content = "parameters")]`), since `serde` doesn't accept an empty
@@ -69,6 +74,14 @@ where
     where
         D: Deserializer<'de>,
     {
-        T::deserialize(deserializer).map(OptionalParams)
+        // Not a `T` right away, as `serde` would build that from an array too.
+        deserializer.deserialize_map(self)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        T::deserialize(MapAccessDeserializer::new(map)).map(OptionalParams)
     }
 }
