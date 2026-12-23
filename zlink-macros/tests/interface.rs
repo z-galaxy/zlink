@@ -36,6 +36,8 @@ mod per_interface_types;
 mod raw_idents;
 #[path = "interface/state.rs"]
 mod state;
+#[path = "interface/stream_item_types.rs"]
+mod stream_item_types;
 #[path = "interface/streaming.rs"]
 mod streaming;
 #[path = "interface/streaming_errors.rs"]

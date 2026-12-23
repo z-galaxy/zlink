@@ -1,6 +1,6 @@
 //! Code generation for the `interface` and `service` attribute macros.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, format_ident, quote};
@@ -29,7 +29,7 @@ struct HandleBodyContext<'a> {
     reply_stream_error_ty: &'a TokenStream,
     reply_stream_name: &'a Ident,
     error_type_map: &'a HashMap<String, usize>,
-    stream_item_type_map: &'a BTreeMap<String, Ident>,
+    stream_item_type_map: &'a HashMap<String, usize>,
     interfaces: &'a [String],
     type_name: &'a str,
     /// Whether streaming methods require boxing (any uses `impl Trait`).
@@ -567,34 +567,6 @@ fn marker_name(params: &[&ParamInfo]) -> Ident {
     format_ident!("{}", name)
 }
 
-/// Build a mapping from stream item type string representation to variant name.
-/// This ensures consistent variant naming for the stream params enum.
-fn build_stream_item_type_variant_map(methods_info: &[MethodInfo]) -> BTreeMap<String, Ident> {
-    let mut type_to_variant: BTreeMap<String, Ident> = BTreeMap::new();
-
-    for method in methods_info {
-        if !method.is_streaming {
-            continue;
-        }
-
-        let Some(ref stream_item_type) = method.stream_item_type else {
-            continue;
-        };
-
-        // Use a simple string representation to check for duplicates.
-        let type_str = stream_item_type.to_token_stream().to_string();
-        if let std::collections::btree_map::Entry::Vacant(e) = type_to_variant.entry(type_str) {
-            // Use the type name as the variant name.
-            let variant_name = extract_type_name(stream_item_type)
-                .map(|name| format_ident!("{}", name))
-                .unwrap_or_else(|| format_ident!("__Unknown"));
-            e.insert(variant_name);
-        }
-    }
-
-    type_to_variant
-}
-
 /// Generate the combo ReplyError enum and From impls for each error type.
 /// Always includes varlink_service::Error for introspection support.
 /// Returns the enum definition, From impls, and the error type map.
@@ -728,36 +700,32 @@ fn generate_reply_stream_error_enum(
 }
 
 /// Generate the ReplyStreamParams enum for streaming method replies.
-/// Returns the enum definition, From impls, and the type map.
+/// Returns the enum definition and the type map.
 fn generate_reply_stream_params_enum(
     methods_info: &[MethodInfo],
     enum_name: &Ident,
-) -> (TokenStream, BTreeMap<String, Ident>) {
-    let type_map = build_stream_item_type_variant_map(methods_info);
+) -> (TokenStream, HashMap<String, usize>) {
+    let item_types = methods_info
+        .iter()
+        .filter_map(|m| m.stream_item_type.as_ref());
+    let type_map = build_type_variant_map(item_types);
+
+    // Build variants in order of their indices.
+    let mut type_variant_pairs: Vec<_> = type_map.iter().collect();
+    type_variant_pairs.sort_by_key(|(_, idx)| *idx);
 
     let mut variants: Vec<TokenStream> = Vec::new();
-    let mut from_impls: Vec<TokenStream> = Vec::new();
 
-    for (type_str, variant_name) in &type_map {
+    for (type_str, idx) in type_variant_pairs {
         // Find the actual stream item type from methods.
         for method in methods_info {
-            if !method.is_streaming {
-                continue;
-            }
             let Some(ref item_type) = method.stream_item_type else {
                 continue;
             };
             if &item_type.to_token_stream().to_string() == type_str {
+                let variant_name = format_ident!("__{}Variant{}", enum_name, idx);
                 variants.push(quote! {
                     #variant_name(#item_type)
-                });
-
-                from_impls.push(quote! {
-                    impl ::core::convert::From<#item_type> for #enum_name {
-                        fn from(v: #item_type) -> Self {
-                            #enum_name::#variant_name(v)
-                        }
-                    }
                 });
                 break;
             }
@@ -784,8 +752,6 @@ fn generate_reply_stream_params_enum(
         pub enum #enum_name {
             #(#variants,)*
         }
-
-        #(#from_impls)*
     };
 
     (enum_def, type_map)
@@ -872,7 +838,7 @@ fn generate_reply_stream_enum(
     enum_name: &Ident,
     reply_stream_params_name: &Ident,
     reply_stream_error_ty: &TokenStream,
-    stream_item_type_map: &BTreeMap<String, Ident>,
+    stream_item_type_map: &HashMap<String, usize>,
     crate_path: &TokenStream,
 ) -> TokenStream {
     let projection_name = format_ident!("{}Proj", enum_name);
@@ -913,10 +879,9 @@ fn generate_reply_stream_enum(
             let variant_name = format_ident!("{}", method.varlink_name);
             let item_type = method.stream_item_type.as_ref().unwrap();
             let type_str = item_type.to_token_stream().to_string();
-            let params_variant = stream_item_type_map
-                .get(&type_str)
-                .cloned()
-                .unwrap_or_else(|| format_ident!("__Unknown"));
+            let variant_idx = stream_item_type_map.get(&type_str).copied().unwrap_or(0);
+            let params_variant =
+                format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
             let map_body = build_stream_map_body(
                 method.stream_error_type.is_some(),
                 &params_variant,
@@ -1457,10 +1422,9 @@ fn generate_user_methods_match(
 
             // Get the variant name for this stream item type.
             let type_str = item_type.to_token_stream().to_string();
-            let stream_variant_name = stream_item_type_map
-                .get(&type_str)
-                .cloned()
-                .unwrap_or_else(|| format_ident!("__Unknown"));
+            let variant_idx = stream_item_type_map.get(&type_str).copied().unwrap_or(0);
+            let stream_variant_name =
+                format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
 
             // Use the method's varlink name for the enum variant.
             let method_variant_name = format_ident!("{}", method.varlink_name);
