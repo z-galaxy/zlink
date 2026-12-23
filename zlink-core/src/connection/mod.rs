@@ -286,6 +286,9 @@ where
     /// the next calls: the call fails with [`Error::ProtocolViolation`] then, and the connection
     /// receives nothing after it (see [`ReadConnection`]).
     ///
+    /// A `oneway` call gets no reply (see [`Call::oneway`]), so this returns an empty one once the
+    /// call is sent.
+    ///
     /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn call_method<'r, Method, ReplyParams, ReplyError>(
         &'r mut self,
@@ -301,6 +304,14 @@ where
         self.send_call(call, fds).await?;
         #[cfg(not(feature = "std"))]
         self.send_call(call).await?;
+
+        if call.oneway() {
+            let reply = Ok(Reply::new(None));
+            #[cfg(feature = "std")]
+            return Ok((reply, vec![]));
+            #[cfg(not(feature = "std"))]
+            return Ok(reply);
+        }
 
         self.read
             .receive_reply_to(

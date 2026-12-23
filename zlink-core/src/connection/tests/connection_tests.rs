@@ -254,6 +254,35 @@ async fn call_method_takes_an_error_reply_for_the_last() {
     assert_eq!(reply.unwrap().parameters(), Some(&Sum { sum: 100 }));
 }
 
+#[tokio::test]
+async fn call_method_returns_an_empty_reply_to_a_oneway_call() {
+    use crate::Call;
+
+    // The service doesn't answer the oneway call, only the one after it.
+    let socket = MockSocket::with_responses(&[r#"{"parameters":{"sum":100}}"#]);
+    let mut conn = Connection::new(socket);
+
+    let call = Call::new(Add { a: 1, b: 2 }).set_oneway(true);
+    let (reply, _fds) = conn
+        .call_method::<_, Sum, AddError>(&call, [])
+        .await
+        .unwrap();
+    let reply = reply.unwrap();
+    assert_eq!(reply.parameters(), None);
+    assert_eq!(reply.continues(), None);
+    assert_eq!(
+        conn.write().write_half().written_data(),
+        b"{\"a\":1,\"b\":2,\"oneway\":true}\0"
+    );
+
+    let call = Call::new(Add { a: 50, b: 50 });
+    let (reply, _fds) = conn
+        .call_method::<_, Sum, AddError>(&call, [])
+        .await
+        .unwrap();
+    assert_eq!(reply.unwrap().parameters(), Some(&Sum { sum: 100 }));
+}
+
 #[derive(Debug, serde::Serialize)]
 struct Add {
     a: u32,
