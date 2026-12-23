@@ -327,7 +327,7 @@ mod std {
             let json = alloc::format!(r#"{{"method":{name}}}"#);
             let err = serde_json::from_str::<Call<Value>>(&json).unwrap_err();
             assert!(
-                err.to_string().contains("expected the name of a method"),
+                err.to_string().contains("expected a string"),
                 "{json}: {err}"
             );
         }

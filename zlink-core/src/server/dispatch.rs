@@ -1,7 +1,7 @@
 //! What the code that the `Service` derive macro generates needs to find the interface of a method
 //! call before deserializing its parameters. Not part of the public API.
 
-use alloc::{borrow::Cow, boxed::Box, string::String};
+use alloc::boxed::Box;
 use core::{fmt, marker::PhantomData};
 
 use serde::{
@@ -11,13 +11,14 @@ use serde::{
     },
 };
 use serde_json::value::RawValue;
+pub use zcheapstr::CheapStr;
 
 use crate::idl;
 
 /// A method call whose method is known, and whose parameters are yet to be deserialized.
 #[derive(Debug)]
 pub struct Pending<'de, A> {
-    method: Cow<'de, str>,
+    method: CheapStr<'de>,
     rest: Rest<'de, A>,
 }
 
@@ -39,18 +40,13 @@ where
     while let Some(key) = map.next_key()? {
         match key {
             Key::Method if first => {
-                let Str(method) = map.next_value()?;
-
                 return Ok(Pending {
-                    method,
+                    method: map.next_value()?,
                     rest: Rest::Map(map),
                 });
             }
             Key::Method if method.is_some() => return Err(de::Error::duplicate_field("method")),
-            Key::Method => {
-                let Str(value) = map.next_value()?;
-                method = Some(value);
-            }
+            Key::Method => method = Some(map.next_value()?),
             Key::Parameters if has_parameters => {
                 return Err(de::Error::duplicate_field("parameters"));
             }
@@ -107,7 +103,7 @@ where
 
     /// Skip what's left of the call, whose method no interface has, and give the name of that
     /// method.
-    pub fn skip(self) -> Result<Cow<'de, str>, A::Error> {
+    pub fn skip(self) -> Result<CheapStr<'de>, A::Error> {
         if let Rest::Map(mut rest) = self.rest {
             while rest
                 .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
@@ -201,36 +197,6 @@ impl<'de> Deserialize<'de> for Key {
         }
 
         deserializer.deserialize_identifier(KeyVisitor)
-    }
-}
-
-/// A string that borrows from the input if it can.
-struct Str<'de>(Cow<'de, str>);
-
-impl<'de> Deserialize<'de> for Str<'de> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrVisitor;
-
-        impl<'de> Visitor<'de> for StrVisitor {
-            type Value = Str<'de>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a string")
-            }
-
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(Str(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Str(Cow::Owned(String::from(v))))
-            }
-        }
-
-        deserializer.deserialize_str(StrVisitor)
     }
 }
 
@@ -468,7 +434,7 @@ mod tests {
     #[derive(Debug)]
     enum Parsed<'a> {
         Get(Method<'a>),
-        Unknown(Cow<'a, str>),
+        Unknown(CheapStr<'a>),
     }
 
     impl<'de> Deserialize<'de> for Parsed<'de> {
