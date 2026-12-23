@@ -79,9 +79,9 @@ pub(crate) fn skip_unknown_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::R
     Ok(())
 }
 
-/// Extract doc comments from attributes.
+/// Extract the lines of the doc comments from attributes.
 ///
-/// Each `#[doc = "..."]` attribute becomes a single comment string.
+/// A comment in the IDL has a single line.
 #[cfg(feature = "introspection")]
 pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
     let mut comments = Vec::new();
@@ -90,14 +90,14 @@ pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
         if attr.path().is_ident("doc") {
             // Try different parsing methods
             if let Ok(lit_str) = attr.parse_args::<syn::LitStr>() {
-                comments.push(lit_str.value());
+                comments.extend(comment_lines(&lit_str.value()));
             } else if let syn::Meta::NameValue(meta_name_value) = &attr.meta
                 && let syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(lit_str),
                     ..
                 }) = &meta_name_value.value
             {
-                comments.push(lit_str.value());
+                comments.extend(comment_lines(&lit_str.value()));
             }
         }
     }
@@ -333,6 +333,12 @@ pub(crate) fn has_zlink_bool_attr(attrs: &[Attribute], key: &str) -> bool {
         }
     }
     false
+}
+
+/// The lines of a doc comment.
+#[cfg(feature = "introspection")]
+fn comment_lines(doc: &str) -> impl Iterator<Item = String> {
+    doc.split('\n').map(str::to_string)
 }
 
 #[cfg(test)]
