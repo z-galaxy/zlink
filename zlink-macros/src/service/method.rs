@@ -2,11 +2,14 @@
 
 use proc_macro2::TokenStream;
 use syn::{
-    Attribute, Error, Expr, GenericArgument, Ident, ImplItemFn, Lit, LitStr, Meta, PathArguments,
-    ReturnType, Type, parse::Parse,
+    Attribute, Error, GenericArgument, Ident, ImplItemFn, LitStr, Meta, PathArguments, ReturnType,
+    Type, parse::Parse,
 };
 
-use crate::naming::{self, Grammar, NameSource};
+use crate::{
+    naming::{self, Grammar, NameSource},
+    utils::{extract_zlink_attrs, parse_rename_value},
+};
 
 use super::types::ParamInfo;
 
@@ -110,10 +113,10 @@ impl MethodInfo {
 
         // Extract parameters (skip self).
         let mut params = Vec::new();
-        for (idx, arg) in method.sig.inputs.iter().skip(1).enumerate() {
+        for (idx, arg) in method.sig.inputs.iter_mut().skip(1).enumerate() {
             // Extract the zlink attributes of the parameter.
             let param_attrs = match arg {
-                syn::FnArg::Typed(pat_type) => extract_param_attrs(&pat_type.attrs)?,
+                syn::FnArg::Typed(pat_type) => ParamAttrs::extract(&mut pat_type.attrs)?,
                 syn::FnArg::Receiver(_) => ParamAttrs::default(),
             };
             if param_attrs.is_connection {
@@ -500,7 +503,7 @@ impl MethodAttrs {
             indices_to_remove.push(i);
 
             let Meta::List(list) = &attr.meta else {
-                continue;
+                return Err(Error::new_spanned(attr, "expected `#[zlink(...)]`"));
             };
 
             if list.tokens.is_empty() {
@@ -575,42 +578,15 @@ struct ParamAttrs {
 }
 
 impl ParamAttrs {
-    /// Whether the parameter has any of the attributes.
-    fn is_any(&self) -> bool {
-        self.rename.is_some()
-            || self.is_peer_info
-            || self.is_connection
-            || self.is_fds
-            || self.is_fd_index
-            || self.is_state
-    }
-}
+    /// Extract parameter attributes from a parameter's attribute list, removing processed
+    /// attributes.
+    fn extract(attrs: &mut Vec<Attribute>) -> Result<Self, Error> {
+        let mut result = Self::default();
 
-/// Extract zlink attributes from parameter attributes.
-fn extract_param_attrs(attrs: &[Attribute]) -> Result<ParamAttrs, Error> {
-    let mut result = ParamAttrs::default();
-
-    for attr in attrs {
-        if !attr.path().is_ident("zlink") {
-            continue;
-        }
-
-        let Meta::List(list) = &attr.meta else {
-            continue;
-        };
-
-        let nested = list.parse_args_with(
-            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-        )?;
-
-        for meta in nested {
+        for meta in extract_zlink_attrs(attrs)? {
             match &meta {
                 Meta::NameValue(nv) if nv.path.is_ident("rename") => {
-                    if let Expr::Lit(expr_lit) = &nv.value
-                        && let Lit::Str(lit_str) = &expr_lit.lit
-                    {
-                        result.rename = Some(lit_str.clone());
-                    }
+                    result.rename = parse_rename_value(&nv.value)?;
                 }
                 Meta::Path(path) if path.is_ident("peer_info") => {
                     result.is_peer_info = true;
@@ -634,12 +610,27 @@ fn extract_param_attrs(attrs: &[Attribute]) -> Result<ParamAttrs, Error> {
                 Meta::Path(path) if path.is_ident("state") => {
                     result.is_state = true;
                 }
-                _ => {}
+                _ => {
+                    return Err(Error::new_spanned(
+                        &meta,
+                        "unknown zlink attribute on parameter",
+                    ));
+                }
             }
         }
+
+        Ok(result)
     }
 
-    Ok(result)
+    /// Whether the parameter has any of the attributes.
+    fn is_any(&self) -> bool {
+        self.rename.is_some()
+            || self.is_peer_info
+            || self.is_connection
+            || self.is_fds
+            || self.is_fd_index
+            || self.is_state
+    }
 }
 
 /// Check that a `#[zlink(state)]` parameter is a reference and receives nothing else.
@@ -908,6 +899,7 @@ pub(super) fn extract_first_tuple_element(ty: &Type) -> Option<Type> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proc_macro2::{Delimiter, Group};
     use quote::{ToTokens, quote};
     use syn::{FnArg, parse_quote};
 
@@ -947,6 +939,76 @@ mod tests {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains("expected `,`"), "{err}");
+        }
+    }
+
+    #[test]
+    fn param_attributes_that_are_unknown_are_refused() {
+        for (params, message) in [
+            (
+                quote! { #[zlink(renamed = "fileIndex")] file: u32 },
+                "unknown zlink attribute on parameter",
+            ),
+            (
+                quote! { #[zlink(rename = "fileIndex", index)] file: u32 },
+                "unknown zlink attribute on parameter",
+            ),
+            (
+                quote! { #[zlink(fds = 2)] fds: Vec<OwnedFd> },
+                "unknown zlink attribute on parameter",
+            ),
+            (
+                quote! { #[zlink(rename = fileIndex)] file: u32 },
+                "rename value must be a string literal",
+            ),
+            (quote! { #[zlink] file: u32 }, "expected `#[zlink(...)]`"),
+            (
+                quote! { #[zlink = "fileIndex"] file: u32 },
+                "expected `#[zlink(...)]`",
+            ),
+        ] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self, #params) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{params}` must be rejected");
+            };
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn param_rename_from_a_macro_is_taken() {
+        // A `macro_rules` macro passes a literal on in an invisible group, which stays around the
+        // value of a `rename` where more follows it in the attribute.
+        let name = Group::new(Delimiter::None, quote! { "fileIndex" });
+        let mut method: ImplItemFn = parse_quote! {
+            async fn probe(&self, #[zlink(rename = #name,)] file: u32) {}
+        };
+        let mut interface = Some("org.example.probe".to_owned());
+
+        let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+        assert_eq!(method.params[0].wire_name(), "fileIndex");
+    }
+
+    #[test]
+    fn method_attributes_without_arguments_are_refused() {
+        for attr in [quote! { #[zlink] }, quote! { #[zlink = "Probe"] }] {
+            let mut method: ImplItemFn = parse_quote! {
+                #attr
+                async fn probe(&self) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{attr}` must be rejected");
+            };
+            assert!(
+                err.to_string().contains("expected `#[zlink(...)]`"),
+                "{err}"
+            );
         }
     }
 

@@ -1,7 +1,7 @@
 //! What the code that the `Service` derive macro generates needs to find the interface of a method
 //! call before deserializing its parameters. Not part of the public API.
 
-use alloc::{borrow::Cow, boxed::Box, string::String};
+use alloc::boxed::Box;
 use core::{fmt, marker::PhantomData};
 
 use serde::{
@@ -11,13 +11,14 @@ use serde::{
     },
 };
 use serde_json::value::RawValue;
+pub use zcheapstr::CheapStr;
 
-use crate::idl;
+use crate::{call::deserialize_name, idl};
 
 /// A method call whose method is known, and whose parameters are yet to be deserialized.
 #[derive(Debug)]
 pub struct Pending<'de, A> {
-    method: Cow<'de, str>,
+    method: CheapStr<'de>,
     rest: Rest<'de, A>,
 }
 
@@ -39,18 +40,13 @@ where
     while let Some(key) = map.next_key()? {
         match key {
             Key::Method if first => {
-                let Str(method) = map.next_value()?;
-
                 return Ok(Pending {
-                    method,
+                    method: map.next_value()?,
                     rest: Rest::Map(map),
                 });
             }
             Key::Method if method.is_some() => return Err(de::Error::duplicate_field("method")),
-            Key::Method => {
-                let Str(value) = map.next_value()?;
-                method = Some(value);
-            }
+            Key::Method => method = Some(map.next_value()?),
             Key::Parameters if has_parameters => {
                 return Err(de::Error::duplicate_field("parameters"));
             }
@@ -88,7 +84,7 @@ where
     where
         T: Deserialize<'de>,
     {
-        let method = Some(&*self.method);
+        let method = Some(&self.method);
 
         match self.rest {
             Rest::Map(inner) => T::deserialize(MapAccessDeserializer::new(Replay {
@@ -107,7 +103,7 @@ where
 
     /// Skip what's left of the call, whose method no interface has, and give the name of that
     /// method.
-    pub fn skip(self) -> Result<Cow<'de, str>, A::Error> {
+    pub fn skip(self) -> Result<CheapStr<'de>, A::Error> {
         if let Rest::Map(mut rest) = self.rest {
             while rest
                 .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
@@ -204,46 +200,16 @@ impl<'de> Deserialize<'de> for Key {
     }
 }
 
-/// A string that borrows from the input if it can.
-struct Str<'de>(Cow<'de, str>);
-
-impl<'de> Deserialize<'de> for Str<'de> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrVisitor;
-
-        impl<'de> Visitor<'de> for StrVisitor {
-            type Value = Str<'de>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a string")
-            }
-
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(Str(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Str(Cow::Owned(String::from(v))))
-            }
-        }
-
-        deserializer.deserialize_str(StrVisitor)
-    }
-}
-
 /// A map that gives the `method` field of a call again, then the fields after it, from `inner`.
-struct Replay<'a, A> {
+struct Replay<'a, 'de, A> {
     /// The method, until its key is given.
-    method: Option<&'a str>,
+    method: Option<&'a CheapStr<'de>>,
     /// The method, between its key and its value.
-    value: Option<&'a str>,
+    value: Option<&'a CheapStr<'de>>,
     inner: A,
 }
 
-impl<'de, A> MapAccess<'de> for Replay<'_, A>
+impl<'de, A> MapAccess<'de> for Replay<'_, 'de, A>
 where
     A: MapAccess<'de>,
 {
@@ -266,7 +232,7 @@ where
         V: DeserializeSeed<'de>,
     {
         match self.value.take() {
-            Some(method) => seed.deserialize(method.into_deserializer()),
+            Some(method) => deserialize_name(method, seed),
             None => self.inner.next_value_seed(seed),
         }
     }
@@ -275,9 +241,9 @@ where
 /// A map that gives the `method` field of a call that was read in full, then its `parameters`.
 struct Read<'a, 'de, E> {
     /// The method, until its key is given.
-    method: Option<&'a str>,
+    method: Option<&'a CheapStr<'de>>,
     /// The method, between its key and its value.
-    value: Option<&'a str>,
+    value: Option<&'a CheapStr<'de>>,
     parameters: Option<&'de RawValue>,
     error: PhantomData<E>,
 }
@@ -309,7 +275,7 @@ where
         V: DeserializeSeed<'de>,
     {
         if let Some(method) = self.value.take() {
-            return seed.deserialize(method.into_deserializer());
+            return deserialize_name(method, seed);
         }
         let Some(parameters) = self.parameters.take() else {
             return Err(E::custom("value of a method call requested before its key"));
@@ -379,6 +345,26 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    #[test]
+    fn method_name_in_a_newtype_or_an_option() {
+        // The method type gets the name of the method as it does from the call itself, whatever it
+        // takes it as.
+        for json in [
+            r#"{"method":"org.example.Get","parameters":{"key":"a"}}"#,
+            r#"{"parameters":{"key":"a"},"method":"org.example.Get"}"#,
+        ] {
+            let call: Finished<Named<Newtype<'_>>> = serde_json::from_str(json).unwrap();
+            assert_eq!(call.0.method, Newtype("org.example.Get"), "{json}");
+            let call: Finished<Named<Option<&str>>> = serde_json::from_str(json).unwrap();
+            assert_eq!(call.0.method, Some("org.example.Get"), "{json}");
+        }
+
+        // Also where the name has escapes, which keep it from being borrowed.
+        let json = r#"{"method":"org.example.\u0047et","parameters":{"key":"a"}}"#;
+        let call: Finished<Named<Option<String>>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.0.method.as_deref(), Some("org.example.Get"));
     }
 
     #[test]
@@ -468,7 +454,7 @@ mod tests {
     #[derive(Debug)]
     enum Parsed<'a> {
         Get(Method<'a>),
-        Unknown(Cow<'a, str>),
+        Unknown(CheapStr<'a>),
     }
 
     impl<'de> Deserialize<'de> for Parsed<'de> {
@@ -501,4 +487,49 @@ mod tests {
             deserializer.deserialize_map(ParsedVisitor)
         }
     }
+
+    // A call that is deserialized as `T` once its method is known.
+    #[derive(Debug)]
+    struct Finished<T>(T);
+
+    impl<'de, T> Deserialize<'de> for Finished<T>
+    where
+        T: Deserialize<'de>,
+    {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct FinishedVisitor<T>(PhantomData<T>);
+
+            impl<'de, T> Visitor<'de> for FinishedVisitor<T>
+            where
+                T: Deserialize<'de>,
+            {
+                type Value = Finished<T>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a method call")
+                }
+
+                fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    start(map)?.finish().map(Finished)
+                }
+            }
+
+            deserializer.deserialize_map(FinishedVisitor(PhantomData))
+        }
+    }
+
+    // A method type that takes the name of the method as `N`, such as a newtype or an option.
+    #[derive(Debug, Deserialize)]
+    struct Named<N> {
+        method: N,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Newtype<'a>(&'a str);
 }

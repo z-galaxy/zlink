@@ -2,7 +2,6 @@
 //! don't fit their methods.
 
 use alloc::{
-    borrow::Cow,
     string::{String, ToString},
     vec::{self, Vec},
 };
@@ -11,14 +10,14 @@ use core::{fmt, marker::PhantomData};
 use serde::{
     Deserialize, Deserializer,
     de::{
-        self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor,
-        value::{BorrowedStrDeserializer, MapAccessDeserializer},
+        self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
     },
     forward_to_deserialize_any,
 };
 use serde_json::value::RawValue;
+use zcheapstr::CheapStr;
 
-use super::{Call, de::MethodName};
+use super::{Call, de::deserialize_name};
 
 /// A method call that a server received.
 #[derive(Debug)]
@@ -82,7 +81,7 @@ where
 #[derive(Debug, Deserialize)]
 struct Envelope<'a> {
     #[serde(borrow)]
-    method: Cow<'a, str>,
+    method: CheapStr<'a>,
     // Like the method types, this takes `null` parameters for none.
     #[serde(borrow)]
     parameters: Option<Parameters<'a>>,
@@ -91,7 +90,7 @@ struct Envelope<'a> {
 /// The parameters of a method call, by name, in the order that they come in, those passed more
 /// than once as often as they are, for the method type to tell.
 #[derive(Debug, Default)]
-struct Parameters<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
+struct Parameters<'a>(Vec<(CheapStr<'a>, &'a RawValue)>);
 
 impl<'de: 'a, 'a> Deserialize<'de> for Parameters<'a> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -112,8 +111,8 @@ impl<'de: 'a, 'a> Deserialize<'de> for Parameters<'a> {
                 A: MapAccess<'de>,
             {
                 let mut parameters = Vec::new();
-                while let Some((Name(name), value)) = map.next_entry()? {
-                    parameters.push((name, value));
+                while let Some(parameter) = map.next_entry()? {
+                    parameters.push(parameter);
                 }
 
                 Ok(Parameters(parameters))
@@ -123,10 +122,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for Parameters<'a> {
         deserializer.deserialize_map(ParametersVisitor(PhantomData))
     }
 }
-
-/// The name of a parameter, which borrows from the input unless it has escapes.
-#[derive(Debug, Deserialize)]
-struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
 
 /// Why a method type fails to be deserialized from a method call.
 #[derive(Debug)]
@@ -184,7 +179,7 @@ impl de::Error for Mismatch {
 /// reports the parameters that it needs as missing, rather than the `parameters` themselves.
 struct CallAccess<'de> {
     /// The method, until its value is given.
-    method: Option<Cow<'de, str>>,
+    method: Option<CheapStr<'de>>,
     /// The parameters, until their value is given.
     parameters: Option<Parameters<'de>>,
     /// The value to give next, between its key and itself.
@@ -193,7 +188,7 @@ struct CallAccess<'de> {
 
 /// The value of a member of a [`CallAccess`].
 enum CallValue<'de> {
-    Method(Cow<'de, str>),
+    Method(CheapStr<'de>),
     Parameters(Parameters<'de>),
 }
 
@@ -222,7 +217,7 @@ impl<'de> MapAccess<'de> for CallAccess<'de> {
     {
         match self.value.take() {
             // The method type gets the name as it does from the call itself.
-            Some(CallValue::Method(method)) => deserialize_str(&method, MethodName(seed)),
+            Some(CallValue::Method(method)) => deserialize_name(&method, seed),
             Some(CallValue::Parameters(parameters)) => seed
                 .deserialize(ParametersDeserializer {
                     parameters: parameters.0.into_iter(),
@@ -241,9 +236,9 @@ impl<'de> MapAccess<'de> for CallAccess<'de> {
 /// The parameters of a method call, as an object, or an option of one, of which each value is
 /// deserialized from the JSON of the parameter.
 struct ParametersDeserializer<'de> {
-    parameters: vec::IntoIter<(Cow<'de, str>, &'de RawValue)>,
+    parameters: vec::IntoIter<(CheapStr<'de>, &'de RawValue)>,
     /// The parameter whose value to give next, between its key and its value.
-    value: Option<(Cow<'de, str>, &'de RawValue)>,
+    value: Option<(CheapStr<'de>, &'de RawValue)>,
 }
 
 impl<'de> Deserializer<'de> for ParametersDeserializer<'de> {
@@ -291,7 +286,7 @@ impl<'de> MapAccess<'de> for ParametersDeserializer<'de> {
         let Some((name, value)) = self.parameters.next() else {
             return Ok(None);
         };
-        let key = deserialize_str(&name, seed)?;
+        let key = deserialize_name(&name, seed)?;
         self.value = Some((name, value));
 
         Ok(Some(key))
@@ -307,18 +302,7 @@ impl<'de> MapAccess<'de> for ParametersDeserializer<'de> {
 
         // Whatever is wrong with the value, it's the parameter that's invalid.
         seed.deserialize(&mut serde_json::Deserializer::from_str(value.get()))
-            .map_err(|_| Mismatch::Parameter(name.into_owned()))
-    }
-}
-
-/// Deserialize `seed` from `s`, as a string borrowed from the input if `s` is.
-fn deserialize_str<'de, S>(s: &Cow<'de, str>, seed: S) -> Result<S::Value, Mismatch>
-where
-    S: DeserializeSeed<'de>,
-{
-    match s {
-        Cow::Borrowed(s) => seed.deserialize(BorrowedStrDeserializer::new(s)),
-        Cow::Owned(s) => seed.deserialize(s.as_str().into_deserializer()),
+            .map_err(|_| Mismatch::Parameter(name.into()))
     }
 }
 

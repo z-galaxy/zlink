@@ -24,7 +24,10 @@ where
 }
 
 /// Errors that can occur during serialization.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Every serialization step returns this type, so keep it small. A `serde_json::Error` stores its
+/// details behind a pointer.
+#[derive(Debug)]
 pub enum Error {
     /// Key must be a string.
     KeyMustBeAString,
@@ -33,6 +36,8 @@ pub enum Error {
     /// A float is NaN or infinite, which JSON can't represent, and the Varlink specification
     /// forbids sending.
     NonFiniteFloat,
+    /// The value failed to serialize itself, with this error of its own.
+    Custom(serde_json::Error),
 }
 
 impl Display for Error {
@@ -41,15 +46,14 @@ impl Display for Error {
             Error::KeyMustBeAString => write!(f, "key must be a string"),
             Error::BufferTooSmall => write!(f, "buffer too small"),
             Error::NonFiniteFloat => write!(f, "NaN and infinite floats can't be sent"),
+            Error::Custom(e) => e.fmt(f),
         }
     }
 }
 
 impl ser::Error for Error {
-    fn custom<T: Display>(_msg: T) -> Self {
-        // For simplicity in no-std, we don't support custom messages.
-        // Default to KeyMustBeAString for generic errors.
-        Error::KeyMustBeAString
+    fn custom<T: Display>(msg: T) -> Self {
+        Error::Custom(ser::Error::custom(msg))
     }
 }
 
@@ -1357,15 +1361,15 @@ mod tests {
     fn non_finite_floats() {
         let mut buf = [0u8; 128];
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(to_slice(&value, &mut buf), Err(Error::NonFiniteFloat));
+            let result = to_slice(&value, &mut buf);
+            assert!(matches!(result, Err(Error::NonFiniteFloat)), "{result:?}");
         }
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(to_slice(&value, &mut buf), Err(Error::NonFiniteFloat));
+            let result = to_slice(&value, &mut buf);
+            assert!(matches!(result, Err(Error::NonFiniteFloat)), "{result:?}");
         }
-        assert_eq!(
-            to_slice(&Some(f64::NAN), &mut buf),
-            Err(Error::NonFiniteFloat)
-        );
+        let result = to_slice(&Some(f64::NAN), &mut buf);
+        assert!(matches!(result, Err(Error::NonFiniteFloat)), "{result:?}");
     }
 
     #[test]

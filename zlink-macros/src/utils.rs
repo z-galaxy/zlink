@@ -1,6 +1,8 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Attribute, Error, Type};
+#[cfg(any(feature = "proxy", feature = "service"))]
+use syn::{Expr, ExprLit, Lit, LitStr, Meta, Token, punctuated::Punctuated};
 #[cfg(feature = "introspection")]
 use syn::{GenericArgument, PathArguments};
 
@@ -79,9 +81,57 @@ pub(crate) fn skip_unknown_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::R
     Ok(())
 }
 
-/// Extract doc comments from attributes.
+/// Take the `zlink` attributes out of a list of attributes, and hand out their arguments together,
+/// as those of a single attribute, so that an argument repeated in two of them is a duplicate.
 ///
-/// Each `#[doc = "..."]` attribute becomes a single comment string.
+/// Fails on an attribute that has no list of arguments, or whose arguments don't parse, so that a
+/// mistake in one of them isn't taken for the absence of all of them.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn extract_zlink_attrs(
+    attrs: &mut Vec<Attribute>,
+) -> Result<Punctuated<Meta, Token![,]>, Error> {
+    let mut meta_items = Punctuated::new();
+    for attr in attrs.extract_if(.., |attr| attr.path().is_ident("zlink")) {
+        let Meta::List(list) = &attr.meta else {
+            return Err(Error::new_spanned(&attr, "expected `#[zlink(...)]`"));
+        };
+        meta_items.extend(list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?);
+    }
+
+    Ok(meta_items)
+}
+
+/// Parse a rename value from an expression.
+///
+/// The literal is kept, not just its value, so a bad name can be reported against the span the
+/// user wrote it at.
+///
+/// A `macro_rules` macro passes a literal on in an invisible group, which stays around the value
+/// where more follows it in the attribute, as in `#[zlink(rename = $name, oneway)]`, so the value
+/// is taken out of its groups first.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn parse_rename_value(expr: &Expr) -> Result<Option<LitStr>, Error> {
+    let mut value = expr;
+    while let Expr::Group(group) = value {
+        value = &group.expr;
+    }
+
+    match value {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit_str),
+            ..
+        }) => Ok(Some(lit_str.clone())),
+        _ => Err(Error::new_spanned(
+            expr,
+            "rename value must be a string literal",
+        )),
+    }
+}
+
+/// Extract the lines of the doc comments from attributes.
+///
+/// A comment in the IDL has a single line, which starts with a space after its `#`, so each line is
+/// without the one that follows its `///`.
 #[cfg(feature = "introspection")]
 pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
     let mut comments = Vec::new();
@@ -90,14 +140,14 @@ pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
         if attr.path().is_ident("doc") {
             // Try different parsing methods
             if let Ok(lit_str) = attr.parse_args::<syn::LitStr>() {
-                comments.push(lit_str.value());
+                comments.extend(comment_lines(&lit_str.value()));
             } else if let syn::Meta::NameValue(meta_name_value) = &attr.meta
                 && let syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(lit_str),
                     ..
                 }) = &meta_name_value.value
             {
-                comments.push(lit_str.value());
+                comments.extend(comment_lines(&lit_str.value()));
             }
         }
     }
@@ -105,21 +155,25 @@ pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
     comments
 }
 
-/// Recursively removes all lifetimes from a type.
+/// The type of a field of `self_type`, in a form that's also valid outside of the declaration of
+/// `self_type`: with all lifetimes elided, and with `self_type` in place of `Self`.
 #[cfg(feature = "introspection")]
-pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
+pub(crate) fn standalone_type(ty: &Type, self_type: &Type) -> Type {
     match ty {
         Type::Reference(type_ref) => Type::Reference(syn::TypeReference {
             attrs: type_ref.attrs.clone(),
             and_token: type_ref.and_token,
             lifetime: None,
             mutability: type_ref.mutability,
-            elem: Box::new(remove_lifetimes_from_type(&type_ref.elem)),
+            elem: Box::new(standalone_type(&type_ref.elem, self_type)),
         }),
+        Type::Path(type_path) if type_path.path.is_ident("Self") => {
+            standalone_type(self_type, self_type)
+        }
         Type::Path(type_path) => {
             let mut new_type_path = type_path.clone();
             if let Some(ref mut qself) = new_type_path.qself {
-                *qself.ty = remove_lifetimes_from_type(&qself.ty);
+                *qself.ty = standalone_type(&qself.ty, self_type);
             }
             for segment in &mut new_type_path.path.segments {
                 match &mut segment.arguments {
@@ -129,9 +183,9 @@ pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
                         for arg in args.args.iter() {
                             match arg {
                                 GenericArgument::Type(ty) => {
-                                    new_args.push(GenericArgument::Type(
-                                        remove_lifetimes_from_type(ty),
-                                    ));
+                                    new_args.push(GenericArgument::Type(standalone_type(
+                                        ty, self_type,
+                                    )));
                                 }
                                 GenericArgument::Lifetime(_) => {
                                     // Replace with elided lifetime '_
@@ -149,10 +203,10 @@ pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
                     }
                     PathArguments::Parenthesized(args) => {
                         for input in &mut args.inputs {
-                            input.ty = remove_lifetimes_from_type(&input.ty);
+                            input.ty = standalone_type(&input.ty, self_type);
                         }
                         if let syn::ReturnType::Type(_, ref mut output) = args.output {
-                            **output = remove_lifetimes_from_type(output);
+                            **output = standalone_type(output, self_type);
                         }
                     }
                     PathArguments::None => {}
@@ -163,33 +217,33 @@ pub(crate) fn remove_lifetimes_from_type(ty: &Type) -> Type {
         Type::Tuple(type_tuple) => {
             let mut new_type_tuple = type_tuple.clone();
             for elem in &mut new_type_tuple.elems {
-                *elem = remove_lifetimes_from_type(elem);
+                *elem = standalone_type(elem, self_type);
             }
             Type::Tuple(new_type_tuple)
         }
         Type::Array(type_array) => {
             let mut new_type_array = type_array.clone();
-            *new_type_array.elem = remove_lifetimes_from_type(&type_array.elem);
+            *new_type_array.elem = standalone_type(&type_array.elem, self_type);
             Type::Array(new_type_array)
         }
         Type::Slice(type_slice) => {
             let mut new_type_slice = type_slice.clone();
-            *new_type_slice.elem = remove_lifetimes_from_type(&type_slice.elem);
+            *new_type_slice.elem = standalone_type(&type_slice.elem, self_type);
             Type::Slice(new_type_slice)
         }
         Type::Ptr(type_ptr) => {
             let mut new_type_ptr = type_ptr.clone();
-            *new_type_ptr.elem = remove_lifetimes_from_type(&type_ptr.elem);
+            *new_type_ptr.elem = standalone_type(&type_ptr.elem, self_type);
             Type::Ptr(new_type_ptr)
         }
         Type::Group(type_group) => {
             let mut new_type_group = type_group.clone();
-            *new_type_group.elem = remove_lifetimes_from_type(&type_group.elem);
+            *new_type_group.elem = standalone_type(&type_group.elem, self_type);
             Type::Group(new_type_group)
         }
         Type::Paren(type_paren) => {
             let mut new_type_paren = type_paren.clone();
-            *new_type_paren.elem = remove_lifetimes_from_type(&type_paren.elem);
+            *new_type_paren.elem = standalone_type(&type_paren.elem, self_type);
             Type::Paren(new_type_paren)
         }
         // For types that don't contain other types or lifetimes, return as-is
@@ -333,6 +387,13 @@ pub(crate) fn has_zlink_bool_attr(attrs: &[Attribute], key: &str) -> bool {
         }
     }
     false
+}
+
+/// The lines of a doc comment, each without the space that it starts with, if any.
+#[cfg(feature = "introspection")]
+fn comment_lines(doc: &str) -> impl Iterator<Item = String> {
+    doc.split('\n')
+        .map(|line| line.strip_prefix(' ').unwrap_or(line).to_string())
 }
 
 #[cfg(test)]

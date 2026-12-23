@@ -125,7 +125,7 @@ async fn receive_calls_with_fds_among_other_calls() {
     let reads = [
         ([call(1), call(2)].concat(), vec![fd()]),
         ([&call(3), &call4[..10]].concat(), vec![fd(), fd()]),
-        (call4[10..].to_vec(), vec![]),
+        ([&call4[10..], &call(5)].concat(), vec![fd()]),
     ];
     // BSD-derived kernels start the read that returns the FDs with the data written along with them
     // and can return the data written after them in the same read.
@@ -135,10 +135,11 @@ async fn receive_calls_with_fds_among_other_calls() {
         ([call(2), call(3)].concat(), vec![fd()]),
         (call4[..10].to_vec(), vec![fd(), fd()]),
         (call4[10..].to_vec(), vec![]),
+        (call(5), vec![fd()]),
     ];
     let mut conn = receiving(ScriptedReadHalf(reads.into()));
 
-    for (value, fd_count) in [(1, 0), (2, 1), (3, 0), (4, 2)] {
+    for (value, fd_count) in [(1, 0), (2, 1), (3, 0), (4, 2), (5, 1)] {
         let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
         assert_eq!(call.method(), &TestMethod::Test { value });
         assert_eq!(fds.len(), fd_count, "FDs received with call {value}");
@@ -171,6 +172,29 @@ async fn receive_partially_read_call_with_fds() {
         let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
         assert_eq!(call.method(), &TestMethod::Test { value });
         assert_eq!(fds.len(), fd_count, "FDs received with call {value}");
+    }
+}
+
+/// File descriptors that come in the middle of a call, or with its end, are closed, and the
+/// connection receives nothing after them.
+#[tokio::test]
+async fn receive_call_with_fds_after_its_start() {
+    let call = call(1);
+    for part in [&call[10..20], &call[10..]] {
+        let (sent, kept) = UnixStream::pair().unwrap();
+        let reads = [&call[..10], part];
+        let (read, _write) =
+            MockSocket::with_reads(&reads, vec![vec![], vec![sent.into()]]).split();
+        let mut conn = receiving(read);
+
+        for _ in 0..2 {
+            let result = conn.receive_call::<TestMethod>().await;
+            assert!(
+                matches!(result, Err(crate::Error::ProtocolViolation)),
+                "{result:?}"
+            );
+        }
+        assert!(peer_closed(&kept));
     }
 }
 

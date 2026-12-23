@@ -145,9 +145,6 @@ fn expand(attr: TokenStream, input: TokenStream, mode: Mode) -> Result<TokenStre
     // Strip generics from the original impl block - they are only for the Service impl.
     output_impl.generics = Default::default();
 
-    // Remove zlink attributes from method parameters.
-    remove_zlink_param_attrs(&mut output_impl);
-
     // Add `+ 'static` to streaming methods with `impl Trait` return types. This is required
     // because the returned stream must outlive the `handle` call (it's stored in a Vec and polled
     // independently). In Rust edition 2024, `impl Trait` captures all in-scope lifetimes by
@@ -183,23 +180,6 @@ fn validate_impl(item_impl: &ItemImpl, mode: Mode) -> Result<(), Error> {
     }
 
     Ok(())
-}
-
-/// Remove `#[zlink(...)]` attributes from method parameters.
-fn remove_zlink_param_attrs(item_impl: &mut ItemImpl) {
-    for item in &mut item_impl.items {
-        let ImplItem::Fn(method) = item else {
-            continue;
-        };
-
-        for arg in &mut method.sig.inputs {
-            let syn::FnArg::Typed(pat_type) = arg else {
-                continue;
-            };
-
-            pat_type.attrs.retain(|attr| !attr.path().is_ident("zlink"));
-        }
-    }
 }
 
 /// Add `+ 'static` bound to streaming methods that return `impl Trait`.

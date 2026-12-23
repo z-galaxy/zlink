@@ -118,7 +118,10 @@ impl<'a> Codegen<'a> {
             quote! { #krate::varlink_service::Method<'de> },
         )];
         variants.extend(self.field_variants(quote! { MethodCall<'de> }));
-        variants.push((unknown_variant(), quote! { ::std::borrow::Cow<'de, str> }));
+        variants.push((
+            unknown_variant(),
+            quote! { #krate::service::dispatch::CheapStr<'de> },
+        ));
 
         let definition = self.enum_definition(name, lt, &variants);
         let debug = self.debug_impl(name, lt, &variants);

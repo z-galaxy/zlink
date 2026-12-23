@@ -3,10 +3,9 @@ use quote::quote;
 use syn::{Attribute, Error, FnArg, Meta, Pat};
 
 use super::utils::{
-    ParamAttrs, convert_to_single_lifetime, extract_zlink_attrs, parse_rename_value,
-    resolve_serialized_name, type_contains_lifetime,
+    ParamAttrs, convert_to_single_lifetime, resolve_serialized_name, type_contains_lifetime,
 };
-use crate::utils::is_option_type;
+use crate::utils::{extract_zlink_attrs, is_option_type, parse_rename_value};
 
 /// Attributes that can be applied to proxy methods via #[zlink(...)].
 #[derive(Default)]

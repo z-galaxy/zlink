@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{DataEnum, Error, Fields, FieldsNamed, FieldsUnnamed};
+use syn::{DataEnum, Error, Fields, FieldsNamed, FieldsUnnamed, Type};
 
 use crate::{
     naming::{self, RenameAll},
@@ -36,12 +36,15 @@ pub(crate) fn field_name_expr(name: &str, crate_path: &TokenStream2) -> TokenStr
 
 /// Generate field definitions for struct fields.
 ///
+/// `self_type` is the type that the fields belong to, for those that refer to it as `Self`.
+///
 /// If variant_prefix is provided, it's used to create unique static names for variant fields.
 ///
 /// Returns the field `static` definitions and an expression of type
 /// `&'static [&idl::Field<'static>]` — the RHS of the `static FIELD_REFS` the caller declares.
 pub(super) fn generate_field_definitions(
     fields: &Fields,
+    self_type: &Type,
     crate_path: &TokenStream2,
     variant_prefix: Option<&syn::Ident>,
     rename_all: Option<RenameAll>,
@@ -77,7 +80,7 @@ pub(super) fn generate_field_definitions(
             crate::attr_mode::FieldMode::Skip => continue,
             crate::attr_mode::FieldMode::Flatten => {
                 any_flatten = true;
-                let field_type = utils::remove_lifetimes_from_type(&field.ty);
+                let field_type = utils::standalone_type(&field.ty, self_type);
                 // Specific, field-named compile error when the target is not an inline object.
                 // Fires at const-eval alongside `object_fields`'s generic panic;
                 // this one names the field.
@@ -104,7 +107,7 @@ pub(super) fn generate_field_definitions(
                 });
             }
             crate::attr_mode::FieldMode::Normal => {
-                let field_type = utils::remove_lifetimes_from_type(&field.ty);
+                let field_type = utils::standalone_type(&field.ty, self_type);
                 let field_name_str = naming::field_name(&field.attrs, field_name, rename_all)?;
                 let field_name_expr = field_name_expr(&field_name_str, crate_path);
 

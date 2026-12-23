@@ -1,3 +1,5 @@
+use alloc::collections::BTreeMap;
+
 use serde::Deserialize;
 
 use super::Incoming;
@@ -156,6 +158,9 @@ fn malformed_calls() {
         // With parameters that aren't an object.
         r#"{"method":"org.example.Add","parameters":"a"}"#,
         r#"{"method":"org.example.Add","parameters":1}"#,
+        r#"{"method":"org.example.Add","parameters":[1,2]}"#,
+        r#"{"parameters":[1,2],"method":"org.example.Add"}"#,
+        r#"{"method":"org.example.Nothing","parameters":[]}"#,
         // With a member that the specification doesn't define.
         r#"{"method":"org.example.Add","parameters":{"a":"x","b":2},"extra":1}"#,
         // With more than one flag set, or a flag that isn't a boolean.
@@ -225,6 +230,19 @@ fn calls_with_the_method_name_in_a_newtype_or_an_option() {
     assert_eq!(parameter.as_deref(), Some("a"));
 }
 
+#[test]
+fn calls_with_the_names_of_the_parameters_in_a_newtype() {
+    #[derive(Debug, Deserialize)]
+    struct Numbers<'a> {
+        #[serde(borrow, rename = "parameters")]
+        _numbers: BTreeMap<Newtype<'a>, i64>,
+    }
+
+    let json = r#"{"method":"org.example.Add","parameters":{"a":1,"b":"x"}}"#;
+    let parameter = invalid_parameter::<Numbers<'_>>(json);
+    assert_eq!(parameter.as_deref(), Some("b"));
+}
+
 // The parameter that a server names in its answer to the call in `json`, if it names one.
 fn invalid_parameter<'de, M>(json: &'de str) -> Option<String>
 where
@@ -261,7 +279,7 @@ struct Named<N> {
     parameters: Add,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 struct Newtype<'a>(&'a str);
 
 #[derive(Debug, PartialEq, Deserialize)]

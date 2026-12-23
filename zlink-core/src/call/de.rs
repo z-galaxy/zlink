@@ -1,4 +1,3 @@
-use alloc::{borrow::Cow, string::String};
 use core::{cell::Cell, fmt, marker::PhantomData, mem};
 
 use serde::{
@@ -9,8 +8,9 @@ use serde::{
     },
     forward_to_deserialize_any,
 };
+use zcheapstr::CheapStr;
 
-use super::Call;
+use super::{CONFLICTING_FLAGS, Call};
 
 impl<'de, M> Deserialize<'de> for Call<M>
 where
@@ -77,13 +77,8 @@ where
                                 Member::Upgrade => self.upgrade,
                                 // The method type can borrow the name of an extension, unless it
                                 // has escapes.
-                                Member::Extension(Cow::Borrowed(name)) => {
-                                    return seed
-                                        .deserialize(BorrowedStrDeserializer::new(name))
-                                        .map(Some);
-                                }
-                                Member::Extension(Cow::Owned(name)) => {
-                                    return seed.deserialize(name.into_deserializer()).map(Some);
+                                Member::Extension(name) => {
+                                    return deserialize_name(&name, seed).map(Some);
                                 }
                             };
                             // The flags are nullable, and a `null` one is the same as an absent
@@ -101,8 +96,12 @@ where
                             return self.inner.next_value_seed(seed);
                         }
                         self.method.set(true);
+                        // This fails on a value that isn't a string, even where the method type
+                        // takes any value, as the specification has servers close the connection
+                        // on a call without a method name.
+                        let name = self.inner.next_value()?;
 
-                        self.inner.next_value_seed(MethodName(seed))
+                        deserialize_name(&name, seed)
                     }
                 }
 
@@ -124,23 +123,19 @@ where
                 }
 
                 // 4) Extract boolean fields from Cells
-                let oneway = oneway_cell.get().unwrap_or_default();
-                let more = more_cell.get().unwrap_or_default();
-                let upgrade = upgrade_cell.get().unwrap_or_default();
-                if [oneway, more, upgrade].iter().filter(|flag| **flag).count() > 1 {
-                    return Err(de::Error::custom(
-                        "a call may set at most one of `oneway`, `more` and `upgrade`",
-                    ));
-                }
-
-                Ok(Call {
+                let call = Call {
                     method,
-                    oneway,
-                    more,
-                    upgrade,
+                    oneway: oneway_cell.get().unwrap_or_default(),
+                    more: more_cell.get().unwrap_or_default(),
+                    upgrade: upgrade_cell.get().unwrap_or_default(),
                     #[cfg(feature = "std")]
                     return_fds: false,
-                })
+                };
+                if call.has_conflicting_flags() {
+                    return Err(de::Error::custom(CONFLICTING_FLAGS));
+                }
+
+                Ok(call)
             }
         }
 
@@ -153,8 +148,7 @@ where
 /// Deserializing one fails on any other member, as the specification has servers close the
 /// connection on a call with such a member.
 enum Member<'de> {
-    /// `method` or `parameters`, which the method type reads. `method` has to be a string, whatever
-    /// the method type makes of it (see [`MethodName`]).
+    /// `method` or `parameters`, which the method type reads.
     Method(&'static str),
     Oneway,
     More,
@@ -162,7 +156,7 @@ enum Member<'de> {
     /// A vendor extension, whose name has a `.`, unlike those of the members that the
     /// specification defines. The method type gets it, to read it or to ignore it: the
     /// specification recommends ignoring the extensions that an implementation doesn't know.
-    Extension(Cow<'de, str>),
+    Extension(CheapStr<'de>),
 }
 
 impl<'de> Deserialize<'de> for Member<'de> {
@@ -170,109 +164,40 @@ impl<'de> Deserialize<'de> for Member<'de> {
     where
         D: Deserializer<'de>,
     {
-        struct MemberVisitor;
-
-        impl<'de> Visitor<'de> for MemberVisitor {
-            type Value = Member<'de>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the name of a member of a call")
-            }
-
-            fn visit_borrowed_str<E>(self, name: &'de str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Member::defined(name)?.unwrap_or(Member::Extension(Cow::Borrowed(name))))
-            }
-
-            fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Member::defined(name)?
-                    .unwrap_or_else(|| Member::Extension(Cow::Owned(String::from(name)))))
-            }
-        }
-
-        deserializer.deserialize_identifier(MemberVisitor)
-    }
-}
-
-impl Member<'static> {
-    /// The member named `name` that the specification defines, or `None` for a vendor extension.
-    fn defined<E>(name: &str) -> Result<Option<Self>, E>
-    where
-        E: de::Error,
-    {
-        let member = match name {
+        let name = CheapStr::deserialize(deserializer)?;
+        let member = match &*name {
             "method" => Member::Method("method"),
             "parameters" => Member::Method("parameters"),
             "oneway" => Member::Oneway,
             "more" => Member::More,
             "upgrade" => Member::Upgrade,
-            _ if name.contains('.') => return Ok(None),
+            _ if name.contains('.') => Member::Extension(name),
             _ => {
-                return Err(E::unknown_field(
-                    name,
+                return Err(de::Error::unknown_field(
+                    &name,
                     &["method", "parameters", "oneway", "more", "upgrade"],
                 ));
             }
         };
 
-        Ok(Some(member))
+        Ok(member)
     }
 }
 
-/// The seed of the value of `method`, which hands the name of the method to the seed of the method
-/// type (see [`NameDeserializer`]).
-///
-/// Deserializing it fails on a value that isn't a string, even where the method type takes any
-/// value, as the specification has servers close the connection on a call without a method name.
-pub(super) struct MethodName<S>(pub(super) S);
-
-impl<'de, S> DeserializeSeed<'de> for MethodName<S>
+/// Deserialize `seed`, a part of the method type, from `name`, one of the names in a call. If the
+/// name is borrowed from the input, the method type can borrow it from there too.
+pub(crate) fn deserialize_name<'de, S, E>(name: &CheapStr<'de>, seed: S) -> Result<S::Value, E>
 where
     S: DeserializeSeed<'de>,
+    E: de::Error,
 {
-    type Value = S::Value;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_str(self)
+    match name.as_borrowed() {
+        Some(name) => seed.deserialize(NameDeserializer(BorrowedStrDeserializer::new(name))),
+        None => seed.deserialize(NameDeserializer(StrDeserializer::new(name))),
     }
 }
 
-impl<'de, S> Visitor<'de> for MethodName<S>
-where
-    S: DeserializeSeed<'de>,
-{
-    type Value = S::Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the name of a method")
-    }
-
-    fn visit_borrowed_str<E>(self, name: &'de str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        self.0
-            .deserialize(NameDeserializer(BorrowedStrDeserializer::new(name)))
-    }
-
-    fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        self.0
-            .deserialize(NameDeserializer(StrDeserializer::new(name)))
-    }
-}
-
-/// The deserializer that hands the name of a method to the method type, through `D`, one of serde's
+/// The deserializer that hands a name in a call to the method type, through `D`, one of serde's
 /// deserializers of a string. An `Option` or a newtype struct gets the name as its content, as
 /// serde_json gives it, where `D` would give them a string, which they don't take.
 struct NameDeserializer<D>(D);

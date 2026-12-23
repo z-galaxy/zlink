@@ -456,6 +456,28 @@ async fn non_finite_floats_fail_to_be_sent() {
     );
 }
 
+#[test]
+fn errors_of_a_value_keep_their_message() {
+    #[derive(Debug)]
+    struct Unfit;
+
+    impl serde::Serialize for Unfit {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(serde::ser::Error::custom("the value isn't fit to be sent"))
+        }
+    }
+
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 1);
+    let error = enqueue(&mut write_conn, &Unfit).unwrap_err();
+    let crate::Error::Json(error) = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!(error.to_string(), "the value isn't fit to be sent");
+}
+
 /// A write half that holds on to what is written to it until it's flushed, as a TLS stream does.
 #[derive(Debug, Default)]
 struct BufferingWriteHalf {

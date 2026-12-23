@@ -533,6 +533,15 @@ where
 
             return Ok(NextStep::Receive);
         }
+        // The first reply of the stream would confirm the upgrade that the call asked for.
+        MethodReply::Multi(_) if call.upgrade() => {
+            warn!(
+                "Upgrade of client {} answered by a stream, closing it",
+                conn.id()
+            );
+
+            return Ok(NextStep::Close);
+        }
         MethodReply::Multi(s) => {
             trace!("Client {} now turning into a reply stream", conn.id());
 
@@ -812,6 +821,27 @@ mod tests {
 
             assert_eq!(state.borrow().handled, 1, "single: {single}");
         }
+    }
+
+    #[tokio::test]
+    async fn upgrade_answered_by_a_stream_closes_the_connection() {
+        let reads: [&[u8]; 2] = [
+            b"{\"method\":\"org.example.StreamAndStop\",\"upgrade\":true}\0",
+            // Not handled, since the connection is closed.
+            b"{\"method\":\"org.example.Count\"}\0",
+        ];
+        let socket = MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        );
+        let calls = Rc::new(Calls::stopping_after(0));
+        let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));
+        server.run().await.unwrap();
+
+        assert_eq!(calls.handled.get(), 1);
+        // The stream, which raises the stop with its first reply, gave none.
+        assert!(!calls.stop.raised.get());
     }
 
     #[test]

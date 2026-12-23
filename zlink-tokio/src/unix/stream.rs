@@ -214,6 +214,7 @@ mod tests {
             fd::{FromRawFd, IntoRawFd},
             unix::net::UnixStream as StdUnixStream,
         },
+        time::Duration,
     };
 
     /// The std socket that a stream is given up as is open both ways.
@@ -249,14 +250,9 @@ mod tests {
         assert!(Stream::join(read, write).is_err());
     }
 
-    /// Verify that FD passing works when sender and receiver use **separate** connections (as in
-    /// cross-process communication). On macOS, same-connection FD passing requires a workaround
-    /// (see `WriteConnection::held_fds`), but separate connections should work without it because
-    /// FD number reuse between `sendmsg` and `recvmsg` cannot happen across different FD tables.
-    ///
-    /// This test intentionally uses split halves (`WriteConnection::send_reply`) rather than
-    /// `Connection::send_reply`, so the `drain_held_fds` workaround is never invoked. This
-    /// proves the workaround is not needed for cross-connection FD passing.
+    /// Sockets arrive along with what they have to read, even if the sender closes its own copies
+    /// before the receiver has them. On macOS, that takes the connection to keep these open for
+    /// longer (see `WriteConnection::held_sockets`).
     #[tokio::test]
     async fn fd_passing_across_separate_connections() {
         let (std_a, std_b) = StdUnixStream::pair().unwrap();
@@ -293,6 +289,31 @@ mod tests {
             std::io::Read::read_to_string(&mut stream, &mut buf).unwrap();
             assert_eq!(buf, name, "FD data mismatch for {name:?}");
         }
+    }
+
+    /// File descriptors that come in the middle of a message break the protocol.
+    #[tokio::test]
+    async fn fds_in_the_middle_of_a_message() {
+        let (ours, theirs) = StdUnixStream::pair().unwrap();
+        let mut conn = Connection::new(ours.try_into().unwrap());
+        conn.read_mut().set_receive_fds(true);
+
+        (&theirs).write_all(b"{\"parameters\":").unwrap();
+        let receive = conn.receive_reply::<String, ()>();
+        // The connection has to have read the start of the message by the time that the rest comes.
+        tokio::time::timeout(Duration::from_millis(100), receive)
+            .await
+            .unwrap_err();
+        let kept = send_fd(&theirs).unwrap();
+        // Nothing else comes, so that the connection doesn't wait for the end of the message.
+        drop(theirs);
+
+        let result = conn.receive_reply::<String, ()>().await;
+        assert!(
+            matches!(result, Err(crate::Error::ProtocolViolation)),
+            "{result:?}"
+        );
+        assert!(peer_closed(&kept));
     }
 
     /// A read without file descriptors takes the bytes alone, and closes the file descriptors that

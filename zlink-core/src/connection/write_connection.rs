@@ -41,12 +41,17 @@ pub struct WriteConnection<Write: WriteHalf> {
     pending_fds: VecDeque<MessageFds>,
     #[cfg(all(feature = "std", target_os = "linux"))]
     credentials: Option<crate::connection::PassedCredentials>,
-    // On macOS, SCM_RIGHTS does not properly hold a reference to the underlying file description
-    // when the sender closes the FD in the same process before the receiver calls `recvmsg`. The
-    // receiver ends up with a stale FD. We work around this by keeping sent FDs alive until the
-    // read half confirms it has called `recvmsg` for them via `drain_held_fds`.
+    // The sockets sent that the peer may not have received yet. The kernel of macOS takes a socket
+    // that is on its way to a process, and open in none, for one that nothing can reach anymore.
+    // Whenever a Unix socket is closed, by any process, it looks for such sockets and shuts them
+    // down, which loses what there was to read from them. It leaves files of other kinds alone.
+    // `Connection::call_method` closes them when a reply to its call tells that the peer has
+    // received them.
     #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) held_fds: VecDeque<Vec<Fd<'static>>>,
+    pub(super) held_sockets: Vec<Fd<'static>>,
+    // The number of calls queued that get a reply (see `ReadConnection::num_answered_calls`).
+    #[cfg(all(feature = "std", target_os = "macos"))]
+    pub(super) num_calls: usize,
 }
 
 impl<Write: WriteHalf> WriteConnection<Write> {
@@ -63,7 +68,9 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             #[cfg(all(feature = "std", target_os = "linux"))]
             credentials: None,
             #[cfg(all(feature = "std", target_os = "macos"))]
-            held_fds: VecDeque::new(),
+            held_sockets: Vec::new(),
+            #[cfg(all(feature = "std", target_os = "macos"))]
+            num_calls: 0,
         }
     }
 
@@ -104,19 +111,12 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     where
         Method: Serialize + Debug,
     {
-        trace!(
-            "connection {}: sending call: {:?}",
-            self.id,
-            debug2format(call)
-        );
         #[cfg(feature = "std")]
-        {
-            self.write(call, fds).await
-        }
+        self.enqueue_call(call, fds)?;
         #[cfg(not(feature = "std"))]
-        {
-            self.write(call).await
-        }
+        self.enqueue_call(call)?;
+
+        self.flush().await
     }
 
     /// Send a reply over the socket.
@@ -200,13 +200,15 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             debug2format(call)
         );
         #[cfg(feature = "std")]
-        {
-            self.enqueue(call, fds)
-        }
+        self.enqueue(call, fds)?;
         #[cfg(not(feature = "std"))]
+        self.enqueue(call)?;
+        #[cfg(all(feature = "std", target_os = "macos"))]
         {
-            self.enqueue(call)
+            self.num_calls += usize::from(!call.oneway());
         }
+
+        Ok(())
     }
 
     /// Send out the enqueued calls.
@@ -331,16 +333,9 @@ impl<Write: WriteHalf> WriteConnection<Write> {
                     // Buffer too small, grow it and retry
                     self.grow_buffer()?;
                 }
-                Err(crate::json_ser::Error::KeyMustBeAString) => {
-                    // Actual serialization error
-                    // Convert to serde_json::Error for public API
-                    return Err(crate::Error::Json(serde::ser::Error::custom(
-                        "key must be a string",
-                    )));
-                }
-                Err(e @ crate::json_ser::Error::NonFiniteFloat) => {
-                    return Err(crate::Error::Json(serde::ser::Error::custom(e)));
-                }
+                // The error of the public API is serde_json's.
+                Err(crate::json_ser::Error::Custom(e)) => return Err(crate::Error::Json(e)),
+                Err(e) => return Err(crate::Error::Json(serde::ser::Error::custom(e))),
             }
         };
 
@@ -407,11 +402,14 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         // a hand-over can bring (see `WriteConnection::with_unwritten`).
         #[cfg(feature = "std")]
         if of_msg {
-            // On macOS, keep sent FDs alive until the read half confirms receipt via `recvmsg`.
-            // See the comment on the `held_fds` field for details.
             #[cfg(target_os = "macos")]
-            self.held_fds
-                .extend(self.pending_fds.pop_front().map(|msg| msg.fds));
+            self.held_sockets.extend(
+                self.pending_fds
+                    .pop_front()
+                    .into_iter()
+                    .flat_map(|msg| msg.fds)
+                    .filter(|fd| zocket::socket_type(fd).is_ok()),
+            );
             #[cfg(not(target_os = "macos"))]
             self.pending_fds.pop_front();
         }

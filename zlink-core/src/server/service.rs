@@ -202,6 +202,9 @@ pub enum MethodReply<Params, ReplyStream, ReplyError, Upgrade = ()> {
     /// without `continues`, and a `oneway` call gets none. The server drops the stream once it gave
     /// the final reply, and closes the connection if the stream ends before then, as the client
     /// would wait for the final reply forever.
+    ///
+    /// If the call asked for an upgrade, the server closes the connection without a reply, as the
+    /// first one would confirm the upgrade: confirm it with [`MethodReply::Upgrade`] instead.
     Multi(ReplyStream),
     /// A single reply confirming the upgrade that the call asked for (see [`Call::upgrade`]).
     ///
