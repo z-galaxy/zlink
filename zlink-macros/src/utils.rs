@@ -1,6 +1,8 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Attribute, Error, Type};
+#[cfg(any(feature = "proxy", feature = "service"))]
+use syn::{Expr, ExprLit, Lit, LitStr, Meta, Token, punctuated::Punctuated};
 #[cfg(feature = "introspection")]
 use syn::{GenericArgument, PathArguments};
 
@@ -77,6 +79,53 @@ pub(crate) fn skip_unknown_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::R
     }
 
     Ok(())
+}
+
+/// Take the `zlink` attributes out of a list of attributes, and hand out their arguments together,
+/// as those of a single attribute, so that an argument repeated in two of them is a duplicate.
+///
+/// Fails on an attribute that has no list of arguments, or whose arguments don't parse, so that a
+/// mistake in one of them isn't taken for the absence of all of them.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn extract_zlink_attrs(
+    attrs: &mut Vec<Attribute>,
+) -> Result<Punctuated<Meta, Token![,]>, Error> {
+    let mut meta_items = Punctuated::new();
+    for attr in attrs.extract_if(.., |attr| attr.path().is_ident("zlink")) {
+        let Meta::List(list) = &attr.meta else {
+            return Err(Error::new_spanned(&attr, "expected `#[zlink(...)]`"));
+        };
+        meta_items.extend(list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?);
+    }
+
+    Ok(meta_items)
+}
+
+/// Parse a rename value from an expression.
+///
+/// The literal is kept, not just its value, so a bad name can be reported against the span the
+/// user wrote it at.
+///
+/// A `macro_rules` macro passes a literal on in an invisible group, which stays around the value
+/// where more follows it in the attribute, as in `#[zlink(rename = $name, oneway)]`, so the value
+/// is taken out of its groups first.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn parse_rename_value(expr: &Expr) -> Result<Option<LitStr>, Error> {
+    let mut value = expr;
+    while let Expr::Group(group) = value {
+        value = &group.expr;
+    }
+
+    match value {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit_str),
+            ..
+        }) => Ok(Some(lit_str.clone())),
+        _ => Err(Error::new_spanned(
+            expr,
+            "rename value must be a string literal",
+        )),
+    }
 }
 
 /// Extract the lines of the doc comments from attributes.
