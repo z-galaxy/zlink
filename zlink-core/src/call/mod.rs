@@ -16,6 +16,11 @@ pub(crate) use incoming::Incoming;
 mod tests;
 
 /// A method call.
+///
+/// A call may set only one of `oneway`, `more` and `upgrade`, as the Varlink specification has it.
+/// Sending a call that sets two of them, or all three, fails with [`Error::Json`].
+///
+/// [`Error::Json`]: crate::Error::Json
 #[derive(Debug, Clone)]
 pub struct Call<M> {
     pub(super) method: M,
@@ -124,6 +129,15 @@ impl<M> Call<M> {
     pub fn return_fds(&self) -> bool {
         self.return_fds
     }
+
+    /// Whether the call sets more than one of the flags that exclude each other.
+    fn has_conflicting_flags(&self) -> bool {
+        [self.oneway, self.more, self.upgrade]
+            .iter()
+            .filter(|flag| **flag)
+            .count()
+            > 1
+    }
 }
 
 impl<M> From<M> for Call<M> {
@@ -131,3 +145,6 @@ impl<M> From<M> for Call<M> {
         Self::new(method)
     }
 }
+
+/// The error of a call with conflicting flags, which is neither sent nor received.
+const CONFLICTING_FLAGS: &str = "a call may set at most one of `oneway`, `more` and `upgrade`";

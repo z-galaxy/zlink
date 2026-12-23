@@ -180,9 +180,7 @@ async fn send_call_preserves_call_flags() {
 
     let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
 
-    let call = Call::new(TestMethod::Test { value: 42 })
-        .set_oneway(true)
-        .set_more(true);
+    let call = Call::new(TestMethod::Test { value: 42 }).set_more(true);
 
     write_conn
         .send_call(&call, vec![r_fd.into()])
@@ -192,7 +190,6 @@ async fn send_call_preserves_call_flags() {
     let written = write_conn.write_half().written_data();
     let written_str = core::str::from_utf8(written).unwrap();
 
-    assert!(written_str.contains("\"oneway\":true"));
     assert!(written_str.contains("\"more\":true"));
 }
 

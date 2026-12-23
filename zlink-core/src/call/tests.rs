@@ -99,23 +99,25 @@ mod std {
     }
 
     #[test]
-    fn serialize_call_with_all_flags() {
-        let method = TestServiceMethods::Method {
-            name: "test",
-            value: 42,
-        };
-        let call = Call::new(method).set_oneway(true).set_upgrade(true);
+    fn serialize_call_with_conflicting_flags() {
+        // A call may set at most one of its flags.
+        for (oneway, more, upgrade) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let call = Call::new(TestServiceMethods::Simple)
+                .set_oneway(oneway)
+                .set_more(more)
+                .set_upgrade(upgrade);
 
-        let json = serde_json::to_string(&call).unwrap();
-        // Note: The order might vary, so we parse and check the structure.
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(parsed["method"], "org.example.test.Method");
-        assert_eq!(parsed["parameters"]["name"], "test");
-        assert_eq!(parsed["parameters"]["value"], 42);
-        assert_eq!(parsed["oneway"], true);
-        assert_eq!(parsed["more"], Value::Null);
-        assert_eq!(parsed["upgrade"], true);
+            let err = serde_json::to_string(&call).unwrap_err();
+            assert!(
+                err.to_string().contains("at most one of"),
+                "{call:?}: {err}"
+            );
+        }
     }
 
     #[test]

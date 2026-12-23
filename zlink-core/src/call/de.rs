@@ -10,7 +10,7 @@ use serde::{
     forward_to_deserialize_any,
 };
 
-use super::Call;
+use super::{CONFLICTING_FLAGS, Call};
 
 impl<'de, M> Deserialize<'de> for Call<M>
 where
@@ -124,23 +124,19 @@ where
                 }
 
                 // 4) Extract boolean fields from Cells
-                let oneway = oneway_cell.get().unwrap_or_default();
-                let more = more_cell.get().unwrap_or_default();
-                let upgrade = upgrade_cell.get().unwrap_or_default();
-                if [oneway, more, upgrade].iter().filter(|flag| **flag).count() > 1 {
-                    return Err(de::Error::custom(
-                        "a call may set at most one of `oneway`, `more` and `upgrade`",
-                    ));
-                }
-
-                Ok(Call {
+                let call = Call {
                     method,
-                    oneway,
-                    more,
-                    upgrade,
+                    oneway: oneway_cell.get().unwrap_or_default(),
+                    more: more_cell.get().unwrap_or_default(),
+                    upgrade: upgrade_cell.get().unwrap_or_default(),
                     #[cfg(feature = "std")]
                     return_fds: false,
-                })
+                };
+                if call.has_conflicting_flags() {
+                    return Err(de::Error::custom(CONFLICTING_FLAGS));
+                }
+
+                Ok(call)
             }
         }
 

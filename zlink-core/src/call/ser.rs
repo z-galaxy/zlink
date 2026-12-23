@@ -3,7 +3,7 @@ use serde::{
     ser::{Error, Impossible, SerializeMap, SerializeStruct},
 };
 
-use super::Call;
+use super::{CONFLICTING_FLAGS, Call};
 
 impl<M> Serialize for Call<M>
 where
@@ -13,6 +13,10 @@ where
     where
         S: Serializer,
     {
+        if self.has_conflicting_flags() {
+            return Err(S::Error::custom(CONFLICTING_FLAGS));
+        }
+
         let mut map = serializer.serialize_map(Some(4))?;
 
         let flat_ser = FlatSerializer(&mut map);
