@@ -503,7 +503,7 @@ impl MethodAttrs {
             indices_to_remove.push(i);
 
             let Meta::List(list) = &attr.meta else {
-                continue;
+                return Err(Error::new_spanned(attr, "expected `#[zlink(...)]`"));
             };
 
             if list.tokens.is_empty() {
@@ -991,6 +991,25 @@ mod tests {
 
         let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
         assert_eq!(method.params[0].wire_name(), "fileIndex");
+    }
+
+    #[test]
+    fn method_attributes_without_arguments_are_refused() {
+        for attr in [quote! { #[zlink] }, quote! { #[zlink = "Probe"] }] {
+            let mut method: ImplItemFn = parse_quote! {
+                #attr
+                async fn probe(&self) {}
+            };
+            let mut interface = Some("org.example.probe".to_owned());
+
+            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+                panic!("`{attr}` must be rejected");
+            };
+            assert!(
+                err.to_string().contains("expected `#[zlink(...)]`"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
