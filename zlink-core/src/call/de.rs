@@ -186,7 +186,7 @@ impl<'de> Deserialize<'de> for Member<'de> {
 
 /// Deserialize `seed`, a part of the method type, from `name`, one of the names in a call. If the
 /// name is borrowed from the input, the method type can borrow it from there too.
-pub(super) fn deserialize_name<'de, S, E>(name: &CheapStr<'de>, seed: S) -> Result<S::Value, E>
+pub(crate) fn deserialize_name<'de, S, E>(name: &CheapStr<'de>, seed: S) -> Result<S::Value, E>
 where
     S: DeserializeSeed<'de>,
     E: de::Error,

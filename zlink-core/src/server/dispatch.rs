@@ -13,7 +13,7 @@ use serde::{
 use serde_json::value::RawValue;
 pub use zcheapstr::CheapStr;
 
-use crate::idl;
+use crate::{call::deserialize_name, idl};
 
 /// A method call whose method is known, and whose parameters are yet to be deserialized.
 #[derive(Debug)]
@@ -84,7 +84,7 @@ where
     where
         T: Deserialize<'de>,
     {
-        let method = Some(&*self.method);
+        let method = Some(&self.method);
 
         match self.rest {
             Rest::Map(inner) => T::deserialize(MapAccessDeserializer::new(Replay {
@@ -201,15 +201,15 @@ impl<'de> Deserialize<'de> for Key {
 }
 
 /// A map that gives the `method` field of a call again, then the fields after it, from `inner`.
-struct Replay<'a, A> {
+struct Replay<'a, 'de, A> {
     /// The method, until its key is given.
-    method: Option<&'a str>,
+    method: Option<&'a CheapStr<'de>>,
     /// The method, between its key and its value.
-    value: Option<&'a str>,
+    value: Option<&'a CheapStr<'de>>,
     inner: A,
 }
 
-impl<'de, A> MapAccess<'de> for Replay<'_, A>
+impl<'de, A> MapAccess<'de> for Replay<'_, 'de, A>
 where
     A: MapAccess<'de>,
 {
@@ -232,7 +232,7 @@ where
         V: DeserializeSeed<'de>,
     {
         match self.value.take() {
-            Some(method) => seed.deserialize(method.into_deserializer()),
+            Some(method) => deserialize_name(method, seed),
             None => self.inner.next_value_seed(seed),
         }
     }
@@ -241,9 +241,9 @@ where
 /// A map that gives the `method` field of a call that was read in full, then its `parameters`.
 struct Read<'a, 'de, E> {
     /// The method, until its key is given.
-    method: Option<&'a str>,
+    method: Option<&'a CheapStr<'de>>,
     /// The method, between its key and its value.
-    value: Option<&'a str>,
+    value: Option<&'a CheapStr<'de>>,
     parameters: Option<&'de RawValue>,
     error: PhantomData<E>,
 }
@@ -275,7 +275,7 @@ where
         V: DeserializeSeed<'de>,
     {
         if let Some(method) = self.value.take() {
-            return seed.deserialize(method.into_deserializer());
+            return deserialize_name(method, seed);
         }
         let Some(parameters) = self.parameters.take() else {
             return Err(E::custom("value of a method call requested before its key"));
@@ -345,6 +345,26 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    #[test]
+    fn method_name_in_a_newtype_or_an_option() {
+        // The method type gets the name of the method as it does from the call itself, whatever it
+        // takes it as.
+        for json in [
+            r#"{"method":"org.example.Get","parameters":{"key":"a"}}"#,
+            r#"{"parameters":{"key":"a"},"method":"org.example.Get"}"#,
+        ] {
+            let call: Finished<Named<Newtype<'_>>> = serde_json::from_str(json).unwrap();
+            assert_eq!(call.0.method, Newtype("org.example.Get"), "{json}");
+            let call: Finished<Named<Option<&str>>> = serde_json::from_str(json).unwrap();
+            assert_eq!(call.0.method, Some("org.example.Get"), "{json}");
+        }
+
+        // Also where the name has escapes, which keep it from being borrowed.
+        let json = r#"{"method":"org.example.\u0047et","parameters":{"key":"a"}}"#;
+        let call: Finished<Named<Option<String>>> = serde_json::from_str(json).unwrap();
+        assert_eq!(call.0.method.as_deref(), Some("org.example.Get"));
     }
 
     #[test]
@@ -467,4 +487,49 @@ mod tests {
             deserializer.deserialize_map(ParsedVisitor)
         }
     }
+
+    // A call that is deserialized as `T` once its method is known.
+    #[derive(Debug)]
+    struct Finished<T>(T);
+
+    impl<'de, T> Deserialize<'de> for Finished<T>
+    where
+        T: Deserialize<'de>,
+    {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct FinishedVisitor<T>(PhantomData<T>);
+
+            impl<'de, T> Visitor<'de> for FinishedVisitor<T>
+            where
+                T: Deserialize<'de>,
+            {
+                type Value = Finished<T>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a method call")
+                }
+
+                fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    start(map)?.finish().map(Finished)
+                }
+            }
+
+            deserializer.deserialize_map(FinishedVisitor(PhantomData))
+        }
+    }
+
+    // A method type that takes the name of the method as `N`, such as a newtype or an option.
+    #[derive(Debug, Deserialize)]
+    struct Named<N> {
+        method: N,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Newtype<'a>(&'a str);
 }

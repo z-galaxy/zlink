@@ -2,6 +2,8 @@
 // `method` field and `serde` requires `alloc` for both serialization and deserialization when
 // using the `flatten` attribute.
 mod de;
+#[cfg(feature = "service")]
+pub(crate) use de::deserialize_name;
 mod ser;
 
 mod params;
