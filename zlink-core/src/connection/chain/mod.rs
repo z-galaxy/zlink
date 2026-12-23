@@ -16,8 +16,9 @@ use serde::{Serialize, de::DeserializeOwned};
 /// Use [`Connection::chain_call`] to create a new chain, extend it with [`Chain::append`] and send
 /// the entire chain using [`Chain::send`] or [`Chain::send_ignore_replies`].
 ///
-/// With `std` feature enabled, this supports unlimited calls. Otherwise it is limited by how many
-/// calls can fit in our fixed-sized buffer.
+/// A chain can have any number of calls, as long as what the connection has queued takes no more
+/// than 100 MiB (see [`Chain::append`]). One that doesn't fit the buffers of the socket, which are
+/// much smaller, takes some care (see [`Chain::send`]).
 ///
 /// Oneway calls (where `Call::oneway() == Some(true)`) do not expect replies and are handled
 /// automatically by the chain.
@@ -74,11 +75,13 @@ where
     /// # Errors
     ///
     /// Fails with [`Error::Json`] if the call can't be serialized, as one with a float that is NaN
-    /// or infinite can't (see [`WriteConnection`]). In std mode, it also fails with `Error::Io` if
-    /// a borrowed file descriptor can't be duplicated. The calls appended to the chain before
-    /// stay queued either way: the connection sends them before the next message that it sends,
-    /// and their replies come before the reply to that message.
+    /// or infinite can't (see [`WriteConnection`]), and with [`Error::BufferOverflow`] if the calls
+    /// queued on the connection would take more than 100 MiB with it. In std mode, it also fails
+    /// with `Error::Io` if a borrowed file descriptor can't be duplicated. The calls appended to
+    /// the chain before stay queued in each case: the connection sends them before the next message
+    /// that it sends, and their replies come before the reply to that message.
     ///
+    /// [`Error::BufferOverflow`]: crate::Error::BufferOverflow
     /// [`Error::Json`]: crate::Error::Json
     /// [`WriteConnection`]: crate::connection::WriteConnection
     pub fn append<#[cfg(feature = "std")] 'f, Method>(
@@ -111,6 +114,12 @@ where
     /// reply that continues breaks the Varlink protocol, as the replies after it would be taken for
     /// those to the next calls: the stream ends with [`Error::ProtocolViolation`] then, and the
     /// connection receives nothing after it (see [`ReadConnection`]).
+    ///
+    /// All of the calls are sent before any reply is received. A service may read no more calls
+    /// until there's room for its replies, so if neither the calls nor the replies fit the buffers
+    /// of the socket, each side can end up waiting for the other to read: the service to write a
+    /// reply, and the client to write the later calls. Split such a chain up, and receive the
+    /// replies to each part before you send the next one.
     ///
     /// The replies are of owned types (`DeserializeOwned`), as they can't borrow from the buffer
     /// that the connection reads into, which the next reply reuses. This limitation may be lifted

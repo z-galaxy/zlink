@@ -548,7 +548,7 @@ where
     /// # }
     /// # let get_user = Call::new(Methods::GetUser { id: 1 });
     ///
-    /// // Chain many calls (no upper limit)
+    /// // Chain many calls.
     /// # #[cfg(feature = "std")]
     /// let mut chain = conn.chain_call::<Methods>(&get_user, [])?;
     /// # #[cfg(not(feature = "std"))]
@@ -627,7 +627,7 @@ where
     /// Returns [`Error::EmptyChain`] if the iterator is empty, fails with
     /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
     /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a call can't be
-    /// serialized, which leaves the calls before it queued.
+    /// queued, which leaves the calls before it queued.
     ///
     /// # Examples
     ///
@@ -720,8 +720,7 @@ where
     /// Returns [`Error::EmptyChain`] if the iterator is empty, fails with
     /// [`Error::ProtocolViolation`] once the connection has received a message that broke the
     /// protocol (see [`ReadConnection`]), and fails like [`Chain::append`] if a call can't be
-    /// serialized or a borrowed file descriptor can't be duplicated, which leaves the calls before
-    /// it queued.
+    /// queued, which leaves the calls before it queued.
     ///
     /// # Examples
     ///

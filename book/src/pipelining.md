@@ -95,6 +95,12 @@ Things to know about chains:
 
 * **Oneway calls chain too**, and consume no reply slot: a chain of three calls where one is
   `oneway` yields exactly two replies.
+* **Mind the size.** `send` writes the whole chain before any reply is read, while a service may
+  read no more calls until there's room for its replies. If neither the calls nor the replies fit
+  the buffers of the socket (some 200 KiB on Linux), each side can end up waiting for the other to
+  read: the service to write a reply, and `send` to write the later calls. Split such a chain up,
+  and read the replies to each part before you send the next one. What a connection has queued can't
+  take more than 100 MiB in any case: adding a call beyond that fails with `Error::BufferOverflow`.
 * **Pin or box the stream.** It isn't `Unpin`, so it has to be pinned to be polled, as `pin_mut!`
   does above, or boxed with [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't
   `Send`, which also gives it a type that can be named. It's `Send` if the connection and the
@@ -130,8 +136,9 @@ while let Some(reply) = replies.next().await {
 # }
 ```
 
-Chains have no length limit — you can `append` in a loop, or build one straight from an iterator
-with `chain_from_iter` (and `chain_from_iter_with_fds` when file descriptors are involved):
+There's no limit on the number of calls in a chain, only [on their size](#chaining-proxy-methods) —
+you can `append` in a loop, or build one straight from an iterator with `chain_from_iter` (and
+`chain_from_iter_with_fds` when file descriptors are involved):
 
 ```rust,noplayground
 # use serde::{Serialize, Deserialize};
