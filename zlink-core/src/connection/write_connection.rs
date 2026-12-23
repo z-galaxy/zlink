@@ -331,16 +331,9 @@ impl<Write: WriteHalf> WriteConnection<Write> {
                     // Buffer too small, grow it and retry
                     self.grow_buffer()?;
                 }
-                Err(crate::json_ser::Error::KeyMustBeAString) => {
-                    // Actual serialization error
-                    // Convert to serde_json::Error for public API
-                    return Err(crate::Error::Json(serde::ser::Error::custom(
-                        "key must be a string",
-                    )));
-                }
-                Err(e @ crate::json_ser::Error::NonFiniteFloat) => {
-                    return Err(crate::Error::Json(serde::ser::Error::custom(e)));
-                }
+                // The error of the public API is serde_json's.
+                Err(crate::json_ser::Error::Custom(e)) => return Err(crate::Error::Json(e)),
+                Err(e) => return Err(crate::Error::Json(serde::ser::Error::custom(e))),
             }
         };
 
