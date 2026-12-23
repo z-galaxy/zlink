@@ -81,7 +81,8 @@ pub(crate) fn skip_unknown_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::R
 
 /// Extract the lines of the doc comments from attributes.
 ///
-/// A comment in the IDL has a single line.
+/// A comment in the IDL has a single line, which starts with a space after its `#`, so each line is
+/// without the one that follows its `///`.
 #[cfg(feature = "introspection")]
 pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
     let mut comments = Vec::new();
@@ -335,10 +336,11 @@ pub(crate) fn has_zlink_bool_attr(attrs: &[Attribute], key: &str) -> bool {
     false
 }
 
-/// The lines of a doc comment.
+/// The lines of a doc comment, each without the space that it starts with, if any.
 #[cfg(feature = "introspection")]
 fn comment_lines(doc: &str) -> impl Iterator<Item = String> {
-    doc.split('\n').map(str::to_string)
+    doc.split('\n')
+        .map(|line| line.strip_prefix(' ').unwrap_or(line).to_string())
 }
 
 #[cfg(test)]

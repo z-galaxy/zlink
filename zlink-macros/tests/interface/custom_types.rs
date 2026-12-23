@@ -36,7 +36,7 @@ fn types_of_one_name_and_definition_are_one() {
 
     // The fields of a reply still come from its own type, along with their comments.
     let outputs = outputs::<Notes>("Correct");
-    let comments = outputs[0].comments().map(|comment| comment.text().trim());
+    let comments = outputs[0].comments().map(|comment| comment.text());
     assert_eq!(comments.collect::<Vec<_>>(), ["The corrected text."]);
 }
 

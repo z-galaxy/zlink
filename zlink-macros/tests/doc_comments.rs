@@ -232,6 +232,30 @@ fn each_line_of_a_doc_comment_is_a_comment() {
 }
 
 #[test]
+fn comments_start_with_a_single_space() {
+    /// A type with doc comments:
+    ///
+    /// - an item,
+    ///   - with an item of its own
+    #[derive(zlink::introspect::CustomType)]
+    struct DocComments {
+        #[doc = " A comment of\n two lines."]
+        field: String,
+    }
+
+    assert_eq!(
+        DocComments::CUSTOM_TYPE.to_string(),
+        "# A type with doc comments:\n\
+         # \n\
+         # - an item,\n\
+         #   - with an item of its own\n\
+         type DocComments (# A comment of\n\
+         # two lines.\n\
+         field: string)",
+    );
+}
+
+#[test]
 fn no_comments_generates_empty_arrays() {
     #[derive(zlink::introspect::CustomType)]
     struct NoComments {
