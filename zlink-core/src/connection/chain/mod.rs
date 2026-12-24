@@ -2,7 +2,10 @@
 
 mod reply_stream;
 
-use crate::{Call, Connection, Result, connection::Socket};
+use crate::{
+    Call, Connection, Result,
+    connection::{Socket, write_connection::QueuedCalls},
+};
 #[cfg(feature = "std")]
 use crate::{Fd, connection::ExpectedFds};
 use alloc::vec::Vec;
@@ -16,8 +19,9 @@ use serde::{Serialize, de::DeserializeOwned};
 /// Use [`Connection::chain_call`] to create a new chain, extend it with [`Chain::append`] and send
 /// the entire chain using [`Chain::send`] or [`Chain::send_ignore_replies`].
 ///
-/// With `std` feature enabled, this supports unlimited calls. Otherwise it is limited by how many
-/// calls can fit in our fixed-sized buffer.
+/// A chain can have any number of calls, as long as what the connection has queued takes no more
+/// than 100 MiB (see [`Chain::append`]). One that doesn't fit the buffers of the socket, which are
+/// much smaller, takes some care (see [`Chain::send`]).
 ///
 /// Oneway calls (where `Call::oneway() == Some(true)`) do not expect replies and are handled
 /// automatically by the chain.
@@ -26,6 +30,8 @@ pub struct Chain<'c, S: Socket> {
     pub(super) connection: &'c mut Connection<S>,
     pub(super) call_count: usize,
     pub(super) reply_count: usize,
+    // The calls of the connection before the first one of the chain.
+    earlier_calls: QueuedCalls,
     // The calls that get replies of their own kind.
     calls: Calls,
 }
@@ -44,6 +50,7 @@ where
         Method: Serialize + Debug,
     {
         connection.read.fail_if_broken()?;
+        let earlier_calls = connection.write.calls;
         #[cfg(feature = "std")]
         connection.write.enqueue_call(call, fds)?;
         #[cfg(not(feature = "std"))]
@@ -53,6 +60,7 @@ where
             connection,
             call_count: 0,
             reply_count: 0,
+            earlier_calls,
             calls: Calls::default(),
         };
         chain.count(call);
@@ -62,8 +70,9 @@ where
 
     /// Append another method call to the chain.
     ///
-    /// The call will be enqueued but not sent until [`Chain::send`] is called. Note that one way
-    /// calls (where `Call::oneway() == Some(true)`) do not receive replies.
+    /// The call will be enqueued but not sent until [`Chain::send`] is called, or, if the chain is
+    /// dropped instead, until the connection sends its next message or is flushed. Note that one
+    /// way calls (where `Call::oneway() == Some(true)`) do not receive replies.
     ///
     /// Calls with `more == Some(true)` will stream multiple replies until a reply with
     /// `continues != Some(true)` is received.
@@ -74,11 +83,15 @@ where
     /// # Errors
     ///
     /// Fails with [`Error::Json`] if the call can't be serialized, as one with a float that is NaN
-    /// or infinite can't (see [`WriteConnection`]). In std mode, it also fails with `Error::Io` if
-    /// a borrowed file descriptor can't be duplicated. The calls appended to the chain before
-    /// stay queued either way: the connection sends them before the next message that it sends,
-    /// and their replies come before the reply to that message.
+    /// or infinite can't (see [`WriteConnection`]), and with [`Error::BufferOverflow`] if the calls
+    /// queued on the connection would take more than 100 MiB with it. In std mode, it also fails
+    /// with `Error::Io` if a borrowed file descriptor can't be duplicated. The calls appended to
+    /// the chain before stay queued in each case: the connection sends them before the next message
+    /// that it sends, and their replies come before the reply to that message.
+    /// [`Connection::call_method`] and the stream of a later chain discard them first, unless all
+    /// of their own calls are `oneway`.
     ///
+    /// [`Error::BufferOverflow`]: crate::Error::BufferOverflow
     /// [`Error::Json`]: crate::Error::Json
     /// [`WriteConnection`]: crate::connection::WriteConnection
     pub fn append<#[cfg(feature = "std")] 'f, Method>(
@@ -108,9 +121,25 @@ where
     /// `ReadConnection::set_receive_fds`).
     ///
     /// Only the replies to a call that set `more` may continue (see [`Call::more`]). Any other
-    /// reply that continues breaks the Varlink protocol, as the replies after it would be taken for
-    /// those to the next calls: the stream ends with [`Error::ProtocolViolation`] then, and the
-    /// connection receives nothing after it (see [`ReadConnection`]).
+    /// reply that continues breaks the Varlink protocol: the stream ends with
+    /// [`Error::ProtocolViolation`] then, and the connection receives nothing after it (see
+    /// [`ReadConnection`]).
+    ///
+    /// The replies are only those to the calls of the chain: before the stream returns the first
+    /// one, it waits for the replies to earlier calls that weren't received, and discards them, as
+    /// [`Connection::call_method`] does. Dropping this future, or the stream before its end,
+    /// doesn't cancel the calls: the service still sends the rest of the replies, which are
+    /// discarded the same way before the reply to a later call is returned. If you don't want to
+    /// wait for them, or they have no end, drop the connection. The calls that were already sent
+    /// can still take effect then. Drop the connection too if one of the calls whose replies
+    /// weren't received asks for an upgrade (see [`Call::upgrade`]): a service that accepted the
+    /// upgrade takes the next call for data of the other protocol.
+    ///
+    /// All of the calls are sent before any reply is received, those to earlier calls included. A
+    /// service may read no more calls until there's room for its replies, so if neither the calls
+    /// nor the replies fit the buffers of the socket, each side can end up waiting for the other to
+    /// read: the service to write a reply, and the client to write the later calls. Split such a
+    /// chain up, and receive the replies to each part before you send the next one.
     ///
     /// The replies are of owned types (`DeserializeOwned`), as they can't borrow from the buffer
     /// that the connection reads into, which the next reply reuses. This limitation may be lifted
@@ -138,6 +167,7 @@ where
 
         Ok(reply_stream::new(
             self.connection.read_mut(),
+            self.earlier_calls,
             self.reply_count,
             self.calls,
         ))
@@ -146,7 +176,8 @@ where
     /// Send all enqueued calls and ignore the replies.
     ///
     /// This will flush all enqueued calls in a single write operation and then read and discard
-    /// all replies. Use this when you don't need to process the responses.
+    /// all replies. Use this when you don't need to process the responses. As with
+    /// [`Chain::send`], dropping the future doesn't cancel the calls.
     ///
     /// Note: Any file descriptors received with replies will also be discarded.
     pub async fn send_ignore_replies(self) -> Result<()> {

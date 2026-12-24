@@ -11,6 +11,7 @@
 //!     "receivedCredentials": { "pid": 4242, "uid": 1000, "gid": 100 },
 //!     "unwritten": "eyJwYXJhbWV0ZXJzIjp7fX0A",
 //!     "unwrittenFds": [{ "offset": 0, "len": 18, "count": 1 }],
+//!     "unansweredCalls": [true, false],
 //!     "service": { "calls": 3 }
 //! }
 //! ```
@@ -29,6 +30,10 @@
 //! * `unwrittenFds`: the lists of file descriptors that go with what was enqueued, in the order of
 //!   their messages, each the position of its message in what was enqueued, the length of the
 //!   message and its count of file descriptors.
+//! * `unansweredCalls`: a boolean for each call that the connection made and that still has replies
+//!   to be received, in the order of the calls: `false` if the connection knows that the call
+//!   didn't set `more`, so that no reply to it may continue, and `true` otherwise. It's absent from
+//!   the records of zlink 0.10.2 and earlier, which didn't keep track of these calls.
 //! * `service`: what the service of the connection saved, as JSON, where a server handed the
 //!   connection over along with its service (see `MultiStopped::hand_over`), and absent otherwise.
 //!   A `null` is what the service saved, as for one whose state is `None`, rather than nothing. It
@@ -75,7 +80,8 @@ where
     /// given up whole (see [`Socket::join`] and [`IntoStd`]), what was read off it but not
     /// received, such as the method calls that a server read but didn't handle, and what was
     /// enqueued but not written, along with the file descriptors of both, and the credentials that
-    /// came with the latest read, which are those of what was read but not received. The other
+    /// came with the latest read, which are those of what was read but not received. It also tells
+    /// of the calls that the connection made and whose replies weren't all received. The other
     /// process goes on with it through [`Connection::take_over`]. The credentials of the peer, and
     /// those to send, are left behind, for the other process to fetch or to set anew.
     ///
@@ -88,6 +94,9 @@ where
     {
         self.read.fail_if_broken()?;
         let (mut read, write) = self.split();
+        let unanswered_calls = (read.num_answered_calls..)
+            .map_while(|index| write.calls.more(index))
+            .collect();
         let received_credentials = read.take_received_credentials();
         let (read, unreceived, unreceived_fds) = read.into_unreceived();
         let (write, unwritten, unwritten_fds) = write.into_unwritten();
@@ -100,13 +109,20 @@ where
             received_credentials,
             unwritten,
             unwritten_fds,
+            unanswered_calls,
             service: None,
         })
     }
 
     /// The connection that `handover` handed over, which goes on from where it was: what was read
     /// but not received is received first, and what was enqueued but not written goes ahead of
-    /// what is sent next, or flushed.
+    /// what is sent next, or flushed. The replies to the calls made before the hand-over that
+    /// weren't received yet can still be received, and [`Connection::call_method`] discards them
+    /// otherwise, as it does those to any earlier call.
+    ///
+    /// zlink 0.10.2 and earlier didn't hand these calls over, so a connection that comes from there
+    /// takes the replies to them for those to later calls. Unless all of the replies were received
+    /// before the hand-over, open a new connection in place of such a one.
     ///
     /// The connection receives no file descriptors, whatever the one that was handed over was set
     /// to. Where it's used directly, set it to receive them (see
@@ -128,6 +144,7 @@ where
             received_credentials,
             unwritten,
             unwritten_fds,
+            unanswered_calls,
             service: _,
         } = handover;
         let (read, write) = S::try_from(socket)?.split();
@@ -139,10 +156,14 @@ where
             unreceived_fds,
             received_credentials,
         );
+        let mut write = WriteConnection::with_unwritten(write, id, unwritten, unwritten_fds);
+        for more in unanswered_calls {
+            write.calls.add(more);
+        }
 
         Ok(Self {
             read,
-            write: WriteConnection::with_unwritten(write, id, unwritten, unwritten_fds),
+            write,
             credentials: None,
         })
     }
@@ -173,6 +194,10 @@ pub struct Handover {
     unwritten: Vec<u8>,
     /// The file descriptors of the messages of `unwritten`, positioned in it.
     unwritten_fds: VecDeque<MessageFds>,
+    /// A boolean for each call that the connection made and that still has replies to be received,
+    /// in the order of the calls: `false` if the connection knows that the call didn't set `more`,
+    /// so that no reply to it may continue, and `true` otherwise.
+    unanswered_calls: Vec<bool>,
     /// What the service of the connection saved, as JSON, where a server hands the connection over
     /// along with its service.
     service: Option<Box<RawValue>>,
@@ -223,6 +248,7 @@ impl Handover {
             received_credentials,
             unwritten: Cow::Borrowed(&self.unwritten),
             unwritten_fds: unwritten_fds.collect(),
+            unanswered_calls: Cow::Borrowed(&self.unanswered_calls),
             service: self.service.as_deref(),
         }
     }
@@ -300,6 +326,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
         received_credentials,
         unwritten,
         unwritten_fds: unwritten_lists,
+        unanswered_calls,
         service,
     } = serde_json::from_slice(record).map_err(|_| malformed())?;
     // No version of the format came before the first.
@@ -365,6 +392,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
         received_credentials,
         unwritten: unwritten.into_owned(),
         unwritten_fds,
+        unanswered_calls: unanswered_calls.into_owned(),
         service: service.map(ToOwned::to_owned),
     })
 }
@@ -381,6 +409,8 @@ struct Record<'h> {
     #[serde(with = "in_base64")]
     unwritten: Cow<'h, [u8]>,
     unwritten_fds: Vec<UnwrittenFds>,
+    #[serde(default)]
+    unanswered_calls: Cow<'h, [bool]>,
     #[serde(
         default,
         borrow,

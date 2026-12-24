@@ -95,9 +95,18 @@ impl MockSocket {
                 reads: 0,
                 #[cfg(feature = "std")]
                 reads_without_fds: Vec::new(),
+                waits: false,
             },
             write: MockWriteHalf::new(),
         }
+    }
+
+    /// Have each read wait for data first, waking its task at once, as one does of a socket whose
+    /// peer takes its time to write.
+    pub fn waiting_before_reads(mut self) -> Self {
+        self.read.waits = true;
+
+        self
     }
 
     /// Have the write half write in chunks of `chunk` bytes (see
@@ -143,6 +152,8 @@ pub struct MockReadHalf {
     reads: usize,
     #[cfg(feature = "std")]
     reads_without_fds: Vec<usize>,
+    /// Whether each read waits for data first.
+    waits: bool,
 }
 
 impl MockReadHalf {
@@ -169,6 +180,9 @@ impl ReadHalf for MockReadHalf {
     #[cfg(feature = "std")]
     async fn read(&mut self, buf: &mut [u8]) -> crate::Result<ReadResult> {
         self.reads += 1;
+        if self.waits {
+            wait_once().await;
+        }
         // No more messages - EOF.
         if self.msg_index >= self.messages.len() {
             return Ok(ReadResult::new(0));
@@ -208,6 +222,9 @@ impl ReadHalf for MockReadHalf {
 
     #[cfg(not(feature = "std"))]
     async fn read(&mut self, buf: &mut [u8]) -> crate::Result<ReadResult> {
+        if self.waits {
+            wait_once().await;
+        }
         // No more messages - EOF.
         if self.msg_index >= self.messages.len() {
             return Ok(ReadResult::new(0));
@@ -378,7 +395,7 @@ impl WriteHalf for MockWriteHalf {
                     if self.stalls {
                         core::future::pending::<()>().await;
                     }
-                    wait_for_room().await;
+                    wait_once().await;
                     self.room = chunk;
                 }
                 let len = buf.len().min(self.room);
@@ -425,8 +442,8 @@ impl WriteHalf for MockWriteHalf {
 }
 
 /// Wait once, waking the task at once, as a write does for room in a socket that its peer makes
-/// room in as it reads.
-async fn wait_for_room() {
+/// room in as it reads, and a read for data that its peer is about to write.
+async fn wait_once() {
     let mut waited = false;
     core::future::poll_fn(|cx| {
         if waited {

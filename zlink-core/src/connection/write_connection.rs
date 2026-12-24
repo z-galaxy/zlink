@@ -49,9 +49,8 @@ pub struct WriteConnection<Write: WriteHalf> {
     // received them.
     #[cfg(all(feature = "std", target_os = "macos"))]
     pub(super) held_sockets: Vec<Fd<'static>>,
-    // The number of calls queued that get a reply (see `ReadConnection::num_answered_calls`).
-    #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) num_calls: usize,
+    // The calls queued that get replies (see `ReadConnection::num_answered_calls`).
+    pub(super) calls: QueuedCalls,
 }
 
 impl<Write: WriteHalf> WriteConnection<Write> {
@@ -69,8 +68,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             credentials: None,
             #[cfg(all(feature = "std", target_os = "macos"))]
             held_sockets: Vec::new(),
-            #[cfg(all(feature = "std", target_os = "macos"))]
-            num_calls: 0,
+            calls: QueuedCalls::default(),
         }
     }
 
@@ -203,9 +201,8 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.enqueue(call, fds)?;
         #[cfg(not(feature = "std"))]
         self.enqueue(call)?;
-        #[cfg(all(feature = "std", target_os = "macos"))]
-        {
-            self.num_calls += usize::from(!call.oneway());
+        if !call.oneway() {
+            self.calls.add(call.more());
         }
 
         Ok(())
@@ -442,4 +439,41 @@ pub(super) struct MessageFds {
     pub(super) offset: usize,
     /// Length of the message including the null terminator.
     pub(super) len: usize,
+}
+
+/// The calls queued on a connection that get replies, each with its index among them.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct QueuedCalls {
+    /// The number of calls.
+    num: u64,
+    /// Which of the last 64 calls set `more`, the last one in the lowest bit.
+    more: u64,
+    /// The last one of the calls before those 64 that set `more`.
+    older_more: Option<u64>,
+}
+
+impl QueuedCalls {
+    /// Adds a call, which sets `more` or not.
+    pub(super) fn add(&mut self, more: bool) {
+        if self.more >> 63 == 1 {
+            // The first of the last 64 calls, which this one takes the place of.
+            self.older_more = Some(self.num - 64);
+        }
+        self.num += 1;
+        self.more = (self.more << 1) | u64::from(more);
+    }
+
+    /// Whether the call at `index` set `more`, if there is such a call.
+    ///
+    /// Any call before `older_more` is taken for one that did, as it isn't known of these. A list
+    /// of the calls still to be answered would tell, but it would only ever grow while the
+    /// connection is split, as its write half doesn't learn of the replies then.
+    pub(super) fn more(self, index: u64) -> Option<bool> {
+        let num_later = self.num.checked_sub(index + 1)?;
+        if num_later < 64 {
+            return Some((self.more >> num_later) & 1 == 1);
+        }
+
+        Some(Some(index) <= self.older_more)
+    }
 }

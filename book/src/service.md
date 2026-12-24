@@ -694,7 +694,8 @@ async fn download(
 An error reply means the service refused the upgrade, which leaves a working Varlink connection.
 That is why proxy upgrade methods take `&mut self`, and why the data of the new protocol is best
 not sent before the reply has confirmed the upgrade: it would break the Varlink connection if the
-upgrade is refused.
+upgrade is refused. If you give up on the call before its reply comes, e.g. after a timeout, you
+can't tell which protocol the connection speaks, so drop the connection as well.
 
 ## Introspection for free
 

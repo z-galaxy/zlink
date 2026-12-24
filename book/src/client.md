@@ -188,9 +188,32 @@ multi-threaded runtime. The Unix sockets of zlink's runtimes all are, but for th
 `LocalRuntime`, such as the ones that `connect_local` and `bind_local` make, which stay on their
 thread.
 
-Since a streaming call occupies its connection for as long as the stream lives, the idiomatic
-pattern is to dedicate a connection to each subscription and open another one for your
-request/response traffic. Connections are cheap — this is the Varlink way. ✨
+A streaming call occupies its connection until the service has sent the last reply, even if you
+drop the stream before that (see [below](#giving-up-on-a-call)). The idiomatic pattern is therefore
+to dedicate a connection to each subscription and open another one for your request/response
+traffic. Connections are cheap — this is the Varlink way. ✨
+
+## Giving up on a call
+
+To stop waiting for a call, e.g. after a timeout, drop its future, or the stream of its replies. You
+can go on using the connection, but Varlink has no way to cancel a call: the service still handles
+it, and sends its replies before those to your later calls. A later call therefore waits for these
+first, and discards them, and is only sent after that. So if you try a call again after each
+timeout, the tries don't pile up in the service: one that you give up on while it still waits is
+never made. The service can still handle any other, though, so the call can take effect more than
+once.
+
+A streaming call and the calls of a [chain](pipelining.html) are sent right away, so tries of these
+do pile up: only the stream of their replies waits for the earlier ones. A `oneway` call, which gets
+no reply, doesn't wait.
+
+Drop the connection as well, and open another one, if:
+
+- you don't want to wait for the replies, or they have no end, as those to a subscription. That's
+  how a client tells a service that it's no longer interested, though the calls that it sent can
+  still take effect.
+- the call asks for an [upgrade](service.html#upgrading-connections). The service may have accepted
+  it by then, and take whatever you send next for data of the other protocol.
 
 ## Other method attributes
 

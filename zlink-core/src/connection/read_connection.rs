@@ -15,6 +15,7 @@ use super::{
     reply::{self, Received, Reply},
     rewind::Rewind,
     socket::ReadHalf,
+    write_connection::QueuedCalls,
 };
 #[cfg(feature = "std")]
 use alloc::collections::VecDeque;
@@ -71,10 +72,9 @@ pub struct ReadConnection<Read: ReadHalf> {
     receive_fds: bool,
     // Whether a message that broke the protocol was received, after which none is.
     broken: bool,
-    // The number of calls whose last reply was received. If that's all of
-    // `WriteConnection::num_calls`, the next reply is the one to the next call.
-    #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) num_answered_calls: usize,
+    // The number of calls whose last reply was received. The replies come in the order of the
+    // calls, so this is also the index of the next one's call among the `WriteConnection::calls`.
+    pub(super) num_answered_calls: u64,
 }
 
 impl<Read: ReadHalf> ReadConnection<Read> {
@@ -94,7 +94,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             #[cfg(feature = "std")]
             receive_fds: false,
             broken: false,
-            #[cfg(all(feature = "std", target_os = "macos"))]
             num_answered_calls: 0,
         }
     }
@@ -167,8 +166,10 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// member that the specification doesn't define. Vendor extensions, the members whose names
     /// have a `.`, are ignored.
     ///
-    /// Only the replies to a call that set `more` may continue (see [`Call::more`]), which this
-    /// method can't tell, unlike [`Connection::call_method`] and [`Chain::send`].
+    /// The reply is the next one to come, whichever call it's to: unlike
+    /// [`Connection::call_method`] and [`Chain::send`], this method can't tell. Nor can it tell
+    /// whether the reply may continue, as only those to a call that set `more` may (see
+    /// [`Call::more`]).
     ///
     /// Returns the reply and the file descriptors that came with it (std only), if the connection
     /// receives them (see `ReadConnection::set_receive_fds`).
@@ -216,13 +217,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             Error(ReplyError),
         }
 
-        // An error reply ends its call whether it says that it continues or not, so only the others
-        // are checked.
-        let ends_call = |continues| match continues {
-            Some(true) if !more => Err(Fault::Protocol(crate::Error::ProtocolViolation)),
-            _ => Ok(continues != Some(true)),
-        };
-
         self.read_message(
             #[cfg(feature = "std")]
             fds,
@@ -231,7 +225,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     Ok(reply) => match reply.error {
                         Some(error) => error,
                         None => {
-                            *is_last_reply = ends_call(reply.continues)?;
+                            *is_last_reply = ends_call(reply.continues, more)?;
                             let reply = Reply::new(reply.parameters).set_continues(reply.continues);
 
                             return Ok(Ok(reply));
@@ -243,7 +237,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                         }) => error,
                         // The parameters aren't of the type they're received as.
                         Ok(Received { continues, .. }) => {
-                            *is_last_reply = ends_call(continues)?;
+                            *is_last_reply = ends_call(continues, more)?;
 
                             return Err(Fault::Message(e.into()));
                         }
@@ -335,6 +329,36 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         .await
     }
 
+    /// Receives the replies to `calls` that weren't received yet, and discards them, along with
+    /// their file descriptors.
+    ///
+    /// `fds` is what the reply to receive after them expects, as the same read can return both.
+    pub(super) async fn discard_replies(
+        &mut self,
+        calls: QueuedCalls,
+        #[cfg(feature = "std")] fds: ExpectedFds,
+    ) -> Result<()> {
+        while let Some(more) = calls.more(self.num_answered_calls) {
+            debug!(
+                "connection {}: discarding the next reply, which is to an earlier call",
+                self.id
+            );
+            self.read_message(
+                #[cfg(feature = "std")]
+                fds,
+                |reply: serde_json::Result<Received<IgnoredAny>>, _, is_last_reply| {
+                    let reply = reply.map_err(|e| Fault::Protocol(e.into()))?;
+                    *is_last_reply = reply.error.is_some() || ends_call(reply.continues, more)?;
+
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
     // Makes sure a complete message is buffered, as `fill` does, for a receive that expects `fds`.
     async fn fill_for(&mut self, #[cfg(feature = "std")] fds: ExpectedFds) -> Result<()> {
         if self.msg_pos == self.msgs_end {
@@ -410,7 +434,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
 
         let mut is_last_reply = false;
         let msg = f(serde_json::from_str(json), json, &mut is_last_reply);
-        #[cfg(all(feature = "std", target_os = "macos"))]
         if is_last_reply {
             self.num_answered_calls += 1;
         }
@@ -681,6 +704,17 @@ impl From<crate::Error> for Fault {
 impl From<serde_json::Error> for Fault {
     fn from(e: serde_json::Error) -> Self {
         Fault::Message(e.into())
+    }
+}
+
+/// Whether a reply that `continues` or not is the last one to its call, which set `more` or not.
+///
+/// One that continues breaks the protocol where the call didn't set `more`. An error reply isn't
+/// checked, as it ends its call whether it says that it continues or not.
+fn ends_call(continues: Option<bool>, more: bool) -> core::result::Result<bool, Fault> {
+    match continues {
+        Some(true) if !more => Err(Fault::Protocol(crate::Error::ProtocolViolation)),
+        _ => Ok(continues != Some(true)),
     }
 }
 

@@ -48,7 +48,7 @@ pub enum Error {
     /// the connection has to be dropped. A [`Connection`] sends neither calls nor replies after it,
     /// nor writes what was enqueued before it, but the halves that one is split into can't tell.
     /// It's also the error of a reply that continues though its call didn't set `more` (see
-    /// [`Call::more`]), as the replies after it would be taken for those to the calls after it.
+    /// [`Call::more`]).
     ///
     /// [`Call::more`]: crate::Call::more
     /// [`Connection`]: crate::Connection

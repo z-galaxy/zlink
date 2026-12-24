@@ -992,6 +992,13 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// on. For code that is generic over the trait to rely on it too, the method can declare it, as in
 /// `impl Stream<Item = ...> + Debug`.
 ///
+/// Dropping the stream before its end doesn't cancel the call: the service still sends the rest of
+/// the replies. The next method called on the connection waits for these, and discards them, before
+/// it makes its call. A streaming method or a chain makes its calls right away, and waits for them
+/// as its stream is polled. A one-way method, which gets no reply, doesn't wait for them. If you
+/// don't want to wait for them, or they have no end, drop the connection. The call can still take
+/// effect then.
+///
 /// [`StreamExt::boxed`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed
 /// [`StreamExt::boxed_local`]: https://docs.rs/futures-util/latest/futures_util/stream/trait.StreamExt.html#method.boxed_local
 ///
@@ -1047,6 +1054,10 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// If the service replies with an error instead, it has refused the upgrade and the connection is
 /// still a Varlink one. Therefore, don't send any data of the new protocol before the reply
 /// confirms the upgrade.
+///
+/// If you drop the future of the method before it completes, e.g. after a timeout, you can't tell
+/// which of the two protocols the connection speaks. Drop the connection as well then, rather than
+/// make another call on it.
 ///
 /// File descriptors that arrive along with the reply are returned by the method if it's also marked
 /// with `#[zlink(return_fds)]`, and closed otherwise. The ones that arrive after the reply are

@@ -175,6 +175,11 @@ A few things to note here:
   type. The result is a nested `Result`: the outer `zlink::Result` covers connection-level problems
   (I/O errors, protocol violations, etc. — anything that isn't an answer from the service) while
   the inner `reply::Result<Params, Error>` distinguishes a successful reply from a method error.
+* `call_method` returns the reply to its own call. If you haven't received the replies to earlier
+  calls, such as [one that you gave up on](client.html#giving-up-on-a-call), they come first, so
+  it waits for them, and discards them, before it sends the call. A `oneway` call, which gets no
+  reply, is sent right away, and leaves them for later. `receive_reply` returns the next reply to
+  come, whichever call it's to.
 * The second argument to `send_call`/`call_method` is the file descriptors to pass along with the
   call, in any collection, such as an array or a `Vec` — an empty array in the common case. They
   can be owned, borrowed or shared (see [`Fd`]). Similarly, received messages come back paired
