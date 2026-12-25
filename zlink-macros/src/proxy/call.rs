@@ -1,7 +1,11 @@
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
+use syn::TraitItemFn;
 
-use super::types::{ArgInfo, MethodAttrs};
+use super::{
+    types::{ArgInfo, MethodAttrs},
+    utils::error_span,
+};
 #[cfg(feature = "std")]
 use crate::utils::convert_fds;
 
@@ -13,6 +17,7 @@ use crate::utils::convert_fds;
 /// doesn't depend on the generic parameters of the method, nor on their bounds. Only the expression
 /// of the call has its types in scope, so the method can use any types of the same names.
 pub(super) fn generate_call_args(
+    method: &TraitItemFn,
     arg_infos: &[ArgInfo<'_>],
     method_path: &str,
     method_attrs: &MethodAttrs,
@@ -38,7 +43,8 @@ pub(super) fn generate_call_args(
         )
     };
     let flags = method_attrs.call_flags();
-    let call = quote! {
+    let span = error_span(method);
+    let call = quote_spanned! {span=>
         &{
             #params_struct
 

@@ -1,10 +1,10 @@
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::{Error, Type};
 
 use super::{
     types::MethodAttrs,
-    utils::{parse_return_type, type_contains_lifetime},
+    utils::{error_span, parse_return_type, type_contains_lifetime},
 };
 
 pub(super) fn generate_method_impl(
@@ -61,7 +61,7 @@ pub(super) fn generate_method_impl(
 
     // Generate return type and implementation based on method attributes
     let (return_type, implementation) = if method_attrs.is_oneway {
-        generate_oneway_method(call_args, crate_path)
+        generate_oneway_method(method, call_args, crate_path)
     } else if method_attrs.is_streaming {
         generate_streaming_method(
             call_args,
@@ -73,6 +73,7 @@ pub(super) fn generate_method_impl(
         )
     } else {
         generate_regular_method(
+            method,
             call_args,
             &reply_type,
             error_type.as_ref(),
@@ -102,13 +103,15 @@ pub(super) fn generate_method_impl(
 }
 
 fn generate_oneway_method(
+    method: &syn::TraitItemFn,
     call_args: &TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
     let return_type = quote! {
         #crate_path::Result<()>
     };
-    let implementation = quote! {
+    let span = error_span(method);
+    let implementation = quote_spanned! {span=>
         self.send_call(#call_args).await?;
         Ok(())
     };
@@ -216,6 +219,7 @@ fn generate_streaming_method(
 }
 
 fn generate_regular_method(
+    method: &syn::TraitItemFn,
     call_args: &TokenStream,
     reply_type: &Type,
     error_type: Option<&Type>,
@@ -264,10 +268,13 @@ fn generate_regular_method(
     // `Infallible` as the error type, which is uninhabited.
     let err_arm = error_type.map(|_| quote! { Err(error) => #err_result, });
 
+    let span = error_span(method);
+    let call_method = quote_spanned! {span=>
+        self.call_method::<_, #reply_params, #reply_error>(#call_args)
+    };
+
     let implementation = quote! {
-        #receive_result self
-            .call_method::<_, #reply_params, #reply_error>(#call_args)
-            .await?;
+        #receive_result #call_method.await?;
         match result {
             Ok(reply) => #ok_arm,
             #err_arm

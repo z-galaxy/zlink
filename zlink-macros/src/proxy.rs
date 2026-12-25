@@ -72,7 +72,7 @@ fn proxy_impl(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Erro
             let arg_infos = ArgInfo::extract(method, &param_attrs_map, rename_all)?;
             validate_method(method, &arg_infos, &method_attrs)?;
             let call_args =
-                generate_call_args(&arg_infos, &method_path, &method_attrs, &crate_path);
+                generate_call_args(method, &arg_infos, &method_path, &method_attrs, &crate_path);
 
             // Generate regular method implementation
             let method_impl = generate_method_impl(method, &call_args, &method_attrs, &crate_path)?;

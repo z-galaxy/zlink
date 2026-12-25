@@ -2,8 +2,10 @@ use crate::{
     naming::{self, Grammar, NameSource, RenameAll},
     utils::*,
 };
+use proc_macro2::Span;
 use syn::{
-    Attribute, Error, GenericArgument, Ident, LitStr, Meta, PathArguments, ReturnType, Type,
+    Attribute, Error, GenericArgument, Ident, LitStr, Meta, PathArguments, ReturnType, TraitItemFn,
+    Type,
 };
 
 /// Convert snake_case to PascalCase.
@@ -18,6 +20,12 @@ pub(super) fn snake_case_to_pascal_case(input: &str) -> String {
             first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
         })
         .collect()
+}
+
+/// The span of the generated code that fails to compile where a type in the signature of `method`
+/// doesn't implement the traits that it has to, for the error to point at the name of the method.
+pub(super) fn error_span(method: &TraitItemFn) -> Span {
+    Span::call_site().located_at(method.sig.ident.span())
 }
 
 /// Check if a type contains any non-static lifetime references.
