@@ -23,7 +23,8 @@ pub(super) struct MethodInfo {
     pub custom_types: Vec<Type>,
     /// Parameters for this method (excluding self).
     pub params: Vec<ParamInfo>,
-    /// The return type for serialization (the `T` in `Result<T, E>`, or the type itself).
+    /// The return type for serialization (the `T` in `Result<T, E>`, or the type itself), unless
+    /// it's `()`.
     pub return_type: Option<Type>,
     /// Whether the method returns `Result<T, E>` (true) or just `T` (false).
     pub returns_result: bool,
@@ -350,7 +351,8 @@ impl MethodInfo {
                     if let Some((inner_ty, err_ty)) = extract_result_types(ty) {
                         (inner_ty, true, Some(err_ty), None, None, None, false)
                     } else {
-                        (Some((**ty).clone()), false, None, None, None, None, false)
+                        let data_ty = (!is_unit_type(ty)).then(|| (**ty).clone());
+                        (data_ty, false, None, None, None, None, false)
                     }
                 }
             }
@@ -1126,6 +1128,18 @@ mod tests {
                 .starts_with("`#[zlink(connection)]` was replaced by `#[zlink(peer_info)]`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn unit_is_no_reply_type() {
+        for output in [quote! {}, quote! { -> () }, quote! { -> Result<(), Error> }] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self) #output { todo!() }
+            };
+
+            let method = MethodInfo::extract(&mut method).unwrap();
+            assert!(method.return_type.is_none(), "{output}");
+        }
     }
 
     #[test]

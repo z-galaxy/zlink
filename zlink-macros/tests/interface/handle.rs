@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use zlink::{
     Call, Connection, introspect,
-    service::{Interface, MethodReply},
+    service::{Infallible, Interface, MethodReply},
     test_utils::mock_socket::MockSocket,
 };
 
@@ -25,7 +25,7 @@ async fn calls_are_handled() {
 
     let json = r#"{"method":"org.example.greeter.Greet","parameters":{"name":"world"}}"#;
     assert_eq!(
-        dispatch(&mut greeter, json).await.unwrap(),
+        dispatch(&mut greeter, json).await.unwrap().unwrap(),
         r#"{"text":"hello world"}"#
     );
 
@@ -35,9 +35,21 @@ async fn calls_are_handled() {
     assert!(err.contains("org.varlink.service.MethodNotFound"), "{err}");
 }
 
+#[test_log::test(tokio::test)]
+async fn replies_of_methods_that_return_nothing_have_no_parameters() {
+    let mut greeter = Greeter {
+        greeting: String::from("hello"),
+    };
+
+    for method in ["Nod", "Wave", "TryWave"] {
+        let json = format!(r#"{{"method":"org.example.greeter.{method}"}}"#);
+        assert_eq!(dispatch(&mut greeter, &json).await, Ok(None), "{method}");
+    }
+}
+
 /// Dispatch a call, given as JSON, to `greeter` as an interface and return the JSON of the
-/// parameters of its reply, or of its error.
-async fn dispatch(greeter: &mut Greeter, json: &str) -> Result<String, String> {
+/// parameters of its reply, if any, or of its error.
+async fn dispatch(greeter: &mut Greeter, json: &str) -> Result<Option<String>, String> {
     let method: <Greeter as Interface<MockSocket>>::MethodCall<'_> =
         serde_json::from_str(json).unwrap();
     let mut conn = Connection::new(MockSocket::with_responses(&[]));
@@ -52,7 +64,9 @@ async fn dispatch(greeter: &mut Greeter, json: &str) -> Result<String, String> {
     .await;
 
     match reply {
-        MethodReply::Single(Some(params)) => Ok(serde_json::to_string(&params).unwrap()),
+        MethodReply::Single(params) => {
+            Ok(params.map(|params| serde_json::to_string(&params).unwrap()))
+        }
         MethodReply::Error(err) => Err(serde_json::to_string(&err).unwrap()),
         reply => panic!("{json} got an unexpected reply: {reply:?}"),
     }
@@ -76,6 +90,15 @@ impl Greeter {
         Greeting {
             text: format!("{} {name}", self.greeting),
         }
+    }
+
+    async fn nod(&self) {}
+
+    #[allow(clippy::unused_unit)]
+    async fn wave(&self) -> () {}
+
+    async fn try_wave(&self) -> Result<(), Infallible> {
+        Ok(())
     }
 }
 
