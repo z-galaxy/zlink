@@ -290,6 +290,7 @@ pub(crate) fn is_option_type(ty: &Type) -> bool {
 
 /// Convert all lifetimes in a type to a specific target lifetime.
 /// This is useful for generating synthetic lifetimes in macro expansions.
+#[cfg(feature = "service")]
 pub(crate) fn convert_type_lifetimes(ty: &Type, target_lifetime: &str) -> Type {
     let target_lt: syn::Lifetime = syn::parse_str(target_lifetime).unwrap();
 

@@ -64,6 +64,22 @@ enum NumberedError {
     PermissionDenied = 13,
 }
 
+// A variant without fields that has the braces of one with some, and ones whose fields have names
+// that the generated code has a use for.
+#[derive(ReplyError, Debug, PartialEq)]
+#[zlink(interface = "com.example.Fields")]
+enum FieldsError {
+    None {},
+    Names {
+        serializer: u32,
+        map: u32,
+    },
+    Renamed {
+        #[zlink(rename = "serializer")]
+        __serializer: u32,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +136,30 @@ mod tests {
             serde_json::from_str::<NumberedError>(json).unwrap(),
             NumberedError::NotFound
         );
+    }
+
+    #[test]
+    fn no_fields_and_fields_of_any_name() {
+        for (error, json) in [
+            (
+                FieldsError::None {},
+                r#"{"error":"com.example.Fields.None","parameters":{}}"#,
+            ),
+            (
+                FieldsError::Names {
+                    serializer: 1,
+                    map: 2,
+                },
+                r#"{"error":"com.example.Fields.Names","parameters":{"serializer":1,"map":2}}"#,
+            ),
+            (
+                FieldsError::Renamed { __serializer: 1 },
+                r#"{"error":"com.example.Fields.Renamed","parameters":{"serializer":1}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&error).unwrap(), json);
+            assert_eq!(serde_json::from_str::<FieldsError>(json).unwrap(), error);
+        }
     }
 
     #[test]

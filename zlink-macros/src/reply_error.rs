@@ -1,10 +1,10 @@
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::{Data, DataEnum, DeriveInput, Error, Fields, FieldsNamed, parse_quote, spanned::Spanned};
 
 use crate::{
     naming::{self, RenameAll},
-    utils::{self, convert_type_lifetimes, has_zlink_bool_attr},
+    utils::{self, has_zlink_bool_attr},
 };
 
 /// Main entry point for the `ReplyError` derive macro that generates serde implementations.
@@ -205,16 +205,13 @@ fn generate_serialize_impl(
     input_attrs: &[syn::Attribute],
 ) -> Result<TokenStream2, Error> {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    let has_lifetimes = !generics.lifetimes().collect::<Vec<_>>().is_empty();
 
     let rename_all = naming::parse_rename_all(input_attrs, naming::Grammar::Type)?;
     // Generate match arms for each variant (empty for empty enums).
     let variant_arms = data_enum
         .variants
         .iter()
-        .map(|variant| {
-            generate_serialize_variant_arm(variant, interface, has_lifetimes, rename_all)
-        })
+        .map(|variant| generate_serialize_variant_arm(variant, interface, rename_all))
         .collect::<Result<Vec<_>, _>>()?;
 
     // For empty enums, we need to dereference self to match the uninhabited type.
@@ -241,7 +238,6 @@ fn generate_serialize_impl(
 fn generate_serialize_variant_arm(
     variant: &syn::Variant,
     interface: &str,
-    has_lifetimes: bool,
     rename_all: Option<RenameAll>,
 ) -> Result<TokenStream2, Error> {
     let variant_name = &variant.ident;
@@ -274,52 +270,28 @@ fn generate_serialize_variant_arm(
             let field_info = FieldInfo::extract(fields, field_rename_all)?;
             let field_count = field_info.names.len();
             let field_names = &field_info.names;
-            let field_types = &field_info.types;
             let field_name_strs = &field_info.name_strings;
-
-            // Convert field types to use synthetic lifetime for ParametersSerializer
-            // only if enum has lifetimes.
-            let serializer_field_types: Vec<syn::Type> = if has_lifetimes {
-                field_types
-                    .iter()
-                    .map(|ty| convert_type_lifetimes(ty, "'__param"))
-                    .collect()
-            } else {
-                field_types.iter().map(|&ty| ty.clone()).collect()
-            };
+            let types: Vec<_> = (0..field_count).map(|i| format_ident!("T{i}")).collect();
+            // No variable of the generated code has the name of a field, which can be any.
+            let values: Vec<_> = (0..field_count)
+                .map(|i| format_ident!("field{i}"))
+                .collect();
 
             Ok(quote! {
-                Self::#variant_name { #(#field_names,)* } => {
+                Self::#variant_name { #(#field_names: #values),* } => {
                     use serde::ser::SerializeMap;
+
+                    // Generic over the types of its fields, so that it doesn't depend on the
+                    // generic parameters of the enum.
+                    #[derive(serde::Serialize)]
+                    struct Parameters<#(#types),*> {
+                        #(#[serde(rename = #field_name_strs)] #field_names: #types),*
+                    }
+                    let parameters = Parameters { #(#field_names: #values),* };
 
                     let mut map = serializer.serialize_map(Some(2))?;
                     map.serialize_entry("error", #qualified_name)?;
-
-                    // Create a nested "parameters" object.
-                    map.serialize_entry("parameters", &{
-                        use serde::ser::SerializeMap;
-                        struct ParametersSerializer<'__param> {
-                            #(#field_names: &'__param #serializer_field_types,)*
-                        }
-
-                        impl<'__param> serde::Serialize for ParametersSerializer<'__param> {
-                            fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
-                            where
-                                S: serde::Serializer,
-                            {
-                                let mut map = serializer.serialize_map(Some(#field_count))?;
-                                #(
-                                    map.serialize_entry(#field_name_strs, self.#field_names)?;
-                                )*
-                                map.end()
-                            }
-                        }
-
-                        ParametersSerializer {
-                            #(#field_names,)*
-                        }
-                    })?;
-
+                    map.serialize_entry("parameters", &parameters)?;
                     map.end()
                 }
             })
@@ -523,7 +495,6 @@ fn generate_from_varlink_service_error(
 /// serialization/deserialization.
 struct FieldInfo<'a> {
     names: Vec<&'a syn::Ident>,
-    types: Vec<&'a syn::Type>,
     name_strings: Vec<String>,
     borrow_flags: Vec<bool>,
 }
@@ -532,7 +503,6 @@ impl<'a> FieldInfo<'a> {
     /// Extract field information from named fields to avoid duplication.
     fn extract(fields: &'a FieldsNamed, rename_all: Option<RenameAll>) -> Result<Self, Error> {
         let mut names = Vec::new();
-        let mut types = Vec::new();
         let mut name_strings = Vec::new();
         let mut borrow_flags = Vec::new();
 
@@ -542,14 +512,12 @@ impl<'a> FieldInfo<'a> {
             };
 
             names.push(name);
-            types.push(&field.ty);
             name_strings.push(naming::field_name(&field.attrs, name, rename_all)?);
             borrow_flags.push(has_zlink_bool_attr(&field.attrs, "borrow"));
         }
 
         Ok(Self {
             names,
-            types,
             name_strings,
             borrow_flags,
         })
