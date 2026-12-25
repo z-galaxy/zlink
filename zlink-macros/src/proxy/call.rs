@@ -15,7 +15,7 @@ use crate::utils::convert_fds;
 ///
 /// The parameters of the call go in a struct that is generic over the types of its fields, so it
 /// doesn't depend on the generic parameters of the method, nor on their bounds. Only the expression
-/// of the call has its types in scope, so the method can use any types of the same names.
+/// of the call has that struct in scope, so the method can use any type of the same name.
 pub(super) fn generate_call_args(
     method: &TraitItemFn,
     arg_infos: &[ArgInfo<'_>],
@@ -48,14 +48,7 @@ pub(super) fn generate_call_args(
         &{
             #params_struct
 
-            #[derive(::serde::Serialize, ::core::fmt::Debug)]
-            struct MethodCall<P> {
-                method: &'static str,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                parameters: Option<P>,
-            }
-
-            #crate_path::Call::new(MethodCall {
+            #crate_path::Call::new(#crate_path::ProxyCall {
                 method: #method_path,
                 parameters: #params,
             })

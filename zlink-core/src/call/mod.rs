@@ -9,6 +9,11 @@ mod ser;
 mod params;
 #[doc(hidden)]
 pub use params::OptionalParams;
+#[cfg(feature = "proxy")]
+mod proxy;
+#[cfg(feature = "proxy")]
+#[doc(hidden)]
+pub use proxy::ProxyCall;
 #[cfg(feature = "server")]
 mod incoming;
 #[cfg(feature = "server")]

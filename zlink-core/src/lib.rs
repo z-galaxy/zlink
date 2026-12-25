@@ -49,6 +49,9 @@ pub mod notified;
 pub use call::Call;
 #[doc(hidden)]
 pub use call::OptionalParams;
+#[cfg(feature = "proxy")]
+#[doc(hidden)]
+pub use call::ProxyCall;
 pub mod reply;
 pub use reply::Reply;
 #[cfg(feature = "std")]
