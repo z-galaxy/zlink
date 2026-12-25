@@ -214,7 +214,7 @@ macro_rules! serialize_floats {
                     return Err(Error::NonFiniteFloat);
                 }
 
-                self.write(ryu::Buffer::new().format_finite(value).as_bytes())
+                self.write(zmij::Buffer::new().format_finite(value).as_bytes())
             }
         )*
     };
@@ -687,7 +687,7 @@ mod tests {
         let object = Struct {
             bytes: c"bytes",
             skipped: None,
-            some: Some((f32::MIN_POSITIVE, -1e-300)),
+            some: Some((f32::MAX, -1e-300)),
             none: None,
         };
         let variants = [
