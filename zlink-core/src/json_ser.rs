@@ -1292,20 +1292,10 @@ where
 {
     let mut bytes = value.as_bytes();
 
-    let mut i = 0;
-    while i < bytes.len() {
+    while let Some(i) = first_escaped(bytes) {
         let (string_run, rest) = bytes.split_at(i);
         let (&byte, rest) = rest.split_first().unwrap();
-
-        let escape = ESCAPE[byte as usize];
-
-        i += 1;
-        if escape == 0 {
-            continue;
-        }
-
         bytes = rest;
-        i = 0;
 
         // Safety: string_run is a valid utf8 string, since we only split on ascii sequences.
         let string_run = unsafe { str::from_utf8_unchecked(string_run) };
@@ -1313,7 +1303,7 @@ where
             tri!(formatter.write_string_fragment(writer, string_run));
         }
 
-        let char_escape = match escape {
+        let char_escape = match ESCAPE[byte as usize] {
             self::BB => CharEscape::Backspace,
             self::TT => CharEscape::Tab,
             self::NN => CharEscape::LineFeed,
@@ -1335,6 +1325,29 @@ where
     }
 
     formatter.write_string_fragment(writer, string_run)
+}
+
+/// The index of the first of `bytes` that has to be escaped in a JSON string.
+fn first_escaped(bytes: &[u8]) -> Option<usize> {
+    const CHUNK_LEN: usize = 16;
+    // Without branches, so that the compiler can check many bytes at once.
+    let is_escaped = |b: u8| (b < b' ') | (b == b'"') | (b == b'\\');
+    let has_escaped =
+        |chunk: &[u8; CHUNK_LEN]| chunk.iter().fold(false, |any, b| any | is_escaped(*b));
+
+    // Most strings have no such byte, which takes much less to tell from whole chunks than from one
+    // byte after the other.
+    let (chunks, _) = bytes.as_chunks();
+    let num_clean = chunks
+        .iter()
+        .take_while(|chunk| !has_escaped(chunk))
+        .count();
+    let start = num_clean * CHUNK_LEN;
+    let i = bytes[start..]
+        .iter()
+        .position(|b| ESCAPE[usize::from(*b)] != 0)?;
+
+    Some(start + i)
 }
 
 #[cfg(test)]
@@ -1391,6 +1404,21 @@ mod tests {
     #[test]
     fn test_serialize_escape() {
         assert_eq!(to_json(&"hello\n\"world\""), r#""hello\n\"world\"""#);
+    }
+
+    #[test]
+    fn serialize_escapes_at_any_index() {
+        for len in 0..36 {
+            for i in 0..len {
+                for j in i..len {
+                    let mut s = vec![b'x'; len];
+                    s[i] = b'\n';
+                    s[j] = b'"';
+                    let s = String::from_utf8(s).unwrap();
+                    assert_eq!(to_json(&s), serde_json::to_string(&s).unwrap());
+                }
+            }
+        }
     }
 
     #[test]
