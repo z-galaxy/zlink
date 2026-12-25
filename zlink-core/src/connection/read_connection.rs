@@ -2,7 +2,7 @@
 
 #[cfg(feature = "std")]
 use core::ops::RangeInclusive;
-use core::{fmt::Debug, str::from_utf8};
+use core::{ffi::CStr, fmt::Debug, str::from_utf8};
 
 #[cfg(feature = "server")]
 use crate::call::Incoming;
@@ -469,10 +469,8 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     // The index of the NUL byte terminating the message that `pos` is in.
     fn null_index_from(&self, pos: usize) -> usize {
         // The complete messages end with a NUL byte.
-        self.buffer[pos..self.msgs_end]
-            .iter()
-            .position(|b| *b == b'\0')
-            .map_or(self.msgs_end - 1, |i| pos + i)
+        CStr::from_bytes_until_nul(&self.buffer[pos..self.msgs_end])
+            .map_or(self.msgs_end - 1, |msg| pos + msg.count_bytes())
     }
 
     // Reads from the socket until at least one complete message is buffered, with room for file
@@ -558,10 +556,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             }
 
             // The last NUL byte read terminates the last message read completely, if any.
-            if let Some(i) = self.buffer[read_start..self.read_pos]
-                .iter()
-                .rposition(|b| *b == b'\0')
-            {
+            if let Some(i) = last_null_index(&self.buffer[read_start..self.read_pos]) {
                 self.msgs_end = read_start + i + 1;
 
                 return Ok(());
@@ -640,7 +635,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     ) -> Self {
         let read_pos = data.len();
         // The complete messages end with the last NUL byte.
-        let msgs_end = data.iter().rposition(|b| *b == b'\0').map_or(0, |i| i + 1);
+        let msgs_end = last_null_index(&data).map_or(0, |i| i + 1);
         data.resize(read_pos.max(BUFFER_SIZE), 0);
         let mut conn = Self::new(socket, id);
         conn.buffer = data;
@@ -736,6 +731,17 @@ where
     let members: BTreeMap<String, &RawValue> = serde_json::from_str(json)?;
 
     T::deserialize(MapDeserializer::new(members.into_iter()))
+}
+
+/// The index of the last NUL byte of `data`, if there is one.
+fn last_null_index(data: &[u8]) -> Option<usize> {
+    // Most reads end with one. Most of those of a large message have none, which `contains` finds
+    // out several times faster than `rposition`.
+    if !data.ends_with(b"\0") && !data.contains(&b'\0') {
+        return None;
+    }
+
+    data.iter().rposition(|b| *b == b'\0')
 }
 
 /// The file descriptors that a receive expects, beyond those of a connection that receives them
