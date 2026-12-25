@@ -498,7 +498,9 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     return Err(crate::Error::BufferOverflow);
                 }
 
-                self.buffer.extend(core::iter::repeat_n(0, BUFFER_SIZE));
+                // Doubled, so that a large message takes few reads.
+                let len = (self.buffer.len() * 2).min(MAX_BUFFER_SIZE);
+                self.buffer.resize(len, 0);
             }
 
             let read_start = self.read_pos;

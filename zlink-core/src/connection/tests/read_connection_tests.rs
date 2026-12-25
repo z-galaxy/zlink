@@ -404,6 +404,8 @@ async fn receive_reply_with_large_payload() {
     let result = conn.receive_reply::<TestReply, TestReply>().await;
     // Should succeed and return the large payload.
     assert!(result.is_ok());
+    // The first read has room for 256 bytes, and each one after it doubles the buffer.
+    assert_eq!(conn.read_half().num_reads(), 14);
 }
 
 #[tokio::test]
