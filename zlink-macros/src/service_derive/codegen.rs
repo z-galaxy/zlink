@@ -618,36 +618,15 @@ impl<'a> Codegen<'a> {
 
     /// An enum that is serialized as the value it holds.
     fn serialized_enum(&self, name: &Ident, lt: Option<&str>, variants: &[Variant]) -> TokenStream {
-        let predicates = &self.predicates;
-        let generics = self.generics(lt);
         let definition = self.enum_definition(name, lt, variants);
         let debug = self.debug_impl(name, lt, variants);
-        let arms = variants.iter().map(|(variant, _)| {
-            quote! {
-                Self::#variant(__value) => ::serde::Serialize::serialize(__value, __serializer)
-            }
-        });
 
+        // The bounds of the enum are all that the values need: the socket type isn't serialized.
         quote! {
+            #[derive(::serde::Serialize)]
+            #[serde(untagged, bound(serialize = ""))]
             #definition
             #debug
-
-            impl #generics ::serde::Serialize for #name #generics
-            where
-                #predicates
-            {
-                fn serialize<__S>(
-                    &self,
-                    __serializer: __S,
-                ) -> ::core::result::Result<__S::Ok, __S::Error>
-                where
-                    __S: ::serde::Serializer,
-                {
-                    match self {
-                        #(#arms,)*
-                    }
-                }
-            }
         }
     }
 
