@@ -107,6 +107,8 @@ fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Error> {
 
 #[cfg(test)]
 mod tests {
+    use proc_macro2::{Delimiter, Group};
+
     use super::*;
 
     #[test]
@@ -218,6 +220,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("must be specified"), "{err}");
+    }
+
+    #[test]
+    fn interfaces_are_told_apart_by_their_types() {
+        // A `macro_rules` macro passes a type on in an invisible group.
+        let ty = Group::new(Delimiter::None, quote! { Blobs });
+        let expanded = interface_compact(quote! {
+            impl #ty {
+                async fn download(&self) {}
+            }
+        });
+        assert!(expanded.contains("enum__BlobsMethodCall"));
     }
 
     #[test]

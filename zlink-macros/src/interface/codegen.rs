@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     naming,
-    utils::{collect_fds, convert_type_lifetimes, without_fds},
+    utils::{collect_fds, convert_type_lifetimes, ungrouped, without_fds},
 };
 
 /// Context for generating the `handle` method body.
@@ -34,7 +34,7 @@ struct HandleBodyContext<'a> {
 
 /// Extract a simple type name from a Type for generating auxiliary type names.
 fn extract_type_name(ty: &Type) -> Option<String> {
-    match ty {
+    match ungrouped(ty) {
         Type::Path(type_path) => type_path
             .path
             .segments
