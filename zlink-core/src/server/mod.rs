@@ -17,7 +17,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{
     future::{Future, poll_fn},
     pin::{Pin, pin},
-    task::Poll,
+    task::{Context, Poll},
 };
 use futures_util::{FutureExt, StreamExt};
 pub use multi::{MakeService, MultiServer, MultiStopped, Unsaved};
@@ -169,7 +169,7 @@ where
         // Vec for futures from `Connection::receive_incoming`. Reused across iterations to avoid
         // per-iteration allocations.
         let mut read_futures = Vec::new();
-        // The futures serving the upgraded connections, along with the IDs of the connections.
+        // The futures serving the upgraded connections.
         let mut upgrades = Vec::new();
         let mut last_reply_stream_winner = None;
         let mut last_method_call_winner = None;
@@ -221,13 +221,6 @@ where
                 }
             }
 
-            // Prepare the futures serving the upgraded connections. They only complete once, after
-            // which they're removed, so there's no need to take turns to be polled first.
-            let mut upgrade_select_all = SelectAll::new(None);
-            for (_, future) in &mut upgrades {
-                upgrade_select_all.push(future);
-            }
-
             // The branches that change `connections` or `reply_streams` first drop the futures that
             // borrow them, as a push can move them all and a removal moves the last one, and the
             // futures of some sockets, such as zruntime's, use what they borrow when they're
@@ -248,10 +241,7 @@ where
                 },
                 // 2. Serve the upgraded connections. They come before the method calls so that
                 // they're polled even if there's always a method call to handle.
-                (idx, ()) = upgrade_select_all.fuse() => {
-                    let (id, _) = upgrades.swap_remove(idx);
-                    trace!("Done serving upgraded client {}", id);
-                },
+                () = poll_fn(|cx| poll_upgrades(&mut upgrades, cx)).fuse() => (),
                 // 3. Read method calls from the existing connections and handle them.
                 (idx, result) = read_select_all.fuse() => {
                         read_futures.clear();
@@ -317,8 +307,11 @@ where
                                 let conn = connections.swap_remove(idx);
                                 let id = conn.id();
                                 trace!("Client {} upgraded, handing over its socket", id);
-                                let socket = Upgraded::new(conn);
-                                upgrades.push((id, Box::pin(state.take_over(socket))));
+                                let serving = state.take_over(Upgraded::new(conn));
+                                upgrades.push(Box::pin(async move {
+                                    serving.await;
+                                    trace!("Done serving upgraded client {}", id);
+                                }));
                             }
                             Some(NextStep::Upgrade(_)) => {
                                 let conn = connections.swap_remove(idx);
@@ -588,7 +581,7 @@ where
 /// turn, e.g. a method call waiting for a transfer over an upgraded connection to complete.
 async fn while_serving_upgrades<Fut, Upgrade>(
     future: Fut,
-    upgrades: &mut Vec<(usize, Pin<Box<Upgrade>>)>,
+    upgrades: &mut Vec<Pin<Box<Upgrade>>>,
 ) -> Fut::Output
 where
     Fut: Future,
@@ -601,19 +594,27 @@ where
             return Poll::Ready(output);
         }
 
-        let mut idx = 0;
-        while idx < upgrades.len() {
-            if upgrades[idx].1.as_mut().poll(cx).is_pending() {
-                idx += 1;
-                continue;
-            }
-            let (id, _) = upgrades.swap_remove(idx);
-            trace!("Done serving upgraded client {}", id);
-        }
+        let _ = poll_upgrades(upgrades, cx);
 
         Poll::Pending
     })
     .await
+}
+
+/// Poll all the futures that serve the upgraded connections, and drop those that are done.
+///
+/// The output is [`Poll::Ready`] if any of them was.
+fn poll_upgrades<Upgrade>(upgrades: &mut Vec<Pin<Box<Upgrade>>>, cx: &mut Context<'_>) -> Poll<()>
+where
+    Upgrade: Future<Output = ()>,
+{
+    let num_upgrades = upgrades.len();
+    upgrades.retain_mut(|upgrade| upgrade.as_mut().poll(cx).is_pending());
+    if upgrades.len() == num_upgrades {
+        return Poll::Pending;
+    }
+
+    Poll::Ready(())
 }
 
 /// The output of `future`, unless `stop` completes first.
