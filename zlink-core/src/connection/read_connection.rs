@@ -359,8 +359,11 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         Ok(())
     }
 
-    // Makes sure a complete message is buffered, as `fill` does, for a receive that expects `fds`.
-    async fn fill_for(&mut self, #[cfg(feature = "std")] fds: ExpectedFds) -> Result<()> {
+    /// Makes sure a complete message is buffered, as `fill` does, for a receive that expects `fds`.
+    pub(super) async fn fill_for(
+        &mut self,
+        #[cfg(feature = "std")] fds: ExpectedFds,
+    ) -> Result<()> {
         if self.msg_pos == self.msgs_end {
             self.read_from_socket(
                 #[cfg(feature = "std")]

@@ -129,10 +129,11 @@ use crate::{
 #[cfg(feature = "std")]
 use alloc::vec;
 pub use chain::Chain;
-use core::{fmt::Debug, sync::atomic::AtomicUsize};
-use futures_util::future::try_join;
+use core::{fmt::Debug, pin::pin, sync::atomic::AtomicUsize};
+use futures_util::future::{Either, select, try_join};
 #[cfg(feature = "std")]
 use socket::FetchPeerCredentials;
+use write_connection::QueuedCalls;
 pub use write_connection::WriteConnection;
 
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,14 @@ type RecvResult<T> = T;
 /// Each connection gets a unique identifier when created that can be queried using
 /// [`Connection::id`]. This ID is shared between the read and write halves of the connection. It
 /// can be used to associate the read and write halves of the same connection.
+///
+/// If you make calls over the connection, the service at the other end can stop reading them until
+/// you receive its replies. So once neither the calls nor the replies fit the buffers of the
+/// socket, you and the service would wait for each other. If you send many calls, or large ones,
+/// receive the replies to some of them before you send more, or use a [`Chain`], which receives the
+/// replies while it sends the calls. Only a chain with a call that gets a reply does so, though:
+/// before you send `oneway` calls alone, receive the replies to the calls before them, e.g. by
+/// polling the stream of an earlier chain to its end.
 ///
 /// # Cancel safety
 ///
@@ -464,7 +473,8 @@ where
 
     /// Start a chain of method calls.
     ///
-    /// This allows batching multiple calls together and sending them in a single write operation.
+    /// This allows batching multiple calls together and sending them at once, often in a single
+    /// write operation.
     ///
     /// # Examples
     ///
@@ -610,8 +620,8 @@ where
     ///
     /// # Performance Benefits
     ///
-    /// Instead of multiple write operations, the chain sends all calls in a single
-    /// write operation, reducing context switching and therefore minimizing latency.
+    /// Instead of a write operation for each call, the chain often sends all calls in a single
+    /// one, reducing context switching and therefore minimizing latency.
     ///
     /// # Errors
     ///
@@ -887,6 +897,41 @@ where
         #[cfg(not(feature = "std"))]
         {
             self.write.enqueue(value)
+        }
+    }
+
+    // Writes what's queued, but stops once the next reply after those to `calls` is buffered, as
+    // the peer can stop reading our calls until we read its replies. It discards the replies to
+    // `calls`, and `fds` is what the one after them expects. Returns whether it stopped before it
+    // was done.
+    async fn flush_until_reply(
+        &mut self,
+        calls: QueuedCalls,
+        #[cfg(feature = "std")] fds: ExpectedFds,
+    ) -> Result<bool> {
+        let replied = async {
+            self.read
+                .discard_replies(
+                    calls,
+                    #[cfg(feature = "std")]
+                    fds,
+                )
+                .await?;
+
+            self.read
+                .fill_for(
+                    #[cfg(feature = "std")]
+                    fds,
+                )
+                .await
+        };
+
+        // The flush is polled first, so that it writes all that the socket has room for, even if
+        // the reply is there already. If a write fails, we don't wait for the reply, as it may
+        // never come: we can't tell which of the calls left the socket.
+        match select(pin!(self.write.flush()), pin!(replied)).await {
+            Either::Left((flushed, _)) => flushed.map(|()| false),
+            Either::Right((replied, _)) => replied.map(|()| true),
         }
     }
 

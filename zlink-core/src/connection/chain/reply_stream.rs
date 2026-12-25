@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use super::Calls;
 use crate::{
     Error, Result,
-    connection::{ReadConnection, socket::ReadHalf, write_connection::QueuedCalls},
+    connection::{Connection, Socket, write_connection::QueuedCalls},
     reply,
 };
 
@@ -39,41 +39,65 @@ pub(crate) type ChainResult<Params, ReplyError> = reply::Result<Params, ReplyErr
 ///
 /// The replies to a call whose index is in `calls.fds_calls` come with their file descriptors (see
 /// `Calls::expected_fds`).
-pub(super) fn new<'c, Read, Params, ReplyError>(
-    connection: &'c mut ReadConnection<Read>,
+///
+/// If the stream is `sending`, it sends what `connection` still has queued while it receives the
+/// replies, and ends only once all of that is sent, or after an error.
+pub(super) fn new<'c, S, Params, ReplyError>(
+    connection: &'c mut Connection<S>,
     earlier_calls: QueuedCalls,
     reply_count: usize,
     calls: Calls,
+    sending: bool,
 ) -> ReplyStream<impl Stream<Item = Result<ChainResult<Params, ReplyError>>> + 'c>
 where
-    Read: ReadHalf + 'c,
+    S: Socket,
     Params: DeserializeOwned + Debug,
     ReplyError: DeserializeOwned + Debug,
 {
-    // State is (connection, current_index, calls). The connection moves into the future that
-    // receives each reply, and back out with the reply, so that the read in flight stays in that
-    // future from one poll to the next: `ReadHalf::read` has to be cancel safe, but a read dropped
-    // while pending needn't have its task woken, so a stream that created the read afresh on each
-    // poll could wait for good.
+    // State is (connection, current_index, calls, sending). The connection moves into the future
+    // that receives each reply, and back out with the reply, so that the read in flight stays in
+    // that future from one poll to the next: `ReadHalf::read` has to be cancel safe, but a read
+    // dropped while pending needn't have its task woken, so a stream that created the read afresh
+    // on each poll could wait for good.
     let replies = unfold(
-        (connection, 0, calls),
-        move |(conn, mut current_index, calls)| async move {
+        (connection, 0, calls, sending),
+        move |(conn, mut current_index, calls, mut sending)| async move {
             if current_index >= reply_count {
-                return None;
+                if !sending {
+                    return None;
+                }
+                // Only `oneway` calls can be left to write. The peer sends no replies to them, so
+                // it reads them all even though we read nothing meanwhile.
+                let error = conn.write.flush().await.err()?;
+
+                return Some((Err(error), (conn, current_index, calls, false)));
             }
 
             let more = calls.more_calls.binary_search(&current_index).is_ok();
             #[cfg(feature = "std")]
             let fds = calls.expected_fds(current_index);
+            // This future holds no reply across an `.await`, so that the stream is `Send` even if
+            // the replies aren't.
             let item = async {
-                conn.discard_replies(
+                if sending {
+                    sending = conn
+                        .flush_until_reply(
+                            earlier_calls,
+                            #[cfg(feature = "std")]
+                            fds,
+                        )
+                        .await?;
+                }
+
+                let read = &mut conn.read;
+                read.discard_replies(
                     earlier_calls,
                     #[cfg(feature = "std")]
                     fds,
                 )
                 .await?;
 
-                conn.receive_reply_to::<Params, ReplyError>(
+                read.receive_reply_to::<Params, ReplyError>(
                     more,
                     #[cfg(feature = "std")]
                     fds,
@@ -101,12 +125,13 @@ where
                     current_index += 1;
                 }
                 Err(_) => {
-                    // General error, mark stream as done.
+                    // General error, mark stream as done, and leave the rest of the calls queued.
                     current_index = reply_count;
+                    sending = false;
                 }
             }
 
-            Some((item, (conn, current_index, calls)))
+            Some((item, (conn, current_index, calls, sending)))
         },
     );
 
