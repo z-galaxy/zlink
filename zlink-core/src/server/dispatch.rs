@@ -118,11 +118,14 @@ where
 
 /// Whether `method`, a fully-qualified method name, is a method of `interface`.
 pub fn has_method(interface: &idl::Interface<'_>, method: &str) -> bool {
-    let Some((name, member)) = method.rsplit_once('.') else {
+    let Some(member) = method
+        .strip_prefix(interface.name().as_str())
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
         return false;
     };
 
-    interface.name().as_str() == name && interface.methods().any(|m| m.name().as_str() == member)
+    interface.methods().any(|m| m.name().as_str() == member)
 }
 
 /// The name of the interface of `method`, a fully-qualified method name, if it has one.
