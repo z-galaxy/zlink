@@ -4,11 +4,10 @@ use std::{
     task::{Context, Poll},
 };
 
-use crate::Reply;
+use crate::{Reply, notified::traits::Replies};
 use async_broadcast::{
     InactiveReceiver, Receiver as BroadcastReceiver, Sender as BroadcastSender, broadcast,
 };
-use pin_project_lite::pin_project;
 
 /// A notified state (e.g a field) of a service implementation.
 #[derive(Debug, Clone)]
@@ -61,34 +60,19 @@ where
 
     /// A stream of replies for the notified field.
     fn stream(&self) -> Stream<ReplyParams> {
-        Stream {
-            inner: self.inactive_rx.activate_cloned(),
-            cached: None,
-            once: false,
-        }
+        Stream(Replies::new(self.inactive_rx.activate_cloned()))
     }
 
     /// A stream of replies for this state, that only yields one reply: the current state.
     fn stream_once(&self) -> Stream<ReplyParams> {
-        Stream {
-            inner: self.inactive_rx.activate_cloned(),
-            cached: Some(self.get().into()),
-            once: true,
-        }
+        Stream(Replies::once(self.get().into()))
     }
 }
 
-pin_project! {
-    /// The stream to use as the [`zlink_core::Service::ReplyStream`] in service implementation when
-    /// using [`State`].
-    #[derive(Debug)]
-    pub struct Stream<ReplyParams> {
-        #[pin]
-        inner: BroadcastReceiver<ReplyParams>,
-        cached: Option<ReplyParams>,
-        once: bool,
-    }
-}
+/// The stream to use as the [`zlink_core::Service::ReplyStream`] in service implementation when
+/// using [`State`].
+#[derive(Debug)]
+pub struct Stream<ReplyParams>(Replies<BroadcastReceiver<ReplyParams>, ReplyParams>);
 
 impl<ReplyParams> futures_util::Stream for Stream<ReplyParams>
 where
@@ -96,28 +80,8 @@ where
 {
     type Item = Reply<ReplyParams>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-        if *this.once {
-            return Poll::Ready(
-                this.cached
-                    .take()
-                    .map(|reply| Reply::new(Some(reply)).set_continues(Some(false))),
-            );
-        }
-        match futures_util::ready!(this.inner.poll_next(cx)) {
-            Some(reply) => {
-                // Cache and yield immediately with continues=true.
-                *this.cached = Some(reply.clone());
-                Poll::Ready(Some(Reply::new(Some(reply)).set_continues(Some(true))))
-            }
-            // Channel closed - yield cached value with continues=false.
-            None => Poll::Ready(
-                this.cached
-                    .take()
-                    .map(|reply| Reply::new(Some(reply)).set_continues(Some(false))),
-            ),
-        }
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.0).poll_next(cx)
     }
 }
 

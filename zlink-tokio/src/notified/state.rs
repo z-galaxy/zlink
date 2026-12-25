@@ -4,10 +4,13 @@ use std::{
     task::{Context, Poll},
 };
 
-use crate::Reply;
-use pin_project_lite::pin_project;
+use crate::{Reply, notified::traits::Replies};
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::{
+    StreamExt,
+    adapters::FilterMap,
+    wrappers::{BroadcastStream, errors::BroadcastStreamRecvError},
+};
 
 /// A notified state (e.g a field) of a service implementation.
 #[derive(Debug, Clone)]
@@ -44,34 +47,23 @@ where
 
     /// Get a stream of replies for the notified field.
     fn stream(&self) -> Stream<ReplyParams> {
-        Stream {
-            inner: self.tx.subscribe().into(),
-            cached: None,
-            once: false,
-        }
+        // An error means that some intermediate values were missed. That's OK, as long as we get
+        // the latest value.
+        let values = BroadcastStream::new(self.tx.subscribe()).filter_map(Result::ok as fn(_) -> _);
+
+        Stream(Replies::new(values))
     }
 
     /// A stream of replies for this state, that only yields one reply: the current state.
     fn stream_once(&self) -> Stream<ReplyParams> {
-        Stream {
-            inner: self.tx.subscribe().into(),
-            cached: Some(self.get().into()),
-            once: true,
-        }
+        Stream(Replies::once(self.get().into()))
     }
 }
 
-pin_project! {
-    /// The stream to use as the [`zlink_core::Service::ReplyStream`] in service implementation when
-    /// using [`State`].
-    #[derive(Debug)]
-    pub struct Stream<ReplyParams> {
-        #[pin]
-        inner: BroadcastStream<ReplyParams>,
-        cached: Option<ReplyParams>,
-        once: bool,
-    }
-}
+/// The stream to use as the [`zlink_core::Service::ReplyStream`] in service implementation when
+/// using [`State`].
+#[derive(Debug)]
+pub struct Stream<ReplyParams>(Replies<Values<ReplyParams>, ReplyParams>);
 
 impl<ReplyParams> futures_util::Stream for Stream<ReplyParams>
 where
@@ -79,35 +71,33 @@ where
 {
     type Item = Reply<ReplyParams>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-        if *this.once {
-            return Poll::Ready(
-                this.cached
-                    .take()
-                    .map(|reply| Reply::new(Some(reply)).set_continues(Some(false))),
-            );
-        }
-        let mut stream = this.inner;
-        loop {
-            match futures_util::ready!(stream.as_mut().poll_next(cx)) {
-                Some(Ok(reply)) => {
-                    // Cache and yield immediately with continues=true.
-                    *this.cached = Some(reply.clone());
-                    break Poll::Ready(Some(Reply::new(Some(reply)).set_continues(Some(true))));
-                }
-                // Some intermediate values were missed. That's OK, as long as we get the
-                // latest value.
-                Some(Err(_)) => continue,
-                // Channel closed - yield cached value with continues=false.
-                None => {
-                    break Poll::Ready(
-                        this.cached
-                            .take()
-                            .map(|reply| Reply::new(Some(reply)).set_continues(Some(false))),
-                    );
-                }
-            }
-        }
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.0).poll_next(cx)
+    }
+}
+
+/// The values that a state is set to, but for those that the stream missed.
+type Values<ReplyParams> = FilterMap<
+    BroadcastStream<ReplyParams>,
+    fn(Result<ReplyParams, BroadcastStreamRecvError>) -> Option<ReplyParams>,
+>;
+
+#[cfg(test)]
+mod tests {
+    use zlink_core::notified::State as _;
+
+    use super::*;
+
+    /// A stream that isn't polled in between two changes of the state only gets the latest value.
+    #[tokio::test]
+    async fn streams_skip_the_values_that_they_missed() {
+        let mut state = State::<u32, u32>::new(1);
+        let mut stream = state.stream();
+        state.set(2).await;
+        state.set(3).await;
+
+        let reply = stream.next().await.unwrap();
+        assert_eq!(reply.continues(), Some(true));
+        assert_eq!(reply.into_parameters(), Some(3));
     }
 }
