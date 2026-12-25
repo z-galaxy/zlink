@@ -275,12 +275,12 @@ where
     /// continues breaks the Varlink protocol: the call fails with [`Error::ProtocolViolation`]
     /// then, and the connection receives nothing after it (see [`ReadConnection`]).
     ///
-    /// The reply is to this call, rather than to an earlier one. A service answers the calls on a
-    /// connection in order, so the replies to earlier calls that weren't received come first, such
-    /// as the one to a call whose future was dropped before it completed, e.g. by a timeout, or the
-    /// rest of those to a call that set `more`. This waits for them, and discards them, before it
-    /// sends the call. If you don't want to wait for them, drop the connection, and call the method
-    /// on a new one. The earlier calls can still take effect then.
+    /// The reply is to this call, rather than to an earlier one. The service at the other end
+    /// answers the calls on a connection in order, so the replies to earlier calls that weren't
+    /// received come first, such as the one to a call whose future was dropped before it completed,
+    /// e.g. by a timeout, or the rest of those to a call that set `more`. This waits for them, and
+    /// discards them, before it sends the call. If you don't want to wait for them, drop the
+    /// connection, and call the method on a new one. The earlier calls can still take effect then.
     ///
     /// A `oneway` call gets no reply (see [`Call::oneway`]), so this waits for none, and returns an
     /// empty one once the call is sent.
@@ -292,8 +292,8 @@ where
     /// cancel one, and the reply is discarded before the one to a later call. The connection can be
     /// used either way, except after two kinds of calls, where it has to be dropped as well. If the
     /// call set `more`, and its replies have no end, a later call would wait for good. If it asked
-    /// for an upgrade (see [`Call::upgrade`]), a service that accepted that takes the next call for
-    /// data of the other protocol.
+    /// for an upgrade (see [`Call::upgrade`]), and the service accepted that, the service takes the
+    /// next call for data of the other protocol.
     ///
     /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn call_method<'r, Method, ReplyParams, ReplyError>(
@@ -306,11 +306,11 @@ where
         ReplyParams: Deserialize<'r> + Debug,
         ReplyError: Deserialize<'r> + Debug,
     {
-        // The service only gets to this call after the earlier ones, so the call can as well wait
-        // for their replies here. That way, a client that tries again after each timeout doesn't
-        // pile calls up in a busy service, and a large call doesn't get stuck behind a large reply:
-        // a service such as `Server` reads no call until it has written the reply, which the client
-        // has to read for that.
+        // The peer only gets to this call after the earlier ones, so we can as well wait for their
+        // replies before we send it. That way, a call that is made again after each timeout doesn't
+        // pile up in a busy peer, and a large call doesn't get stuck behind a large reply: a peer
+        // such as `Server` reads none of our calls until it has written the reply, and we have to
+        // read the reply for that.
         if !call.oneway() {
             self.discard_replies().await?;
         }
@@ -337,7 +337,7 @@ where
             )
             .await;
         // Any reply to this call, even an error or one that can't be deserialized, tells that the
-        // service has received the call, and so all of the sockets sent.
+        // peer has received the call, and so all of the sockets that we sent.
         #[cfg(all(feature = "std", target_os = "macos"))]
         if matches!(
             reply,
@@ -898,8 +898,8 @@ where
         }
 
         self.read.fail_if_broken()?;
-        // Some of the calls can still be queued. The replies are read while these are written, as a
-        // service may read no more of them until it has written its replies.
+        // Some of the calls can still be queued. We read the replies while we write these calls, as
+        // the peer can stop reading them until we read its replies.
         let discarded = self.read.discard_replies(
             calls,
             #[cfg(feature = "std")]

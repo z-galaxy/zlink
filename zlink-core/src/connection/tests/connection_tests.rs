@@ -258,7 +258,7 @@ async fn call_method_takes_an_error_reply_for_the_last() {
 async fn call_method_returns_an_empty_reply_to_a_oneway_call() {
     use crate::Call;
 
-    // The service doesn't answer the oneway call, only the one after it.
+    // The peer doesn't answer the oneway call, only the one after it.
     let socket = MockSocket::with_responses(&[r#"{"parameters":{"sum":100}}"#]);
     let mut conn = Connection::new(socket);
 

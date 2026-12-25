@@ -128,14 +128,14 @@ where
     /// The replies are only those to the calls of the chain: before the stream returns the first
     /// one, it waits for the replies to earlier calls that weren't received, and discards them, as
     /// [`Connection::call_method`] does. Dropping this future, or the stream before its end,
-    /// doesn't cancel the calls: the service still sends the rest of the replies, which are
-    /// discarded the same way before the reply to a later call is returned. If you don't want to
-    /// wait for them, or they have no end, drop the connection. The calls that were already sent
-    /// can still take effect then. Drop the connection too if one of the calls whose replies
-    /// weren't received asks for an upgrade (see [`Call::upgrade`]): a service that accepted the
-    /// upgrade takes the next call for data of the other protocol.
+    /// doesn't cancel the calls: the service at the other end still sends the rest of the replies,
+    /// which are discarded the same way before the reply to a later call is returned. If you don't
+    /// want to wait for them, or they have no end, drop the connection. The calls that were already
+    /// sent can still take effect then. Drop the connection too if one of the calls whose replies
+    /// weren't received asks for an upgrade (see [`Call::upgrade`]): if the service accepted the
+    /// upgrade, it takes the next call for data of the other protocol.
     ///
-    /// All of the calls are sent before any reply is received, those to earlier calls included. A
+    /// All of the calls are sent before any reply is received, those to earlier calls included. The
     /// service may read no more calls until there's room for its replies, so if neither the calls
     /// nor the replies fit the buffers of the socket, each side can end up waiting for the other to
     /// read: the service to write a reply, and the client to write the later calls. Split such a

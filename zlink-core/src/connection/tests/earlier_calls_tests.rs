@@ -84,7 +84,7 @@ async fn call_method_sends_its_call_after_the_replies_to_earlier_calls() {
 }
 
 /// The replies to earlier calls are received even while some of those calls still wait for room in
-/// the socket: the service may only read some once there's room for its replies.
+/// the socket: the peer can stop reading them until its replies are received.
 #[tokio::test]
 async fn replies_to_earlier_calls_are_received_while_these_are_sent() {
     let socket = MockSocket::with_responses(&[LAST; 2]).stalling_after(10);
