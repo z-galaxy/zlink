@@ -712,25 +712,22 @@ where
         MethodCall: Into<Call<Method>>,
         MethodCalls: IntoIterator<Item = MethodCall>,
     {
-        let mut iter = calls.into_iter();
-        let first: Call<Method> = iter.next().ok_or(crate::Error::EmptyChain)?.into();
-        let mut chain = Chain::new(
+        let mut iter = calls.into_iter().map(Into::into);
+        let first = iter.next().ok_or(crate::Error::EmptyChain)?;
+        let chain = Chain::new(
             self,
             &first,
             #[cfg(feature = "std")]
             [],
         )?;
 
-        for call in iter {
-            let call: Call<Method> = call.into();
-            chain = chain.append(
+        iter.try_fold(chain, |chain, call| {
+            chain.append(
                 &call,
                 #[cfg(feature = "std")]
                 [],
-            )?;
-        }
-
-        Ok(chain)
+            )
+        })
     }
 
     /// Create a chain from an iterator of method calls with file descriptors.
@@ -800,17 +797,11 @@ where
         MethodCalls: IntoIterator<Item = (MethodCall, Fds)>,
         Fds: IntoIterator<Item = Fd<'f>>,
     {
-        let mut iter = calls.into_iter();
+        let mut iter = calls.into_iter().map(|(call, fds)| (call.into(), fds));
         let (first, first_fds) = iter.next().ok_or(crate::Error::EmptyChain)?;
-        let first: Call<Method> = first.into();
-        let mut chain = Chain::new(self, &first, first_fds)?;
+        let chain = Chain::new(self, &first, first_fds)?;
 
-        for (call, fds) in iter {
-            let call: Call<Method> = call.into();
-            chain = chain.append(&call, fds)?;
-        }
-
-        Ok(chain)
+        iter.try_fold(chain, |chain, (call, fds)| chain.append(&call, fds))
     }
 
     /// Get the peer credentials.
