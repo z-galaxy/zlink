@@ -4,7 +4,7 @@ use core::fmt;
 
 use zlink_names::FieldName;
 
-use super::{Comment, List, Type, TypeRef};
+use super::{Comment, List, Type, TypeRef, display::Comments};
 
 /// A field in a custom type or method parameter.
 #[derive(Debug, Clone, Eq)]
@@ -80,10 +80,8 @@ impl<'a> Field<'a> {
 
 impl<'a> fmt::Display for Field<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Comments first
-        for comment in self.comments.iter() {
-            writeln!(f, "{comment}")?;
-        }
+        Comments(&self.comments).fmt(f)?;
+
         write!(f, "{}: {}", self.name, self.ty)
     }
 }

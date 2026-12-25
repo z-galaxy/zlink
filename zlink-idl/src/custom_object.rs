@@ -6,7 +6,10 @@ use alloc::vec::Vec;
 
 use zlink_names::TypeName;
 
-use super::{Field, List};
+use super::{
+    Field, List,
+    display::{Comments, Items},
+};
 
 /// An object type definition in Varlink IDL (struct-like with named fields).
 #[derive(Debug, Clone, Eq)]
@@ -83,20 +86,10 @@ impl<'a> CustomObject<'a> {
 
 impl<'a> fmt::Display for CustomObject<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Comments first
-        for comment in self.comments.iter() {
-            writeln!(f, "{comment}")?;
-        }
-        write!(f, "type {} (", self.name)?;
-        let mut first = true;
-        for field in self.fields.iter() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            first = false;
-            write!(f, "{field}")?;
-        }
-        write!(f, ")")
+        Comments(&self.comments).fmt(f)?;
+        write!(f, "type {} ", self.name)?;
+
+        Items(&self.fields).fmt(f)
     }
 }
 

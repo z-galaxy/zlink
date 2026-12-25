@@ -8,7 +8,10 @@ pub use type_ref::TypeRef;
 
 use core::fmt;
 
-use super::{EnumVariant, Field, List};
+use super::{
+    EnumVariant, Field, List,
+    display::{Items, Variants},
+};
 
 /// Represents a type in Varlink IDL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,53 +105,8 @@ impl<'a> fmt::Display for Type<'a> {
             Type::Array(array) => write!(f, "[]{array}"),
             Type::Map(map) => write!(f, "[string]{map}"),
             Type::Custom(custom) => write!(f, "{custom}"),
-            Type::Enum(variants) => {
-                // Check if any variant has comments to determine formatting
-                let has_variant_comments = variants.iter().any(|v| v.has_comments());
-
-                if has_variant_comments {
-                    // Multi-line format when any variant has comments
-                    writeln!(f, "(")?;
-                    let last = variants.len().saturating_sub(1);
-                    for (i, variant) in variants.iter().enumerate() {
-                        // Write comments first
-                        for comment in variant.comments() {
-                            writeln!(f, "\t{}", comment)?;
-                        }
-                        // Then write the variant name, comma-separated
-                        if i == last {
-                            writeln!(f, "\t{}", variant.name())?;
-                        } else {
-                            writeln!(f, "\t{},", variant.name())?;
-                        }
-                    }
-                    write!(f, ")")
-                } else {
-                    // Single-line format when no variants have comments
-                    write!(f, "(")?;
-                    let mut first = true;
-                    for variant in variants.iter() {
-                        if !first {
-                            write!(f, ", ")?;
-                        }
-                        first = false;
-                        write!(f, "{}", variant)?;
-                    }
-                    write!(f, ")")
-                }
-            }
-            Type::Object(fields) => {
-                write!(f, "(")?;
-                let mut first = true;
-                for field in fields.iter() {
-                    if !first {
-                        write!(f, ", ")?;
-                    }
-                    first = false;
-                    write!(f, "{field}")?;
-                }
-                write!(f, ")")
-            }
+            Type::Enum(variants) => Variants(variants).fmt(f),
+            Type::Object(fields) => Items(fields).fmt(f),
         }
     }
 }

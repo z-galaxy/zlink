@@ -6,7 +6,10 @@ use alloc::vec::Vec;
 
 use zlink_names::TypeName;
 
-use super::{Comment, List, Parameter};
+use super::{
+    Comment, List, Parameter,
+    display::{Comments, Items},
+};
 
 /// A method definition in Varlink IDL.
 #[derive(Debug, Clone, Eq)]
@@ -99,33 +102,12 @@ impl<'a> Method<'a> {
 
 impl<'a> fmt::Display for Method<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Comments first
-        for comment in self.comments.iter() {
-            writeln!(f, "{comment}")?;
-        }
-        write!(f, "method {}(", self.name)?;
-        let mut first = true;
-        for param in self.inputs.iter() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            first = false;
-            write!(f, "{param}")?;
-        }
-        write!(f, ")")?;
+        Comments(&self.comments).fmt(f)?;
+        write!(f, "method {}", self.name)?;
+        Items(&self.inputs).fmt(f)?;
+        f.write_str(" -> ")?;
 
-        write!(f, " -> (")?;
-        let mut first = true;
-        for param in self.outputs.iter() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            first = false;
-            write!(f, "{param}")?;
-        }
-        write!(f, ")")?;
-
-        Ok(())
+        Items(&self.outputs).fmt(f)
     }
 }
 
