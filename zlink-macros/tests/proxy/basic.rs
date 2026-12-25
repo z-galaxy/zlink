@@ -157,6 +157,32 @@ async fn proxy_return_types_from_a_macro() {
 }
 
 #[tokio::test]
+async fn proxy_parameter_types_from_a_macro() {
+    use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
+
+    // A `macro_rules` macro passes a type on in an invisible group, in which a reference needs no
+    // lifetime, as elsewhere in the arguments.
+    macro_rules! macro_proxy {
+        ($name:ty) => {
+            #[proxy("org.example.Macro")]
+            trait MacroProxy {
+                async fn add(&mut self, name: $name) -> zlink::Result<()>;
+            }
+        };
+    }
+
+    macro_proxy!(&str);
+
+    let mut conn = Connection::new(MockSocket::with_responses(&["{}"]));
+
+    conn.add("a").await.unwrap();
+    assert_eq!(
+        conn.write().write_half().written_data(),
+        b"{\"method\":\"org.example.Macro.Add\",\"parameters\":{\"name\":\"a\"}}\0"
+    );
+}
+
+#[tokio::test]
 async fn proxy_oneway_method() {
     use zlink::{Connection, proxy, test_utils::mock_socket::MockSocket};
 

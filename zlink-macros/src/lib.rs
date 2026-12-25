@@ -1311,9 +1311,9 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// #[proxy("org.example.Storage")]
 /// trait StorageProxy {
 ///     // Method-level generics with trait bounds
-///     async fn store<'a, T: Serialize + std::fmt::Debug>(
+///     async fn store<T: Serialize + std::fmt::Debug>(
 ///         &mut self,
-///         key: &'a str,
+///         key: &str,
 ///         value: T,
 ///     ) -> zlink::Result<Result<(), StorageError>>;
 ///
@@ -1324,7 +1324,7 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 ///         T: Serialize + std::fmt::Debug;
 ///
 ///     // Methods can use generic type parameters in both input and output
-///     async fn store_and_return<'a, T>(&mut self, key: &'a str, value: T)
+///     async fn store_and_return<T>(&mut self, key: &str, value: T)
 ///         -> zlink::Result<Result<StoredValue<T>, StorageError>>
 ///     where
 ///         T: Serialize + for<'de> Deserialize<'de> + std::fmt::Debug;

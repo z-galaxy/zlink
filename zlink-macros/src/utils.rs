@@ -54,7 +54,7 @@ pub(crate) fn collect_fds(fds: TokenStream2, crate_path: &TokenStream2) -> Token
 
 /// The expression that converts the file descriptors in `fds`, any collection of anything that
 /// converts into `Fd`, into the iterator of `Fd`s that the methods that send file descriptors take.
-#[cfg(any(feature = "proxy", feature = "service"))]
+#[cfg(any(all(feature = "proxy", feature = "std"), feature = "service"))]
 pub(crate) fn convert_fds(fds: TokenStream2, crate_path: &TokenStream2) -> TokenStream2 {
     quote! {
         ::core::iter::Iterator::map(
