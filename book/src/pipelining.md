@@ -20,7 +20,7 @@ zlink treats pipelining as a first-class feature at every level of the API.
 For every proxy method with owned reply types, the [`proxy` macro](client.html) generates a
 `chain_<method>` variant that starts a *chain*, plus a companion trait (`<TraitName>Chain`) that
 lets you keep appending calls to it. Nothing hits the wire until you call `send`, which writes the
-entire batch at once and hands you back a stream of replies:
+entire batch at once, or the start of a very large one, and hands you back a stream of replies:
 
 ```rust,no_run
 use futures_util::{StreamExt, pin_mut};
@@ -95,12 +95,18 @@ Things to know about chains:
 
 * **Oneway calls chain too**, and consume no reply slot: a chain of three calls where one is
   `oneway` yields exactly two replies.
-* **Mind the size.** `send` writes the whole chain before any reply is read, while a service may
-  read no more calls until there's room for its replies. If neither the calls nor the replies fit
-  the buffers of the socket (some 200 KiB on Linux), each side can end up waiting for the other to
-  read: the service to write a reply, and `send` to write the later calls. Split such a chain up,
-  and read the replies to each part before you send the next one. What a connection has queued can't
-  take more than 100 MiB in any case: adding a call beyond that fails with `Error::BufferOverflow`.
+* **Mind the size.** What a connection has queued can't take more than 100 MiB: adding a call beyond
+  that fails with `Error::BufferOverflow`. A chain doesn't have to fit the buffers of the socket
+  (some 200 KiB on Linux), though. `send` returns once all of the calls are sent, or once the first
+  reply to them comes, whichever is first, as the service you call can stop reading the calls until
+  you receive its replies. The stream sends the rest of the calls while it receives the replies, and
+  ends only once all of them are sent, or after an error. So if the chain ends in `oneway` calls,
+  don't stop at the last reply, but poll the stream until it returns `None`. If you drop it before
+  that, or it ends with an error, the calls that weren't sent yet stay queued until the connection
+  sends something else, or is flushed. Sending them then can wait for good if replies to the chain
+  are still to come, unless these are received meanwhile. A proxy method, `call_method` or another
+  chain receives (and discards) them if it makes a call that gets a reply. `oneway` calls alone,
+  `send_call` and `flush` receive nothing.
 * **Pin or box the stream.** It isn't `Unpin`, so it has to be pinned to be polled, as `pin_mut!`
   does above, or boxed with [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't
   `Send`, which also gives it a type that can be named. It's `Send` if the connection and the
@@ -161,17 +167,19 @@ let replies = conn
 ```
 
 And at the very bottom sit `WriteConnection::enqueue_call` (serialize a call into the write buffer
-without flushing) and `flush` (write out everything queued) — which is all a chain really is.
+without flushing) and `flush` (write out everything queued) — which is most of what a chain does.
+Unlike a chain, they receive nothing, so if the calls or the replies are large, or many, receive the
+replies to some of the calls before you send more.
 
 ## What you actually save
 
-A chain of N calls performs a single `write()` system call for the whole batch instead of N, and
-the client typically gets scheduled once when the replies come in instead of N times. On the read
-side, zlink drains *all* complete replies available on the socket in one `read()`, so a batch of
-small replies often costs just one more syscall. The wire bytes are identical to sequential calls —
-this is purely about syscalls and context switches, which dominate the cost of small-message IPC.
-zlink's benchmark suite (`zlink-core/benches`) includes a sequential-vs-pipelined comparison if you
-want numbers for your own machine.
+A chain of N small calls often takes a single `write()` system call instead of N, though one with
+file descriptors takes a `write()` of its own, and the client typically gets scheduled once when the
+replies come in instead of N times. On the read side, zlink drains *all* complete replies available
+on the socket in one `read()`, so a batch of small replies often costs just one more syscall. The
+wire bytes are identical to sequential calls — this is purely about syscalls and context switches,
+which dominate the cost of small-message IPC. zlink's benchmark suite (`zlink-core/benches`)
+includes a sequential-vs-pipelined comparison if you want numbers for your own machine.
 
 The [next chapter](design.html) puts this in the broader context of zlink's design.
 

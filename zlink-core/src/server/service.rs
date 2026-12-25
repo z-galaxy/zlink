@@ -58,6 +58,9 @@ pub type ReplyStreamItem<Params, Error> = core::result::Result<Reply<Params>, Er
 ///
 /// [`interface`]: macro@crate::interface
 /// [`Service`]: derive@crate::Service
+// FIXME: Remove this once Rust 1.102 is out. The lint of Rust 1.101 wrongly flags a documented
+// method as undocumented if it has no body and one of its parameters has an attribute.
+#[allow(missing_docs)]
 pub trait Service<Sock>
 where
     Sock: Socket,

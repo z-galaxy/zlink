@@ -2,16 +2,14 @@
 
 #![cfg(test)]
 
+use super::poll_times;
 #[cfg(feature = "std")]
 use crate::test_utils::fds::peer_closed;
 use crate::{Call, Error, connection::Connection, test_utils::mock_socket::MockSocket};
 #[cfg(feature = "std")]
 use alloc::vec;
 use alloc::vec::Vec;
-use core::{
-    pin::pin,
-    task::{Context, Poll, Waker},
-};
+use core::pin::pin;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
@@ -84,7 +82,7 @@ async fn call_method_sends_its_call_after_the_replies_to_earlier_calls() {
 }
 
 /// The replies to earlier calls are received even while some of those calls still wait for room in
-/// the socket: the service may only read some once there's room for its replies.
+/// the socket: the peer can stop reading them until its replies are received.
 #[tokio::test]
 async fn replies_to_earlier_calls_are_received_while_these_are_sent() {
     let socket = MockSocket::with_responses(&[LAST; 2]).stalling_after(10);
@@ -448,20 +446,6 @@ fn waiting_connection(replies: &[&str]) -> Connection<MockSocket> {
         .waiting_before_reads();
 
     Connection::new(socket)
-}
-
-/// Polls `future` up to `num_polls` times and then drops it, as a timeout does.
-fn poll_times<F>(future: F, num_polls: usize) -> Option<F::Output>
-where
-    F: Future,
-{
-    let mut future = pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-
-    (0..num_polls).find_map(|_| match future.as_mut().poll(&mut cx) {
-        Poll::Ready(output) => Some(output),
-        Poll::Pending => None,
-    })
 }
 
 /// Makes the call, and returns the number in its reply.

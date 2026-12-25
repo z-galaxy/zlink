@@ -203,9 +203,9 @@ timeout, the tries don't pile up in the service: one that you give up on while i
 never made. The service can still handle any other, though, so the call can take effect more than
 once.
 
-A streaming call and the calls of a [chain](pipelining.html) are sent right away, so tries of these
-do pile up: only the stream of their replies waits for the earlier ones. A `oneway` call, which gets
-no reply, doesn't wait.
+A streaming call and the calls of a [chain](pipelining.html) are sent without waiting for the
+replies to earlier calls, so tries of these do pile up: only their own replies wait for the earlier
+ones. A `oneway` call, which gets no reply, doesn't wait.
 
 Drop the connection as well, and open another one, if:
 

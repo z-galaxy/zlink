@@ -1,10 +1,10 @@
 //! Test that the streams of the replies to `more` calls and to chains of calls are `Send` over the
-//! sockets of each runtime, so that a task that holds one across an `.await`, pinned or boxed, can
-//! be spawned on a multi-threaded runtime.
+//! sockets of each runtime, even if the replies aren't, so that a task that holds one across an
+//! `.await`, pinned or boxed, can be spawned on a multi-threaded runtime.
 
 #![cfg(all(feature = "service", feature = "proxy"))]
 
-use std::{error::Error, path::Path, pin::pin, time::Duration};
+use std::{error::Error, path::Path, pin::pin, rc::Rc, time::Duration};
 
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
@@ -61,14 +61,14 @@ macro_rules! receive_ticks {
             ticks.push(conn.tick(4).await?.unwrap().tick);
 
             {
-                let mut replies = pin!(conn.chain_tick(5)?.tick(6)?.send::<Tick, ()>().await?);
+                let mut replies = pin!(conn.chain_tick(5)?.tick(6)?.send::<RcTick, ()>().await?);
                 while let Some(reply) = replies.next().await {
                     let (reply, _fds) = reply?;
                     ticks.push(reply.unwrap().into_parameters().unwrap().tick);
                 }
             }
             {
-                let replies = conn.chain_tick(7)?.tick(8)?.send::<Tick, ()>().await?;
+                let replies = conn.chain_tick(7)?.tick(8)?.send::<RcTick, ()>().await?;
                 let mut replies = replies.boxed();
                 while let Some(reply) = replies.next().await {
                     let (reply, _fds) = reply?;
@@ -135,13 +135,22 @@ impl Ticker {
 #[zlink::proxy("org.example.ticker")]
 trait TickerProxy {
     #[zlink(more)]
-    async fn ticks(&mut self)
-    -> zlink::Result<impl Stream<Item = zlink::Result<Result<Tick, ()>>>>;
+    async fn ticks(
+        &mut self,
+    ) -> zlink::Result<impl Stream<Item = zlink::Result<Result<RcTick, ()>>>>;
 
-    async fn tick(&mut self, tick: u32) -> zlink::Result<Result<Tick, ()>>;
+    async fn tick(&mut self, tick: u32) -> zlink::Result<Result<RcTick, ()>>;
 }
 
-#[derive(Debug, Serialize, Deserialize, introspect::Type)]
+#[derive(Debug, Serialize, introspect::Type)]
 struct Tick {
     tick: u32,
+}
+
+/// A [`Tick`] as the clients receive it, in a type that isn't `Send`.
+#[derive(Debug, Deserialize)]
+struct RcTick {
+    tick: u32,
+    #[serde(skip)]
+    _rc: Rc<()>,
 }

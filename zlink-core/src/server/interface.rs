@@ -33,6 +33,9 @@ use crate::{
 ///
 /// [`Service`]: trait@super::service::Service
 /// [`interface`]: macro@crate::interface
+// FIXME: Remove this once Rust 1.102 is out. The lint of Rust 1.101 wrongly flags a documented
+// method as undocumented if it has no body and one of its parameters has an attribute.
+#[allow(missing_docs)]
 pub trait Interface<Sock, State = ()>
 where
     Sock: Socket,

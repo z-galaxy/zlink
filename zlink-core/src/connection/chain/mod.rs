@@ -20,8 +20,8 @@ use serde::{Serialize, de::DeserializeOwned};
 /// the entire chain using [`Chain::send`] or [`Chain::send_ignore_replies`].
 ///
 /// A chain can have any number of calls, as long as what the connection has queued takes no more
-/// than 100 MiB (see [`Chain::append`]). One that doesn't fit the buffers of the socket, which are
-/// much smaller, takes some care (see [`Chain::send`]).
+/// than 100 MiB (see [`Chain::append`]). If it doesn't fit the buffers of the socket, which are
+/// much smaller, a part of it is sent while you receive the replies (see [`Chain::send`]).
 ///
 /// Oneway calls (where `Call::oneway() == Some(true)`) do not expect replies and are handled
 /// automatically by the chain.
@@ -113,8 +113,8 @@ where
 
     /// Send all enqueued calls and return a replies stream.
     ///
-    /// This will flush all enqueued calls in a single write operation and then return a stream
-    /// that allows reading the replies.
+    /// This writes the enqueued calls together, and returns a stream that allows reading the
+    /// replies.
     ///
     /// In std mode, each reply includes the file descriptors that came with it, if its call returns
     /// them (see `Call::return_fds`) or the connection receives them (see
@@ -128,18 +128,28 @@ where
     /// The replies are only those to the calls of the chain: before the stream returns the first
     /// one, it waits for the replies to earlier calls that weren't received, and discards them, as
     /// [`Connection::call_method`] does. Dropping this future, or the stream before its end,
-    /// doesn't cancel the calls: the service still sends the rest of the replies, which are
-    /// discarded the same way before the reply to a later call is returned. If you don't want to
-    /// wait for them, or they have no end, drop the connection. The calls that were already sent
-    /// can still take effect then. Drop the connection too if one of the calls whose replies
-    /// weren't received asks for an upgrade (see [`Call::upgrade`]): a service that accepted the
-    /// upgrade takes the next call for data of the other protocol.
+    /// doesn't cancel the calls: the service at the other end still sends the rest of the replies,
+    /// which are discarded the same way before the reply to a later call is returned. If you don't
+    /// want to wait for them, or they have no end, drop the connection. The calls that were already
+    /// sent can still take effect then. Drop the connection too if one of the calls whose replies
+    /// weren't received asks for an upgrade (see [`Call::upgrade`]): if the service accepted the
+    /// upgrade, it takes the next call for data of the other protocol.
     ///
-    /// All of the calls are sent before any reply is received, those to earlier calls included. A
-    /// service may read no more calls until there's room for its replies, so if neither the calls
-    /// nor the replies fit the buffers of the socket, each side can end up waiting for the other to
-    /// read: the service to write a reply, and the client to write the later calls. Split such a
-    /// chain up, and receive the replies to each part before you send the next one.
+    /// This returns once all of the calls are sent, or once the first reply to them comes,
+    /// whichever is first. The service can stop reading the calls until you receive its replies, so
+    /// if the calls don't fit the buffers of the socket, the stream sends the rest of them while it
+    /// receives the replies, and ends only once all of them are sent, or after an error. So if the
+    /// chain ends in `oneway` calls, don't stop at the last reply, but poll the stream until it
+    /// returns `None`. If the calls can't be sent, this or the stream fails at once, even if some
+    /// of the replies are still to come.
+    ///
+    /// If you drop the stream before its end, or it ends with an error, the calls that weren't sent
+    /// yet stay queued. A connection that can still be used (see [`ReadConnection`]) sends them
+    /// before its next message, or when it's flushed. That can wait for good if replies to the
+    /// chain are still to come, unless they're received meanwhile. A proxy method,
+    /// [`Connection::call_method`] or another chain receives (and discards) them if it makes a call
+    /// that gets a reply. `oneway` calls alone, [`Connection::send_call`] and
+    /// [`Connection::flush`] receive nothing.
     ///
     /// The replies are of owned types (`DeserializeOwned`), as they can't borrow from the buffer
     /// that the connection reads into, which the next reply reuses. This limitation may be lifted
@@ -162,22 +172,39 @@ where
         ReplyParams: DeserializeOwned + Debug,
         ReplyError: DeserializeOwned + Debug,
     {
-        // Flush all enqueued calls.
-        self.connection.write.flush().await?;
+        // Whether we leave calls to the stream, which sends them while it receives the replies.
+        let sending = if self.reply_count == 0 {
+            self.connection.write.flush().await?;
+
+            false
+        } else {
+            self.connection
+                .flush_until_reply(
+                    self.earlier_calls,
+                    #[cfg(feature = "std")]
+                    self.calls.expected_fds(0),
+                )
+                .await?
+        };
 
         Ok(reply_stream::new(
-            self.connection.read_mut(),
+            self.connection,
             self.earlier_calls,
             self.reply_count,
             self.calls,
+            sending,
         ))
     }
 
     /// Send all enqueued calls and ignore the replies.
     ///
-    /// This will flush all enqueued calls in a single write operation and then read and discard
-    /// all replies. Use this when you don't need to process the responses. As with
-    /// [`Chain::send`], dropping the future doesn't cancel the calls.
+    /// This writes the enqueued calls together, and reads and discards all replies. Use this when
+    /// you don't need to process the responses. As with [`Chain::send`], dropping the future
+    /// doesn't cancel the calls.
+    ///
+    /// Error replies are ignored too, except for those of the `org.varlink.service` interface: this
+    /// fails with the first of these once all of the calls are sent and all of the replies
+    /// received. Any other error is returned at once.
     ///
     /// Note: Any file descriptors received with replies will also be discarded.
     pub async fn send_ignore_replies(self) -> Result<()> {
@@ -187,11 +214,17 @@ where
         let replies = self.send::<IgnoredAny, IgnoredAny>().await?;
         futures_util::pin_mut!(replies);
 
-        while let Some(result) = replies.next().await {
-            let _ = result?;
+        let mut result = Ok(());
+        while let Some(reply) = replies.next().await {
+            match reply {
+                Ok(_) => (),
+                // The stream goes on after such an error, and can still have calls to send.
+                Err(e @ crate::Error::VarlinkService(_)) => result = result.and(Err(e)),
+                Err(e) => return Err(e),
+            }
         }
 
-        Ok(())
+        result
     }
 
     // Counts an enqueued call.
