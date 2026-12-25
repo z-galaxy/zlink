@@ -4,7 +4,7 @@ use heck::{ToPascalCase, ToSnakeCase};
 use std::fmt::Write;
 
 type Result<T = ()> = std::result::Result<T, std::fmt::Error>;
-use zlink::idl::{CustomEnum, CustomObject, CustomType, Field, Interface, Method, Type};
+use zlink::idl::{Comment, CustomEnum, CustomObject, CustomType, Field, Interface, Method, Type};
 
 /// Code generator for Varlink interfaces.
 pub struct CodeGenerator {
@@ -120,11 +120,7 @@ impl CodeGenerator {
     }
 
     fn generate_custom_object(&mut self, obj: &CustomObject<'_>) -> Result<()> {
-        // Add comments.
-        for comment in obj.comments() {
-            self.writeln(&format!("/// {}", comment.text()))?;
-        }
-
+        self.write_docs(obj.comments().map(Comment::text))?;
         self.writeln("#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]")?;
         self.writeln(&format!("pub struct {} {{", custom_type_name(obj.name())))?;
         self.indent();
@@ -140,11 +136,7 @@ impl CodeGenerator {
     }
 
     fn generate_custom_enum(&mut self, enum_type: &CustomEnum<'_>) -> Result<()> {
-        // Add comments.
-        for comment in enum_type.comments() {
-            self.writeln(&format!("/// {}", comment.text()))?;
-        }
-
+        self.write_docs(enum_type.comments().map(Comment::text))?;
         self.writeln("#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]")?;
         self.writeln("#[serde(rename_all = \"snake_case\")]")?;
         self.writeln(&format!(
@@ -154,10 +146,7 @@ impl CodeGenerator {
         self.indent();
 
         for variant in enum_type.variants() {
-            // Add variant comments.
-            for comment in variant.comments() {
-                self.writeln(&format!("/// {}", comment.text()))?;
-            }
+            self.write_docs(variant.comments().map(Comment::text))?;
 
             // Varlink enum variants don't have explicit values, just names.
             let safe_variant_name = rust_ident(&variant.name().to_pascal_case());
@@ -177,10 +166,7 @@ impl CodeGenerator {
     }
 
     fn generate_field(&mut self, field: &Field<'_>) -> Result<()> {
-        // Add field comments.
-        for comment in field.comments() {
-            self.writeln(&format!("/// {}", comment.text()))?;
-        }
+        self.write_docs(field.comments().map(Comment::text))?;
 
         let field_name = field.name().to_snake_case();
         let rust_type = type_to_rust(field.ty(), "String");
@@ -217,10 +203,7 @@ impl CodeGenerator {
         self.indent();
 
         for error in interface.errors() {
-            // Add error comments.
-            for comment in error.comments() {
-                self.writeln(&format!("/// {}", comment.text()))?;
-            }
+            self.write_docs(error.comments().map(Comment::text))?;
 
             let safe_variant_name = rust_ident(&error.name().to_pascal_case());
 
@@ -390,10 +373,7 @@ impl CodeGenerator {
             // the name of their flag as a suffix and are renamed back to the Varlink method.
             let renamed = if calls.len() > 1 { call } else { None };
 
-            // Add method comments.
-            for doc in &docs {
-                self.writeln(&format!("/// {}", doc))?;
-            }
+            self.write_docs(docs.iter().copied())?;
             if let Some(flag) = renamed {
                 if !docs.is_empty() {
                     self.writeln("///")?;
@@ -440,10 +420,7 @@ impl CodeGenerator {
     }
 
     fn generate_error_field(&mut self, field: &Field<'_>) -> Result<()> {
-        // Add field comments.
-        for comment in field.comments() {
-            self.writeln(&format!("/// {}", comment.text()))?;
-        }
+        self.write_docs(field.comments().map(Comment::text))?;
 
         let field_name = field.name().to_snake_case();
         let rust_type = type_to_rust(field.ty(), "String");
@@ -456,6 +433,15 @@ impl CodeGenerator {
         }
 
         self.writeln(&format!("{}: {},", safe_field_name, rust_type))?;
+
+        Ok(())
+    }
+
+    /// Write the `docs` as the lines of a doc comment.
+    fn write_docs<'a>(&mut self, docs: impl Iterator<Item = &'a str>) -> Result<()> {
+        for doc in docs {
+            self.writeln(&format!("/// {}", doc))?;
+        }
 
         Ok(())
     }
