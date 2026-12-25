@@ -6,7 +6,11 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, format_ident, quote};
 use syn::{Error, GenericParam, ItemImpl, Type};
 
-use super::{attrs::InterfaceAttrs, method::MethodInfo, types::ParamInfo};
+use super::{
+    attrs::InterfaceAttrs,
+    method::{MethodInfo, StreamInfo},
+    types::ParamInfo,
+};
 use crate::{
     naming,
     utils::{collect_fds, convert_type_lifetimes},
@@ -118,7 +122,8 @@ pub(super) fn generate_trait_impl(
     // Check if any streaming method uses `impl Trait` (requires boxing).
     let needs_stream_boxing = methods_info
         .iter()
-        .any(|m| m.is_streaming && m.stream_uses_impl_trait);
+        .filter_map(|m| m.stream.as_ref())
+        .any(StreamInfo::is_impl_trait);
 
     // Generate the `handle` method body.
     let handle_body_ctx = HandleBodyContext {
@@ -182,7 +187,7 @@ pub(super) fn generate_trait_impl(
     };
 
     // Check for streaming methods and determine stream types.
-    let has_streaming_methods = methods_info.iter().any(|m| m.is_streaming);
+    let has_streaming_methods = methods_info.iter().any(|m| m.stream.is_some());
 
     // Generate the ReplyStream type and enum (if using concrete types).
     let (reply_stream_type, reply_stream_params_type, reply_stream_enum) = if has_streaming_methods
@@ -507,7 +512,7 @@ fn generate_reply_stream_error_enum(
 ) -> (TokenStream, HashMap<String, usize>) {
     let error_types = methods_info
         .iter()
-        .filter_map(|m| m.stream_error_type.as_ref());
+        .filter_map(|m| m.stream.as_ref()?.error_type.as_ref());
     let type_map = build_type_variant_map(error_types);
 
     if type_map.is_empty() {
@@ -522,10 +527,7 @@ fn generate_reply_stream_error_enum(
 
     for (type_str, idx) in type_variant_pairs {
         for method in methods_info {
-            if !method.is_streaming {
-                continue;
-            }
-            let Some(ref err_type) = method.stream_error_type else {
+            let Some(err_type) = method.stream.as_ref().and_then(|s| s.error_type.as_ref()) else {
                 continue;
             };
             if &err_type.to_token_stream().to_string() == type_str {
@@ -568,7 +570,7 @@ fn generate_reply_stream_params_enum(
 ) -> (TokenStream, HashMap<String, usize>) {
     let item_types = methods_info
         .iter()
-        .filter_map(|m| m.stream_item_type.as_ref());
+        .filter_map(|m| Some(&m.stream.as_ref()?.item_type));
     let type_map = build_type_variant_map(item_types);
 
     // Build variants in order of their indices.
@@ -580,7 +582,7 @@ fn generate_reply_stream_params_enum(
     for (type_str, idx) in type_variant_pairs {
         // Find the actual stream item type from methods.
         for method in methods_info {
-            let Some(ref item_type) = method.stream_item_type else {
+            let Some(StreamInfo { item_type, .. }) = &method.stream else {
                 continue;
             };
             if &item_type.to_token_stream().to_string() == type_str {
@@ -704,10 +706,10 @@ fn generate_reply_stream_enum(
 ) -> TokenStream {
     let projection_name = format_ident!("{}Proj", enum_name);
 
-    // Collect streaming methods with their return types and variant names.
+    // Collect streaming methods with their streams.
     let streaming_methods: Vec<_> = methods_info
         .iter()
-        .filter(|m| m.is_streaming && m.stream_return_type.is_some())
+        .filter_map(|method| Some((method, method.stream.as_ref()?)))
         .collect();
 
     if streaming_methods.is_empty() {
@@ -717,9 +719,9 @@ fn generate_reply_stream_enum(
     // Generate enum variants (one per streaming method, using method's varlink name).
     let variants: Vec<TokenStream> = streaming_methods
         .iter()
-        .map(|method| {
+        .map(|(method, stream)| {
             let variant_name = format_ident!("{}", method.varlink_name);
-            let stream_type = method.stream_return_type.as_ref().unwrap();
+            let stream_type = &stream.ty;
             quote! {
                 #variant_name { #[pin] stream: #stream_type }
             }
@@ -736,15 +738,14 @@ fn generate_reply_stream_enum(
     // `build_stream_item_map_closure`.
     let poll_arms: Vec<TokenStream> = streaming_methods
         .iter()
-        .map(|method| {
+        .map(|(method, stream)| {
             let variant_name = format_ident!("{}", method.varlink_name);
-            let item_type = method.stream_item_type.as_ref().unwrap();
-            let type_str = item_type.to_token_stream().to_string();
+            let type_str = stream.item_type.to_token_stream().to_string();
             let variant_idx = stream_item_type_map.get(&type_str).copied().unwrap_or(0);
             let params_variant =
                 format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
             let map_body = build_stream_map_body(
-                method.stream_error_type.is_some(),
+                stream.error_type.is_some(),
                 &params_variant,
                 reply_stream_params_name,
                 reply_stream_error_ty,
@@ -913,7 +914,7 @@ fn generate_interface_description(
             // Like systemd, mark the flags that the method supports or requires in comments
             // right before it, since the IDL can't express them. Tools rely on these.
             let mut comments = method.comments.clone();
-            if method.is_streaming {
+            if method.stream.is_some() {
                 // The method gets the call's `more` flag, so it can send a single reply.
                 comments.push("[Supports 'more' flag]".to_owned());
             }
@@ -968,10 +969,9 @@ fn generate_interface_description(
     let error_variants: Vec<TokenStream> = methods_info
         .iter()
         .flat_map(|m| {
-            m.error_type
-                .as_ref()
-                .into_iter()
-                .chain(m.stream_error_type.as_ref())
+            let stream_error_type = m.stream.as_ref().and_then(|s| s.error_type.as_ref());
+
+            m.error_type.iter().chain(stream_error_type)
         })
         .filter(|err_ty| {
             let type_str = err_ty.to_token_stream().to_string();
@@ -1226,16 +1226,12 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
 
         // Build the return expression based on method type.
         // Each branch must produce a `HandleResult`, not a raw `MethodReply`.
-        let return_expr = if method.is_streaming {
+        let return_expr = if let Some(stream) = &method.stream {
             // Streaming method - wrap the stream to convert items to the enum type.
             // The stream produces Reply<T> items, we map to Reply<ReplyStreamParams>.
-            let item_type = method
-                .stream_item_type
-                .as_ref()
-                .expect("streaming method must have stream_item_type");
 
             // Get the variant name for this stream item type.
-            let type_str = item_type.to_token_stream().to_string();
+            let type_str = stream.item_type.to_token_stream().to_string();
             let variant_idx = stream_item_type_map.get(&type_str).copied().unwrap_or(0);
             let stream_variant_name =
                 format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
@@ -1246,7 +1242,7 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
             let streaming_reply = if *needs_stream_boxing {
                 // Use boxing when any streaming method uses `impl Trait`.
                 let map_body = build_stream_map_body(
-                    method.stream_error_type.is_some(),
+                    stream.error_type.is_some(),
                     &stream_variant_name,
                     reply_stream_params_name,
                     reply_stream_error_ty,
@@ -1279,19 +1275,13 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
                 }
             };
             wrap_handle_result_no_fds(streaming_reply)
-        } else if method.return_fds && method.returns_result {
+        } else if let (true, Some(err_ty)) = (method.return_fds, &method.error_type) {
             // return_fds + (Result<T, E>, FDs).
             // FDs are available on both Ok and Err arms.
-            let error_variant = method.error_type.as_ref().map(|err_ty| {
-                let type_str = err_ty.to_token_stream().to_string();
-                let variant_idx = error_type_map.get(&type_str).copied().unwrap_or(0);
-                format_ident!("__{}Variant{}", reply_error_name, variant_idx)
-            });
-            let error_convert = if let Some(ref err_variant) = error_variant {
-                quote! { #reply_error_name::#err_variant(__err) }
-            } else {
-                quote! { ::core::convert::From::from(__err) }
-            };
+            let type_str = err_ty.to_token_stream().to_string();
+            let variant_idx = error_type_map.get(&type_str).copied().unwrap_or(0);
+            let err_variant = format_ident!("__{}Variant{}", reply_error_name, variant_idx);
+            let error_convert = quote! { #reply_error_name::#err_variant(__err) };
             let err_reply = quote! {
                 #crate_path::service::MethodReply::Error(#error_convert)
             };
@@ -1365,13 +1355,12 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
                     #ok_arm
                 }
             }
-        } else if method.returns_result {
+        } else if let Some(err_ty) = &method.error_type {
             // Method returns Result<T, E>. Get the error variant for this method's error type.
-            let error_variant = method.error_type.as_ref().map(|err_ty| {
-                let type_str = err_ty.to_token_stream().to_string();
-                let variant_idx = error_type_map.get(&type_str).copied().unwrap_or(0);
-                format_ident!("__{}Variant{}", reply_error_name, variant_idx)
-            });
+            let type_str = err_ty.to_token_stream().to_string();
+            let variant_idx = error_type_map.get(&type_str).copied().unwrap_or(0);
+            let err_variant = format_ident!("__{}Variant{}", reply_error_name, variant_idx);
+            let error_convert = quote! { #reply_error_name::#err_variant(__err) };
 
             if let Some(ref return_type) = method.return_type {
                 // Result<T, E> where T is not ().
@@ -1379,11 +1368,6 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
                 let variant_idx = type_to_variant.get(&type_str).copied().unwrap_or(0);
                 let reply_variant_name =
                     format_ident!("__{}Variant{}", method_call_name, variant_idx);
-                let error_convert = if let Some(err_variant) = error_variant {
-                    quote! { #reply_error_name::#err_variant(__err) }
-                } else {
-                    quote! { ::core::convert::From::from(__err) }
-                };
                 let ok = success(quote! { __ok });
                 let ok_reply =
                     single_reply(quote! { Some(#reply_params_name::#reply_variant_name(__ok)) });
@@ -1399,11 +1383,6 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
                 })
             } else {
                 // Result<(), E>.
-                let error_convert = if let Some(err_variant) = error_variant {
-                    quote! { #reply_error_name::#err_variant(__err) }
-                } else {
-                    quote! { ::core::convert::From::from(__err) }
-                };
                 let ok = success(quote! { () });
                 let ok_reply = single_reply(quote! { None });
                 wrap_handle_result_no_fds(quote! {

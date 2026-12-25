@@ -3,7 +3,7 @@
 use proc_macro2::TokenStream;
 use syn::{
     Attribute, Error, GenericArgument, Ident, ImplItemFn, LitStr, Meta, PathArguments, ReturnType,
-    Type, TypeParamBound, parse::Parse,
+    Signature, Type, TypeParamBound, parse::Parse,
 };
 
 use crate::{
@@ -26,23 +26,12 @@ pub(super) struct MethodInfo {
     /// The return type for serialization (the `T` in `Result<T, E>`, or the type itself), unless
     /// it's `()`.
     pub return_type: Option<Type>,
-    /// Whether the method returns `Result<T, E>` (true) or just `T` (false).
-    pub returns_result: bool,
     /// The error type if the method returns `Result<T, E>` (the `E`).
     pub error_type: Option<Type>,
+    /// The stream of replies that this method returns, if it does (has `#[zlink(more)]`).
+    pub stream: Option<StreamInfo>,
     /// The method body tokens (for inlining methods with peer info params).
     pub body: TokenStream,
-    /// Whether this method returns a stream of replies (has `#[zlink(more)]`).
-    pub is_streaming: bool,
-    /// The item type of the stream (the `T` in `Stream<Item = Reply<T>>` or
-    /// `Stream<Item = Result<Reply<T>, E>>`).
-    pub stream_item_type: Option<Type>,
-    /// The error type for streams that yield `Result<Reply<T>, E>` (the `E`).
-    pub stream_error_type: Option<Type>,
-    /// The full return type for streaming methods (for generating enum variants).
-    pub stream_return_type: Option<Type>,
-    /// Whether the streaming method returns `impl Trait` (requires boxing).
-    pub stream_uses_impl_trait: bool,
     /// Whether this method returns file descriptors (`#[zlink(return_fds)]`).
     pub return_fds: bool,
     /// Whether this method upgrades its connection to another protocol (`#[zlink(upgrade)]`).
@@ -195,157 +184,13 @@ impl MethodInfo {
         }
         validate_fd_index(&params)?;
 
-        // Extract return type and check if it's a Result or Stream.
-        let (
-            return_type,
-            returns_result,
-            error_type,
-            stream_item_type,
-            stream_error_type,
-            stream_return_type,
-            stream_uses_impl_trait,
-        ) = if is_streaming && return_fds {
-            // For streaming methods with FD passing, the stream yields:
-            //   `(Reply<T>, FDs)`              — no error path
-            //   `(Result<Reply<T>, E>, FDs)`   — with error path
-            match &method.sig.output {
-                ReturnType::Default => {
-                    return Err(Error::new_spanned(&method.sig, STREAMING_RETURN_FDS_TYPES));
-                }
-                ReturnType::Type(_, ty) => {
-                    let stream_item = extract_stream_item_type(ty).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            format!(
-                                "{STREAMING_RETURN_FDS_TYPES} (could not extract Stream's Item \
-                                 type)"
-                            ),
-                        )
-                    })?;
-                    // Extract first element from (X, FDs).
-                    let first = extract_first_tuple_element(&stream_item).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            format!("{STREAMING_RETURN_FDS_TYPES} (stream item must be a tuple)"),
-                        )
-                    })?;
-                    let (inner_type, err_type) =
-                        extract_reply_or_result_reply(&first).ok_or_else(|| {
-                            Error::new_spanned(
-                                ty,
-                                format!(
-                                    "{STREAMING_RETURN_FDS_TYPES} (first tuple element must be \
-                                     Reply<T> or Result<Reply<T>, E>)"
-                                ),
-                            )
-                        })?;
-                    // Check if return type uses `impl Trait`.
-                    let uses_impl_trait = matches!(**ty, Type::ImplTrait(_));
-                    (
-                        None,
-                        false,
-                        None,
-                        Some(inner_type),
-                        err_type,
-                        Some((**ty).clone()),
-                        uses_impl_trait,
-                    )
-                }
-            }
-        } else if is_streaming {
-            // For streaming methods, extract the Stream's Item type. Streaming methods can yield:
-            // - `Reply<T>`                — no error path
-            // - `Result<Reply<T>, E>`     — with error path
-            // The macro accepts both `impl Stream<Item = ...>` and concrete stream types.
-            match &method.sig.output {
-                ReturnType::Default => {
-                    return Err(Error::new_spanned(
-                        &method.sig,
-                        "streaming methods must return a Stream<Item = Reply<T>> or \
-                         Stream<Item = Result<Reply<T>, E>>",
-                    ));
-                }
-                ReturnType::Type(_, ty) => {
-                    let stream_item = extract_stream_item_type(ty).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "streaming methods must return a Stream<Item = Reply<T>> or \
-                             Stream<Item = Result<Reply<T>, E>> (could not extract Stream's Item \
-                             type)",
-                        )
-                    })?;
-                    let (inner_type, err_type) = extract_reply_or_result_reply(&stream_item)
-                        .ok_or_else(|| {
-                            Error::new_spanned(
-                                ty,
-                                "streaming methods must return a Stream<Item = Reply<T>> or \
-                                 Stream<Item = Result<Reply<T>, E>> (stream item must be \
-                                 Reply<T> or Result<Reply<T>, E>)",
-                            )
-                        })?;
-                    // Check if return type uses `impl Trait`.
-                    let uses_impl_trait = matches!(**ty, Type::ImplTrait(_));
-                    (
-                        None,
-                        false,
-                        None,
-                        Some(inner_type),
-                        err_type,
-                        Some((**ty).clone()),
-                        uses_impl_trait,
-                    )
-                }
-            }
-        } else if return_fds {
-            // For return_fds methods, the return type is a tuple whose second element
-            // is the FDs. The first element is either:
-            // - `Result<T, E>` → `(Result<T, E>, FDs)` — extract T and E
-            // - `T` → `(T, FDs)` — extract T, no error type
-            match &method.sig.output {
-                ReturnType::Default => {
-                    return Err(Error::new_spanned(
-                        &method.sig,
-                        "`return_fds` methods must have a return type",
-                    ));
-                }
-                ReturnType::Type(_, ty) => {
-                    // Extract the first element of the tuple.
-                    let first = extract_first_tuple_element(ty).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "`return_fds` methods must return `(T, FDs)` or \
-                             `(Result<T, E>, FDs)`, where `FDs` is a collection of file \
-                             descriptors, such as `Vec<OwnedFd>`",
-                        )
-                    })?;
-
-                    if let Some((inner_ty, err_ty)) = extract_result_types(&first) {
-                        // (Result<T, E>, FDs).
-                        (inner_ty, true, Some(err_ty), None, None, None, false)
-                    } else {
-                        // (T, FDs).
-                        let data_ty = if is_unit_type(&first) {
-                            None
-                        } else {
-                            Some(first)
-                        };
-                        (data_ty, false, None, None, None, None, false)
-                    }
-                }
-            }
-        } else {
-            // For non-streaming methods, extract Result types as before.
-            match &method.sig.output {
-                ReturnType::Default => (None, false, None, None, None, None, false),
-                ReturnType::Type(_, ty) => {
-                    if let Some((inner_ty, err_ty)) = extract_result_types(ty) {
-                        (inner_ty, true, Some(err_ty), None, None, None, false)
-                    } else {
-                        let data_ty = (!is_unit_type(ty)).then(|| (**ty).clone());
-                        (data_ty, false, None, None, None, None, false)
-                    }
-                }
-            }
+        // Extract the types of the replies and errors from the return type.
+        let stream = is_streaming
+            .then(|| StreamInfo::extract(&method.sig, return_fds))
+            .transpose()?;
+        let (return_type, error_type) = match stream {
+            Some(_) => (None, None),
+            None => extract_return_types(&method.sig, return_fds)?,
         };
 
         // An upgrade method returns the state that takes the upgraded connection over along with
@@ -381,14 +226,9 @@ impl MethodInfo {
             custom_types: method_attrs.custom_types,
             params,
             return_type,
-            returns_result,
             error_type,
+            stream,
             body,
-            is_streaming,
-            stream_item_type,
-            stream_error_type,
-            stream_return_type,
-            stream_uses_impl_trait,
             return_fds,
             is_upgrade,
             upgrade_state,
@@ -427,10 +267,9 @@ impl MethodInfo {
 
     /// The type whose fields are the parameters of the replies of this method, if any.
     pub(super) fn reply_type(&self) -> Option<&Type> {
-        if self.is_streaming {
-            self.stream_item_type.as_ref()
-        } else {
-            self.return_type.as_ref()
+        match &self.stream {
+            Some(stream) => Some(&stream.item_type),
+            None => self.return_type.as_ref(),
         }
     }
 
@@ -440,10 +279,66 @@ impl MethodInfo {
     }
 }
 
-/// The error message about the return type of a streaming method with `return_fds`.
-const STREAMING_RETURN_FDS_TYPES: &str = "streaming methods with return_fds must return a \
-    Stream<Item = (Reply<T>, FDs)> or Stream<Item = (Result<Reply<T>, E>, FDs)>, where FDs is a \
-    collection of file descriptors, such as Vec<OwnedFd>";
+/// The stream of replies that a method returns.
+pub(super) struct StreamInfo {
+    /// The type of the stream.
+    pub ty: Type,
+    /// The item type of the stream (the `T` in `Stream<Item = Reply<T>>` or
+    /// `Stream<Item = Result<Reply<T>, E>>`).
+    pub item_type: Type,
+    /// The error type for streams that yield `Result<Reply<T>, E>` (the `E`).
+    pub error_type: Option<Type>,
+}
+
+impl StreamInfo {
+    /// Whether the method returns `impl Trait`, a type without a name, which requires boxing.
+    pub(super) fn is_impl_trait(&self) -> bool {
+        matches!(self.ty, Type::ImplTrait(_))
+    }
+
+    /// Extract the stream from the return type of a method, which is a stream of:
+    /// - `Reply<T>`, if the method has no error path.
+    /// - `Result<Reply<T>, E>`, if it has one.
+    /// - The tuple of either of these and the FDs that go with the reply, with `return_fds`.
+    ///
+    /// Both `impl Stream<Item = ...>` and concrete stream types are accepted.
+    fn extract(sig: &Signature, return_fds: bool) -> Result<Self, Error> {
+        let expected = if return_fds {
+            "streaming methods with return_fds must return a Stream<Item = (Reply<T>, FDs)> or \
+             Stream<Item = (Result<Reply<T>, E>, FDs)>, where FDs is a collection of file \
+             descriptors, such as Vec<OwnedFd>"
+        } else {
+            "streaming methods must return a Stream<Item = Reply<T>> or \
+             Stream<Item = Result<Reply<T>, E>>"
+        };
+        let ReturnType::Type(_, ty) = &sig.output else {
+            return Err(Error::new_spanned(sig, expected));
+        };
+        let error = |reason: &str| Error::new_spanned(ty, format!("{expected} ({reason})"));
+
+        let item = extract_stream_item_type(ty)
+            .ok_or_else(|| error("could not extract Stream's Item type"))?;
+        let (reply, invalid_reply) = if return_fds {
+            let first = extract_first_tuple_element(&item)
+                .ok_or_else(|| error("stream item must be a tuple"))?;
+
+            (
+                first,
+                "first tuple element must be Reply<T> or Result<Reply<T>, E>",
+            )
+        } else {
+            (item, "stream item must be Reply<T> or Result<Reply<T>, E>")
+        };
+        let (item_type, error_type) =
+            extract_reply_or_result_reply(&reply).ok_or_else(|| error(invalid_reply))?;
+
+        Ok(Self {
+            ty: (**ty).clone(),
+            item_type,
+            error_type,
+        })
+    }
+}
 
 /// Attributes extracted from method-level `#[zlink(...)]`.
 #[derive(Default)]
@@ -662,6 +557,42 @@ fn validate_fd_index(params: &[ParamInfo]) -> Result<(), Error> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Extract the reply and error types from the return type of a method that doesn't return a stream:
+/// the `T`, unless it is `()`, and the `E` of `Result<T, E>`, or the type itself and no error type.
+/// With `return_fds`, the method returns either of these in a tuple with the FDs.
+fn extract_return_types(
+    sig: &Signature,
+    return_fds: bool,
+) -> Result<(Option<Type>, Option<Type>), Error> {
+    let ReturnType::Type(_, ty) = &sig.output else {
+        if return_fds {
+            return Err(Error::new_spanned(
+                sig,
+                "`return_fds` methods must have a return type",
+            ));
+        }
+
+        return Ok((None, None));
+    };
+    let ty = if return_fds {
+        extract_first_tuple_element(ty).ok_or_else(|| {
+            Error::new_spanned(
+                ty,
+                "`return_fds` methods must return `(T, FDs)` or `(Result<T, E>, FDs)`, where \
+                 `FDs` is a collection of file descriptors, such as `Vec<OwnedFd>`",
+            )
+        })?
+    } else {
+        (**ty).clone()
+    };
+
+    Ok(match extract_result_types(&ty) {
+        Some((reply_type, error_type)) => (reply_type, Some(error_type)),
+        None if is_unit_type(&ty) => (None, None),
+        None => (Some(ty), None),
+    })
 }
 
 /// Extract `T` and `E` types from `Result<T, E>`. Returns `None` if the type is not a `Result`.
@@ -1174,7 +1105,7 @@ mod tests {
             assert!(method.is_upgrade);
             assert_eq!(compact(method.return_type).as_deref(), reply);
             assert_eq!(compact(method.upgrade_state).as_deref(), Some(state));
-            assert_eq!(method.returns_result, returns_result);
+            assert_eq!(method.error_type.is_some(), returns_result);
         }
     }
 

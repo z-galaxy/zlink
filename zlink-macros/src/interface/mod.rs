@@ -11,7 +11,7 @@ use quote::quote;
 use syn::{Error, ImplItem, ItemImpl, parse2};
 
 use attrs::InterfaceAttrs;
-use method::MethodInfo;
+use method::{MethodInfo, StreamInfo};
 
 pub(crate) fn interface(attr: TokenStream, input: TokenStream) -> TokenStream {
     match expand(attr, input) {
@@ -119,7 +119,7 @@ fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Error> {
 fn add_static_to_streaming_impl_trait(item_impl: &mut ItemImpl, methods_info: &[MethodInfo]) {
     let streaming_impl_trait_methods: std::collections::HashSet<_> = methods_info
         .iter()
-        .filter(|m| m.is_streaming && m.stream_uses_impl_trait)
+        .filter(|m| m.stream.as_ref().is_some_and(StreamInfo::is_impl_trait))
         .map(|m| m.name.to_string())
         .collect();
 
