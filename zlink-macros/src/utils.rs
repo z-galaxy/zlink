@@ -52,6 +52,15 @@ pub(crate) fn collect_fds(fds: TokenStream2, crate_path: &TokenStream2) -> Token
     quote! { ::core::iter::Iterator::collect::<::std::vec::Vec<_>>(#fds) }
 }
 
+/// `reply` along with no file descriptors, as a `HandleResult` or a `ReplyStreamItem` holds it.
+#[cfg(feature = "service")]
+pub(crate) fn without_fds(reply: TokenStream2) -> TokenStream2 {
+    #[cfg(feature = "std")]
+    let reply = quote! { (#reply, ::std::vec::Vec::new()) };
+
+    reply
+}
+
 /// The expression that converts the file descriptors in `fds`, any collection of anything that
 /// converts into `Fd`, into the iterator of `Fd`s that the methods that send file descriptors take.
 #[cfg(any(all(feature = "proxy", feature = "std"), feature = "service"))]

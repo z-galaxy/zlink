@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     naming,
-    utils::{collect_fds, convert_type_lifetimes},
+    utils::{collect_fds, convert_type_lifetimes, without_fds},
 };
 
 /// Context for generating the `handle` method body.
@@ -1023,46 +1023,6 @@ fn generate_interface_description(
     })
 }
 
-/// Wrap a `MethodReply` expression into a `HandleResult` with no file descriptors.
-///
-/// On std: `(method_reply, Vec::new())`
-/// On no_std: `method_reply`
-fn wrap_handle_result_no_fds(inner: TokenStream) -> TokenStream {
-    #[cfg(feature = "std")]
-    {
-        quote! {
-            {
-                let __method_reply = { #inner };
-                (__method_reply, ::std::vec::Vec::new())
-            }
-        }
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        inner
-    }
-}
-
-/// Wrap a `MethodReply` expression into a `HandleResult` with the given file descriptors.
-///
-/// On std: `(method_reply, fds_expr)`
-/// On no_std: `method_reply`
-#[cfg(feature = "std")]
-fn wrap_handle_result_with_fds(inner: TokenStream, fds_expr: TokenStream) -> TokenStream {
-    quote! {
-        {
-            let __method_reply = { #inner };
-            (__method_reply, #fds_expr)
-        }
-    }
-}
-
-/// On no_std, FDs are ignored.
-#[cfg(not(feature = "std"))]
-fn wrap_handle_result_with_fds(inner: TokenStream, _fds_expr: TokenStream) -> TokenStream {
-    inner
-}
-
 /// Generate the `match` over the methods that calls the method represented by `__method`.
 ///
 /// It's the body of `Interface::handle`, in whose scope `__method` is a reference to the method
@@ -1073,20 +1033,11 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
     let HandleBodyContext {
         crate_path,
         method_call_name,
-        reply_params_name,
-        reply_error_name,
-        reply_stream_params_name,
-        reply_stream_error_ty,
-        reply_stream_name,
-        error_type_map,
-        stream_item_type_map,
-        needs_stream_boxing,
+        ..
     } = ctx;
 
-    let mut match_arms: Vec<TokenStream> = Vec::new();
     let return_types = methods_info.iter().filter_map(|m| m.return_type.as_ref());
     let type_to_variant = build_type_variant_map(return_types);
-    let varlink_error_variant = format_ident!("__{}VarlinkService", reply_error_name);
 
     let refuse_upgrade = refuse_upgrade(ctx);
     // The calls to the methods that do are refused unless they ask for an upgrade, with the error
@@ -1096,245 +1047,16 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
         quote! { #crate_path::varlink_service::Error::ExpectedUpgrade },
     );
 
-    for method in methods_info {
-        let enum_variant_name = format_ident!("{}", method.varlink_name);
-
-        // Only include serialized params in the pattern (exclude peer info params).
-        let serialized_params: Vec<_> = method.serialized_params().collect();
-
-        // Build the pattern for the match arm.
+    let method_arms = methods_info.iter().map(|method| {
+        let variant = format_ident!("{}", method.varlink_name);
         let params_name = method_params_name(method_call_name, method);
-        let param_names: Vec<_> = serialized_params.iter().map(|p| &p.name).collect();
-        let pattern = quote! {
-            #method_call_name::#enum_variant_name(
-                #crate_path::OptionalParams(#params_name { #(#param_names,)* .. })
-            )
-        };
-
-        let method_call = generate_method_call(method);
-
-        // A single reply, which confirms the upgrade for an upgrade method. The method returns the
-        // state that takes the upgraded connection over along with its reply, which goes with the
-        // reply.
-        let single_reply = |params: TokenStream| {
-            if method.is_upgrade {
-                quote! { #crate_path::service::MethodReply::Upgrade(#params, __zlink_upgrade) }
-            } else {
-                quote! { #crate_path::service::MethodReply::Single(#params) }
-            }
-        };
-        // The pattern of the value that the method returns on success, given the one of its reply.
-        let success = |reply: TokenStream| {
-            if method.is_upgrade {
-                quote! { (#reply, __zlink_upgrade) }
-            } else {
-                reply
-            }
-        };
-
-        // The file descriptors that the method returns, if any, as a `HandleResult` carries them.
-        let out_fds = collect_fds(quote! { __out_fds }, crate_path);
-
-        // Build the return expression based on method type.
-        // Each branch must produce a `HandleResult`, not a raw `MethodReply`.
-        let return_expr = if let Some(stream) = &method.stream {
-            // Streaming method - wrap the stream to convert items to the enum type.
-            // The stream produces Reply<T> items, we map to Reply<ReplyStreamParams>.
-
-            // Get the variant name for this stream item type.
-            let type_str = stream.item_type.to_token_stream().to_string();
-            let variant_idx = stream_item_type_map.get(&type_str).copied().unwrap_or(0);
-            let stream_variant_name =
-                format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
-
-            // Use the method's varlink name for the enum variant.
-            let method_variant_name = format_ident!("{}", method.varlink_name);
-
-            let streaming_reply = if *needs_stream_boxing {
-                // Use boxing when any streaming method uses `impl Trait`.
-                let map_body = build_stream_map_body(
-                    stream.error_type.is_some(),
-                    &stream_variant_name,
-                    reply_stream_params_name,
-                    reply_stream_error_ty,
-                    crate_path,
-                );
-                let item_map =
-                    build_stream_item_map_closure(&map_body, method.return_fds, crate_path);
-
-                quote! {
-                    let __stream = #method_call;
-                    let __mapped =
-                        #crate_path::futures_util::StreamExt::map(__stream, #item_map);
-                    let __boxed: ::std::boxed::Box<
-                        dyn #crate_path::futures_util::Stream<
-                                Item = #crate_path::service::ReplyStreamItem<
-                                    #reply_stream_params_name,
-                                    #reply_stream_error_ty,
-                                >
-                            > + ::core::marker::Unpin
-                    > = ::std::boxed::Box::new(__mapped);
-                    #crate_path::service::MethodReply::Multi(__boxed)
-                }
-            } else {
-                // Use enum variant when all streaming methods return concrete types.
-                quote! {
-                    let __stream = #method_call;
-                    #crate_path::service::MethodReply::Multi(
-                        #reply_stream_name::#method_variant_name { stream: __stream }
-                    )
-                }
-            };
-            wrap_handle_result_no_fds(streaming_reply)
-        } else if let (true, Some(err_ty)) = (method.return_fds, &method.error_type) {
-            // return_fds + (Result<T, E>, FDs).
-            // FDs are available on both Ok and Err arms.
-            let type_str = err_ty.to_token_stream().to_string();
-            let variant_idx = error_type_map.get(&type_str).copied().unwrap_or(0);
-            let err_variant = format_ident!("__{}Variant{}", reply_error_name, variant_idx);
-            let error_convert = quote! { #reply_error_name::#err_variant(__err) };
-            let err_reply = quote! {
-                #crate_path::service::MethodReply::Error(#error_convert)
-            };
-            let err_arm = wrap_handle_result_with_fds(err_reply, out_fds.clone());
-
-            if let Some(ref return_type) = method.return_type {
-                let type_str = return_type.to_token_stream().to_string();
-                let variant_idx = type_to_variant.get(&type_str).copied().unwrap_or(0);
-                let reply_variant_name =
-                    format_ident!("__{}Variant{}", method_call_name, variant_idx);
-                let ok_reply = quote! {
-                    #crate_path::service::MethodReply::Single(Some(
-                        #reply_params_name::#reply_variant_name(__ok)
-                    ))
-                };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
-                quote! {
-                    let (__result, __out_fds) = #method_call;
-                    match __result {
-                        ::core::result::Result::Ok(__ok) => {
-                            #ok_arm
-                        }
-                        ::core::result::Result::Err(__err) => {
-                            #err_arm
-                        }
-                    }
-                }
-            } else {
-                // (Result<(), E>, FDs).
-                let ok_reply = quote! {
-                    #crate_path::service::MethodReply::Single(None)
-                };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
-                quote! {
-                    let (__result, __out_fds) = #method_call;
-                    match __result {
-                        ::core::result::Result::Ok(()) => {
-                            #ok_arm
-                        }
-                        ::core::result::Result::Err(__err) => {
-                            #err_arm
-                        }
-                    }
-                }
-            }
-        } else if method.return_fds {
-            // return_fds without Result: (T, FDs).
-            if let Some(ref return_type) = method.return_type {
-                let type_str = return_type.to_token_stream().to_string();
-                let variant_idx = type_to_variant.get(&type_str).copied().unwrap_or(0);
-                let reply_variant_name =
-                    format_ident!("__{}Variant{}", method_call_name, variant_idx);
-                let ok_reply = quote! {
-                    #crate_path::service::MethodReply::Single(Some(
-                        #reply_params_name::#reply_variant_name(__ok)
-                    ))
-                };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
-                quote! {
-                    let (__ok, __out_fds) = #method_call;
-                    #ok_arm
-                }
-            } else {
-                // ((), FDs).
-                let ok_reply = quote! {
-                    #crate_path::service::MethodReply::Single(None)
-                };
-                let ok_arm = wrap_handle_result_with_fds(ok_reply, out_fds.clone());
-                quote! {
-                    let ((), __out_fds) = #method_call;
-                    #ok_arm
-                }
-            }
-        } else if let Some(err_ty) = &method.error_type {
-            // Method returns Result<T, E>. Get the error variant for this method's error type.
-            let type_str = err_ty.to_token_stream().to_string();
-            let variant_idx = error_type_map.get(&type_str).copied().unwrap_or(0);
-            let err_variant = format_ident!("__{}Variant{}", reply_error_name, variant_idx);
-            let error_convert = quote! { #reply_error_name::#err_variant(__err) };
-
-            if let Some(ref return_type) = method.return_type {
-                // Result<T, E> where T is not ().
-                let type_str = return_type.to_token_stream().to_string();
-                let variant_idx = type_to_variant.get(&type_str).copied().unwrap_or(0);
-                let reply_variant_name =
-                    format_ident!("__{}Variant{}", method_call_name, variant_idx);
-                let ok = success(quote! { __ok });
-                let ok_reply =
-                    single_reply(quote! { Some(#reply_params_name::#reply_variant_name(__ok)) });
-                wrap_handle_result_no_fds(quote! {
-                    match #method_call {
-                        ::core::result::Result::Ok(#ok) => {
-                            #ok_reply
-                        }
-                        ::core::result::Result::Err(__err) => {
-                            #crate_path::service::MethodReply::Error(#error_convert)
-                        }
-                    }
-                })
-            } else {
-                // Result<(), E>.
-                let ok = success(quote! { () });
-                let ok_reply = single_reply(quote! { None });
-                wrap_handle_result_no_fds(quote! {
-                    match #method_call {
-                        ::core::result::Result::Ok(#ok) => {
-                            #ok_reply
-                        }
-                        ::core::result::Result::Err(__err) => {
-                            #crate_path::service::MethodReply::Error(#error_convert)
-                        }
-                    }
-                })
-            }
-        } else if let Some(ref return_type) = method.return_type {
-            // Method returns T directly (not a Result).
-            let type_str = return_type.to_token_stream().to_string();
-            let variant_idx = type_to_variant.get(&type_str).copied().unwrap_or(0);
-            let reply_variant_name = format_ident!("__{}Variant{}", method_call_name, variant_idx);
-            let result = success(quote! { __result });
-            let reply =
-                single_reply(quote! { Some(#reply_params_name::#reply_variant_name(__result)) });
-            wrap_handle_result_no_fds(quote! {
-                let #result = #method_call;
-                #reply
-            })
-        } else {
-            // Method has no return type, other than the state for an upgrade method.
-            let result = success(quote! { _ });
-            let reply = single_reply(quote! { None });
-            wrap_handle_result_no_fds(quote! {
-                let #result = #method_call;
-                #reply
-            })
-        };
-
+        let params = method.serialized_params().map(|p| &p.name);
+        let result = generate_method_result(method, &type_to_variant, ctx);
         #[cfg(feature = "std")]
-        let return_expr = match method.fds_array_param() {
-            Some((param, name)) => check_num_fds(param, &name, return_expr, ctx),
-            None => return_expr,
+        let result = match method.fds_array_param() {
+            Some((param, name)) => check_num_fds(param, &name, result, ctx),
+            None => result,
         };
-
         // An upgrade method has to be called with the upgrade flag, and the upgrade needs a reply
         // to be confirmed. One-way calls don't get any so they're refused too, which only means the
         // method isn't called. Other methods can't be called with the flag.
@@ -1346,37 +1068,126 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
         } else {
             (quote! { __zlink_call.upgrade() }, &refuse_upgrade)
         };
-        match_arms.push(quote! {
-            #pattern => {
+
+        quote! {
+            #method_call_name::#variant(
+                #crate_path::OptionalParams(#params_name { #(#params,)* .. })
+            ) => {
                 if #refused {
                     #refusal
                 } else {
-                    #return_expr
+                    #result
                 }
             }
-        });
-    }
-
-    // Add a catch-all arm for unknown methods (returns MethodNotFound error).
-    let unknown_variant = format_ident!("__{}Unknown", method_call_name);
-    let unknown_method_reply = wrap_handle_result_no_fds(quote! {
-        #crate_path::service::MethodReply::Error(
-            #reply_error_name::#varlink_error_variant(
-                #crate_path::varlink_service::Error::MethodNotFound {
-                    method: ::std::borrow::Cow::Borrowed("unknown"),
-                }
-            )
-        )
-    });
-    match_arms.push(quote! {
-        #method_call_name::#unknown_variant => {
-            #unknown_method_reply
         }
     });
 
+    let unknown_variant = format_ident!("__{}Unknown", method_call_name);
+    let method_not_found = refusal(
+        ctx,
+        quote! {
+            #crate_path::varlink_service::Error::MethodNotFound {
+                method: ::std::borrow::Cow::Borrowed("unknown"),
+            }
+        },
+    );
+
     quote! {
         match __method {
-            #(#match_arms)*
+            #(#method_arms)*
+            #method_call_name::#unknown_variant => {
+                #method_not_found
+            }
+        }
+    }
+}
+
+/// Generate the call of `method`, and the `HandleResult` of what it returns.
+fn generate_method_result(
+    method: &MethodInfo,
+    type_to_variant: &HashMap<String, usize>,
+    ctx: &HandleBodyContext<'_>,
+) -> TokenStream {
+    let HandleBodyContext {
+        crate_path,
+        method_call_name,
+        reply_params_name,
+        reply_error_name,
+        ..
+    } = ctx;
+    let method_call = generate_method_call(method);
+
+    if let Some(stream) = &method.stream {
+        let stream = generate_reply_stream(method, stream, ctx);
+        let result = without_fds(quote! { #crate_path::service::MethodReply::Multi(#stream) });
+
+        return quote! {
+            let __stream = #method_call;
+            #result
+        };
+    }
+
+    // The pattern of what the method returns, and the reply that it makes.
+    let (returned, params) = match &method.return_type {
+        Some(ty) => {
+            let variant_idx = type_to_variant[&ty.to_token_stream().to_string()];
+            let variant = format_ident!("__{}Variant{}", method_call_name, variant_idx);
+
+            (
+                quote! { __params },
+                quote! { ::core::option::Option::Some(#reply_params_name::#variant(__params)) },
+            )
+        }
+        None => (quote! { () }, quote! { ::core::option::Option::None }),
+    };
+    // An upgrade method returns the state that takes the upgraded connection over along with its
+    // reply, which confirms the upgrade.
+    let (returned, reply) = if method.is_upgrade {
+        (
+            quote! { (#returned, __upgrade) },
+            quote! { #crate_path::service::MethodReply::Upgrade(#params, __upgrade) },
+        )
+    } else {
+        (
+            returned,
+            quote! { #crate_path::service::MethodReply::Single(#params) },
+        )
+    };
+    let (returned, reply) = match &method.error_type {
+        Some(ty) => {
+            let variant_idx = ctx.error_type_map[&ty.to_token_stream().to_string()];
+            let variant = format_ident!("__{}Variant{}", reply_error_name, variant_idx);
+
+            (
+                quote! { __result },
+                quote! {
+                    match __result {
+                        ::core::result::Result::Ok(#returned) => #reply,
+                        ::core::result::Result::Err(__error) => {
+                            #crate_path::service::MethodReply::Error(
+                                #reply_error_name::#variant(__error)
+                            )
+                        }
+                    }
+                },
+            )
+        }
+        None => (returned, reply),
+    };
+
+    if method.return_fds {
+        let fds = collect_fds(quote! { __fds }, crate_path);
+
+        quote! {
+            let (#returned, __fds) = #method_call;
+            (#reply, #fds)
+        }
+    } else {
+        let result = without_fds(reply);
+
+        quote! {
+            let #returned = #method_call;
+            #result
         }
     }
 }
@@ -1421,6 +1232,49 @@ fn generate_method_call(method: &MethodInfo) -> TokenStream {
         let name = &method.name;
 
         quote! { self.#name(#(#args),*).await }
+    }
+}
+
+/// Generate the `ReplyStream` out of `__stream`, the `stream` that `method` returned.
+fn generate_reply_stream(
+    method: &MethodInfo,
+    stream: &StreamInfo,
+    ctx: &HandleBodyContext<'_>,
+) -> TokenStream {
+    let HandleBodyContext {
+        crate_path,
+        reply_stream_params_name,
+        reply_stream_error_ty,
+        reply_stream_name,
+        stream_item_type_map,
+        needs_stream_boxing,
+        ..
+    } = ctx;
+
+    if !needs_stream_boxing {
+        let variant = format_ident!("{}", method.varlink_name);
+
+        return quote! { #reply_stream_name::#variant { stream: __stream } };
+    }
+
+    let variant_idx = stream_item_type_map[&stream.item_type.to_token_stream().to_string()];
+    let variant = format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
+    let map_body = build_stream_map_body(
+        stream.error_type.is_some(),
+        &variant,
+        reply_stream_params_name,
+        reply_stream_error_ty,
+        crate_path,
+    );
+    let item_map = build_stream_item_map_closure(&map_body, method.return_fds, crate_path);
+
+    quote! {
+        {
+            let __stream: Self::ReplyStream = ::std::boxed::Box::new(
+                #crate_path::futures_util::StreamExt::map(__stream, #item_map),
+            );
+            __stream
+        }
     }
 }
 
@@ -1532,7 +1386,7 @@ fn refusal(ctx: &HandleBodyContext<'_>, error: TokenStream) -> TokenStream {
     let reply_error_name = ctx.reply_error_name;
     let varlink_error_variant = format_ident!("__{}VarlinkService", reply_error_name);
 
-    wrap_handle_result_no_fds(quote! {
+    without_fds(quote! {
         #crate_path::service::MethodReply::Error(
             #reply_error_name::#varlink_error_variant(#error)
         )
