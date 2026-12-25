@@ -2,20 +2,20 @@ use clap::Parser;
 use zlink_codegen::{CodegenOptions, Error};
 
 mod cli;
-use cli::Args;
+use cli::{Args, Command, Generate};
 
 fn main() -> Result<(), Error> {
     let args = Args::parse();
 
     // Handle the case where no command is provided (use files directly).
-    let (files, output, multiple_files, rustfmt) = match args.command {
-        Some(cli::Command::Generate {
-            files,
-            output,
-            multiple_files,
-            rustfmt,
-        }) => (files, output, multiple_files, rustfmt),
-        None => (args.files, args.output, args.multiple_files, args.rustfmt),
+    let Generate {
+        files,
+        output,
+        multiple_files,
+        rustfmt,
+    } = match args.command {
+        Some(Command::Generate(generate)) => generate,
+        None => args.generate,
     };
 
     if files.is_empty() {

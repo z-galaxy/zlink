@@ -8,6 +8,19 @@ pub struct Args {
     #[command(subcommand)]
     pub command: Option<Command>,
 
+    #[command(flatten)]
+    pub generate: Generate,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Generate code from Varlink IDL file(s).
+    Generate(Generate),
+}
+
+/// What to generate code from, and how, both with the `generate` command and without a command.
+#[derive(clap::Args, Debug)]
+pub struct Generate {
     /// Input Varlink IDL file(s).
     #[arg(value_name = "FILES", num_args = 1..)]
     pub files: Vec<PathBuf>,
@@ -23,26 +36,4 @@ pub struct Args {
     /// Format the generated Rust code using rustfmt.
     #[arg(short = 'f', long)]
     pub rustfmt: bool,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum Command {
-    /// Generate code from Varlink IDL file(s).
-    Generate {
-        /// Input Varlink IDL file(s).
-        #[arg(value_name = "FILES", num_args = 1..)]
-        files: Vec<PathBuf>,
-
-        /// Output file path (defaults to stdout if not specified).
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-
-        /// Generate separate files for each interface.
-        #[arg(short = 'm', long)]
-        multiple_files: bool,
-
-        /// Format the generated Rust code using rustfmt.
-        #[arg(short = 'f', long)]
-        rustfmt: bool,
-    },
 }
