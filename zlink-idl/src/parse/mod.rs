@@ -391,7 +391,7 @@ fn parse_from_str<'a, T>(
             } else {
                 Err(Error::TrailingInput(
                     core::str::from_utf8(input_mut)
-                        .map_or("<invalid UTF-8>", |s| s)
+                        .unwrap_or("<invalid UTF-8>")
                         .to_string(),
                 ))
             }
