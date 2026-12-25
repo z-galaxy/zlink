@@ -119,10 +119,20 @@ Some things to note:
 * The struct is what you hand to the `Server`. A service with several interfaces has one field for
   each, as the [section on that](#several-interfaces-and-shared-state) shows.
 
-Readers coming from older versions of zlink may remember a `service` attribute macro that did all
-of this on a single `impl` block. It is deprecated: put `interface` on the `impl` block instead,
-and move the `vendor`, `product`, `version` and `url` attributes to a struct that derives
-`Service`.
+Readers coming from zlink 0.10 or earlier may miss the `service` attribute macro, which did all of
+this on a single `impl` block. It is gone as of 0.11: put `interface` on the `impl` block instead,
+and move the `vendor`, `product`, `version` and `url` attributes to a struct that derives `Service`.
+If the methods of the block belong to several interfaces, give each interface a type and an `impl`
+block of its own, and keep what they share in the [state of the
+service](#several-interfaces-and-shared-state). Clients see two differences then:
+
+* `service` ignored unknown parameters in calls to methods that take others. With `interface`, such
+  a call doesn't run the method: it gets an `InvalidParameter` error, or nothing at all if it's
+  `oneway`. This concerns clients that already send a parameter that a newer version of the
+  interface adds.
+* For other parameters that don't fit, and for unknown methods, `service` closed the connection, or
+  named the method `unknown` in its error. With `interface`, these calls get an error that names the
+  parameter, the method or its interface, unless they are `oneway`.
 
 ### ⚠ `Server::run` and `tokio::spawn`
 

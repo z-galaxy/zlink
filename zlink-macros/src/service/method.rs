@@ -1,4 +1,4 @@
-//! Method information extraction for the `interface` and `service` attribute macros.
+//! Method information extraction for the `interface` attribute macro.
 
 use proc_macro2::TokenStream;
 use syn::{
@@ -13,15 +13,13 @@ use crate::{
 
 use super::types::ParamInfo;
 
-/// Information extracted from a service method.
+/// Information extracted from a method of an interface.
 pub(super) struct MethodInfo {
     /// The original method name (snake_case).
     pub name: Ident,
     /// The Varlink method name (PascalCase or renamed).
     pub varlink_name: String,
-    /// The interface name for this method.
-    pub interface: Option<String>,
-    /// Custom types scoped to this method's interface (from `#[zlink(types = [...])]`).
+    /// Custom types for the description of the interface (from `#[zlink(types = [...])]`).
     pub custom_types: Vec<Type>,
     /// Parameters for this method (excluding self).
     pub params: Vec<ParamInfo>,
@@ -58,12 +56,8 @@ pub(super) struct MethodInfo {
 }
 
 impl MethodInfo {
-    /// Extract method information from an impl method, updating current_interface if a new
-    /// interface attribute is found.
-    pub(super) fn extract(
-        method: &mut ImplItemFn,
-        current_interface: &mut Option<String>,
-    ) -> Result<Self, Error> {
+    /// Extract method information from an impl method.
+    pub(super) fn extract(method: &mut ImplItemFn) -> Result<Self, Error> {
         let name = method.sig.ident.clone();
 
         // Extract doc comments before any attribute processing.
@@ -71,11 +65,6 @@ impl MethodInfo {
 
         // Extract method attributes.
         let method_attrs = MethodAttrs::extract(&mut method.attrs)?;
-
-        // Update current interface if this method specifies one.
-        if let Some(ref iface) = method_attrs.interface {
-            *current_interface = Some(iface.clone());
-        }
 
         // Determine the Varlink method name. The ident is unraw'd first: `r#` is Rust syntax, not
         // part of the name, and it would otherwise reach `format_ident!` as `R#type`.
@@ -397,7 +386,6 @@ impl MethodInfo {
         Ok(Self {
             name,
             varlink_name,
-            interface: current_interface.clone(),
             custom_types: method_attrs.custom_types,
             params,
             return_type,
@@ -414,13 +402,6 @@ impl MethodInfo {
             upgrade_state,
             comments,
         })
-    }
-
-    /// Get the full Varlink method path (interface.MethodName).
-    pub(super) fn full_method_path(&self) -> Option<String> {
-        self.interface
-            .as_ref()
-            .map(|iface| format!("{}.{}", iface, self.varlink_name))
     }
 
     /// Whether this method has a `#[zlink(peer_info)]` parameter.
@@ -475,9 +456,7 @@ const STREAMING_RETURN_FDS_TYPES: &str = "streaming methods with return_fds must
 /// Attributes extracted from method-level `#[zlink(...)]`.
 #[derive(Default)]
 struct MethodAttrs {
-    /// The interface name for this method.
-    interface: Option<String>,
-    /// Custom types scoped to this method's interface.
+    /// Custom types for the description of the interface.
     custom_types: Vec<Type>,
     /// Custom method name.
     rename: Option<LitStr>,
@@ -514,9 +493,12 @@ impl MethodAttrs {
             // `types = [...]` syntax.
             let parser = syn::meta::parser(|meta| {
                 if meta.path.is_ident("interface") {
-                    let value: syn::LitStr = meta.value()?.parse()?;
-                    naming::validate_interface(&value)?;
-                    result.interface = Some(value.value());
+                    return Err(meta.error(
+                        "the interface goes in the `#[interface(\"...\")]` attribute of the impl \
+                         block, which implements one interface: if there are more, give each a \
+                         type and an impl block of its own, and make them the fields of a struct \
+                         that derives `Service`",
+                    ));
                 } else if meta.path.is_ident("rename") {
                     let value: syn::LitStr = meta.value()?.parse()?;
                     result.rename = Some(value);
@@ -912,9 +894,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(
@@ -933,9 +914,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains("expected `,`"), "{err}");
@@ -970,9 +950,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains(message), "{err}");
@@ -987,9 +966,8 @@ mod tests {
         let mut method: ImplItemFn = parse_quote! {
             async fn probe(&self, #[zlink(rename = #name,)] file: u32) {}
         };
-        let mut interface = Some("org.example.probe".to_owned());
 
-        let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+        let method = MethodInfo::extract(&mut method).unwrap();
         assert_eq!(method.params[0].wire_name(), "fileIndex");
     }
 
@@ -1000,9 +978,8 @@ mod tests {
                 #attr
                 async fn probe(&self) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{attr}` must be rejected");
             };
             assert!(
@@ -1047,9 +1024,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains(message), "{err}");
@@ -1094,9 +1070,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+            let method = MethodInfo::extract(&mut method).unwrap();
             let (fds, wire_name) = method.fds_array_param().unwrap();
             assert_eq!(fds.name, "fds");
             assert_eq!(wire_name, name);
@@ -1129,9 +1104,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains(message), "{err}");
@@ -1143,9 +1117,8 @@ mod tests {
         let mut method: ImplItemFn = parse_quote! {
             async fn probe(&self, #[zlink(connection)] conn: &mut Connection<Sock>) {}
         };
-        let mut interface = Some("org.example.probe".to_owned());
 
-        let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+        let Err(err) = MethodInfo::extract(&mut method) else {
             panic!("`#[zlink(connection)]` must be rejected");
         };
         assert!(
@@ -1172,9 +1145,8 @@ mod tests {
                 #[zlink(#attrs)]
                 async fn probe(&self) -> Result<Reply, Error> { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{attrs}` must be rejected");
             };
 
@@ -1200,9 +1172,8 @@ mod tests {
                 #[zlink(upgrade)]
                 async fn probe(&self) #output { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{output}` must be rejected");
             };
 
@@ -1235,9 +1206,8 @@ mod tests {
                 #[zlink(upgrade)]
                 async fn probe(&self) -> #output { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+            let method = MethodInfo::extract(&mut method).unwrap();
 
             // Only the reply is described and serialized.
             assert!(method.is_upgrade);
@@ -1257,9 +1227,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #param) -> Result<Reply, Error> { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{src}` must be rejected: it reaches the IDL as `_foo`");
             };
 

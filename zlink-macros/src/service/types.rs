@@ -1,4 +1,4 @@
-//! Types used in the processing of the `interface` and `service` attribute macros.
+//! Types used in the processing of the `interface` attribute macro.
 
 use syn::{FnArg, Ident, LitStr, Pat, Token, Type, TypeReference};
 

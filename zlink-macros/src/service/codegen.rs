@@ -1,4 +1,4 @@
-//! Code generation for the `interface` and `service` attribute macros.
+//! Code generation for the `interface` attribute macro.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,11 +6,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, format_ident, quote};
 use syn::{Error, GenericParam, ItemImpl, Type};
 
-use super::{
-    attrs::{Mode, ServiceAttrs},
-    method::MethodInfo,
-    types::ParamInfo,
-};
+use super::{attrs::InterfaceAttrs, method::MethodInfo, types::ParamInfo};
 use crate::{
     naming,
     utils::{collect_fds, convert_type_lifetimes},
@@ -20,7 +16,6 @@ use crate::{
 struct HandleBodyContext<'a> {
     crate_path: &'a TokenStream,
     method_call_name: &'a Ident,
-    user_methods_name: &'a Ident,
     reply_params_name: &'a Ident,
     reply_error_name: &'a Ident,
     reply_stream_params_name: &'a Ident,
@@ -30,8 +25,6 @@ struct HandleBodyContext<'a> {
     reply_stream_name: &'a Ident,
     error_type_map: &'a HashMap<String, usize>,
     stream_item_type_map: &'a HashMap<String, usize>,
-    interfaces: &'a [String],
-    type_name: &'a str,
     /// Whether streaming methods require boxing (any uses `impl Trait`).
     needs_stream_boxing: bool,
 }
@@ -48,46 +41,30 @@ fn extract_type_name(ty: &Type) -> Option<String> {
     }
 }
 
-/// Collect all unique interfaces from methods.
-fn collect_interfaces(methods_info: &[MethodInfo]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut interfaces = Vec::new();
-    for method in methods_info {
-        if let Some(ref iface) = method.interface
-            && seen.insert(iface.clone())
-        {
-            interfaces.push(iface.clone());
-        }
-    }
-    interfaces
-}
-
-/// Generate the trait implementation: `Interface` for `#[interface]`, and `Service` for
-/// `#[service]`.
+/// Generate the implementation of the `Interface` trait, and the types that it uses.
 ///
 /// The service that an interface is part of is a struct that derives `Service`.
-pub(super) fn generate_trait_impls(
+pub(super) fn generate_trait_impl(
     item_impl: &ItemImpl,
     methods_info: &[MethodInfo],
-    service_attrs: &ServiceAttrs,
+    interface_attrs: &InterfaceAttrs,
     impl_comments: &[String],
 ) -> Result<TokenStream, Error> {
-    let crate_path = &service_attrs.crate_path;
+    let crate_path = &interface_attrs.crate_path;
     let self_ty = &item_impl.self_ty;
 
     // Extract the type name for generating auxiliary type names.
     // All generated types use `__` prefix to indicate they are internal implementation details.
-    let type_name = extract_type_name(self_ty).unwrap_or_else(|| "Service".to_string());
+    let type_name = extract_type_name(self_ty).unwrap_or_else(|| "Interface".to_string());
     let method_call_name = format_ident!("__{}MethodCall", type_name);
-    let user_methods_name = format_ident!("__{}UserMethods", type_name);
     let reply_params_name = format_ident!("__{}ReplyParams", type_name);
     let reply_error_name = format_ident!("__{}ReplyError", type_name);
     let reply_stream_params_name = format_ident!("__{}ReplyStreamParams", type_name);
     let reply_stream_error_name = format_ident!("__{}ReplyStreamError", type_name);
     let reply_stream_name = format_ident!("__{}ReplyStream", type_name);
-
-    // Collect interfaces for introspection.
-    let interfaces = collect_interfaces(methods_info);
+    // Type name case is preserved (not uppercased) so that types differing only in case
+    // (e.g. `FooBar` and `Foobar`) don't collide on the same generated constant.
+    let description_name = format_ident!("__{}_INTERFACE", type_name);
 
     // The state that the methods borrow from the service the interface is part of, if any: the `T`
     // of the first `&T` or `&mut T` state parameter. If other methods spell another type, the
@@ -96,40 +73,32 @@ pub(super) fn generate_trait_impls(
         .iter()
         .find_map(|m| m.state_param()?.state_reference())
         .map(|reference| &*reference.elem);
-    let has_service_impl = service_attrs.mode == Mode::Service;
 
-    // Generate the MethodCall enum (outer untagged wrapper + inner user methods).
+    // Generate the MethodCall enum.
     let method_call_enum = generate_method_call_enum(
         methods_info,
         &method_call_name,
-        &user_methods_name,
+        &interface_attrs.interface,
         crate_path,
-        has_service_impl,
     )?;
 
     // Generate the Reply enum for parameters.
-    let reply_params_enum = generate_reply_params_enum(
-        methods_info,
-        &method_call_name,
-        &reply_params_name,
-        crate_path,
-    )?;
+    let reply_params_enum =
+        generate_reply_params_enum(methods_info, &method_call_name, &reply_params_name)?;
 
     // Generate the combo ReplyError enum (always include varlink_service::Error).
     let (reply_error_enum, error_type_map) =
         generate_reply_error_enum(methods_info, &reply_error_name, crate_path);
 
     // Error type is always the reply error enum (includes varlink_service::Error).
-    // The lifetime 'ser is used in the Service trait definition.
+    // The lifetime 'ser is used in the Interface trait definition.
     let error_type: syn::Type = syn::parse_quote!(#reply_error_name<'ser>);
 
-    // Generate interface description constants.
-    let interface_descriptions = generate_interface_descriptions(
+    // Generate the constant of the interface description.
+    let interface_description = generate_interface_description(
         methods_info,
-        service_attrs,
-        &interfaces,
-        crate_path,
-        &type_name,
+        interface_attrs,
+        &description_name,
         impl_comments,
     )?;
 
@@ -155,7 +124,6 @@ pub(super) fn generate_trait_impls(
     let handle_body_ctx = HandleBodyContext {
         crate_path,
         method_call_name: &method_call_name,
-        user_methods_name: &user_methods_name,
         reply_params_name: &reply_params_name,
         reply_error_name: &reply_error_name,
         reply_stream_params_name: &reply_stream_params_name,
@@ -163,14 +131,12 @@ pub(super) fn generate_trait_impls(
         reply_stream_name: &reply_stream_name,
         error_type_map: &error_type_map,
         stream_item_type_map: &stream_item_type_map,
-        interfaces: &interfaces,
-        type_name: &type_name,
         needs_stream_boxing,
     };
-    let user_methods_match = generate_user_methods_match(methods_info, &handle_body_ctx);
+    let methods_match = generate_methods_match(methods_info, &handle_body_ctx);
 
     // Extract socket type parameter: use user-provided first type param, or default to __ZlinkSock.
-    let (socket_ty, generics, user_where_clause) = item_impl
+    let (socket_ty, mut generics, user_where_clause) = item_impl
         .generics
         .params
         .iter()
@@ -291,109 +257,22 @@ pub(super) fn generate_trait_impls(
         quote! { let _ = __zlink_peer_info; }
     };
 
-    let interface_impl = (service_attrs.mode == Mode::Interface).then(|| {
-        let const_name = format_ident!("__{}_INTERFACE_0", type_name);
-        // An interface that needs no state fits into a service with any state.
-        let (generics, state_ty) = match state_ty {
-            Some(state_ty) => (generics.clone(), quote! { #state_ty }),
-            None => {
-                let state_param = format_ident!("__ZlinkState");
-                let mut generics = generics.clone();
-                generics
-                    .params
-                    .push(GenericParam::Type(syn::TypeParam::from(
-                        state_param.clone(),
-                    )));
-                (generics, quote! { #state_param })
-            }
-        };
-
-        quote! {
-            impl #generics #crate_path::service::Interface<#socket_ty, #state_ty> for #self_ty
-            #where_clause
-            {
-                const DESCRIPTION: &'static #crate_path::idl::Interface<'static> = #const_name;
-
-                type MethodCall<'de> = #user_methods_name<'de>;
-                type ReplyParams<'ser> = #reply_params_name<'ser>
-                where
-                    Self: 'ser,
-                    #state_ty: 'ser;
-                type ReplyStream = #reply_stream_type;
-                type ReplyStreamParams = #reply_stream_params_type;
-                type ReplyStreamError = #reply_stream_error_ty;
-                type ReplyError<'ser> = #error_type
-                where
-                    Self: 'ser,
-                    #state_ty: 'ser;
-                type Upgrade = #upgrade_type;
-
-                #receives_fds
-
-                async fn handle<'__zlink_ser>(
-                    &'__zlink_ser mut self,
-                    __zlink_state: &'__zlink_ser mut #state_ty,
-                    __zlink_call: #crate_path::Call<&'__zlink_ser Self::MethodCall<'_>>,
-                    __zlink_peer_info: #crate_path::connection::PeerInfo<'_, #socket_ty>,
-                    #handle_fds_param
-                ) -> #crate_path::service::HandleResult<
-                    '__zlink_ser,
-                    Self::ReplyParams<'__zlink_ser>,
-                    Self::ReplyStream,
-                    Self::ReplyError<'__zlink_ser>,
-                    Self::Upgrade,
-                > {
-                    #peer_info_suppression
-                    let __user_method = *__zlink_call.method();
-                    #user_methods_match
-                }
-            }
+    // An interface that needs no state fits into a service with any state.
+    let state_ty = match state_ty {
+        Some(state_ty) => quote! { #state_ty },
+        None => {
+            let state_param = format_ident!("__ZlinkState");
+            generics
+                .params
+                .push(GenericParam::Type(syn::TypeParam::from(
+                    state_param.clone(),
+                )));
+            quote! { #state_param }
         }
-    });
-
-    let service_impl = has_service_impl.then(|| {
-        let varlink_service_match = generate_varlink_service_match(service_attrs, &handle_body_ctx);
-
-        quote! {
-            impl #generics #crate_path::Service<#socket_ty> for #self_ty
-            #where_clause
-            {
-                type MethodCall<'de> = #method_call_name<'de>;
-                type ReplyParams<'ser> = #reply_params_name<'ser> where Self: 'ser;
-                type ReplyStream = #reply_stream_type;
-                type ReplyStreamParams = #reply_stream_params_type;
-                type ReplyStreamError = #reply_stream_error_ty;
-                type ReplyError<'ser> = #error_type where Self: 'ser;
-                type Upgrade = #upgrade_type;
-
-                #receives_fds
-
-                async fn handle<'__zlink_ser>(
-                    &'__zlink_ser mut self,
-                    __zlink_call: &'__zlink_ser #crate_path::Call<Self::MethodCall<'_>>,
-                    __zlink_peer_info: #crate_path::connection::PeerInfo<'_, #socket_ty>,
-                    #handle_fds_param
-                ) -> #crate_path::service::HandleResult<
-                    '__zlink_ser,
-                    Self::ReplyParams<'__zlink_ser>,
-                    Self::ReplyStream,
-                    Self::ReplyError<'__zlink_ser>,
-                    Self::Upgrade,
-                > {
-                    #peer_info_suppression
-                    match __zlink_call.method() {
-                        #varlink_service_match
-                        #method_call_name::__UserMethods(__user_method) => {
-                            #user_methods_match
-                        }
-                    }
-                }
-            }
-        }
-    });
+    };
 
     Ok(quote! {
-        #interface_descriptions
+        #interface_description
 
         #method_call_enum
 
@@ -407,109 +286,97 @@ pub(super) fn generate_trait_impls(
 
         #reply_error_enum
 
-        #interface_impl
+        impl #generics #crate_path::service::Interface<#socket_ty, #state_ty> for #self_ty
+        #where_clause
+        {
+            const DESCRIPTION: &'static #crate_path::idl::Interface<'static> = #description_name;
 
-        #service_impl
+            type MethodCall<'de> = #method_call_name<'de>;
+            type ReplyParams<'ser> = #reply_params_name<'ser>
+            where
+                Self: 'ser,
+                #state_ty: 'ser;
+            type ReplyStream = #reply_stream_type;
+            type ReplyStreamParams = #reply_stream_params_type;
+            type ReplyStreamError = #reply_stream_error_ty;
+            type ReplyError<'ser> = #error_type
+            where
+                Self: 'ser,
+                #state_ty: 'ser;
+            type Upgrade = #upgrade_type;
+
+            #receives_fds
+
+            async fn handle<'__zlink_ser>(
+                &'__zlink_ser mut self,
+                __zlink_state: &'__zlink_ser mut #state_ty,
+                __zlink_call: #crate_path::Call<&'__zlink_ser Self::MethodCall<'_>>,
+                __zlink_peer_info: #crate_path::connection::PeerInfo<'_, #socket_ty>,
+                #handle_fds_param
+            ) -> #crate_path::service::HandleResult<
+                '__zlink_ser,
+                Self::ReplyParams<'__zlink_ser>,
+                Self::ReplyStream,
+                Self::ReplyError<'__zlink_ser>,
+                Self::Upgrade,
+            > {
+                #peer_info_suppression
+                let __method = *__zlink_call.method();
+                #methods_match
+            }
+        }
     })
 }
 
 /// Generate the MethodCall enum for deserializing incoming calls.
 ///
-/// This uses an untagged wrapper to combine varlink service methods with user methods.
-///
-/// The parameters of each user method are deserialized into a struct of their own, which the
-/// variant of the method wraps in `OptionalParams`. That lets a call leave out its `parameters`
-/// if the method has no required parameter, as callers with nothing to pass may do.
-///
-/// The wrapper is only generated with a `Service` impl, which is what it's for: as an `Interface`,
-/// the type gets the calls to its own methods only.
+/// The parameters of each method are deserialized into a struct of their own, which the variant of
+/// the method wraps in `OptionalParams`. That lets a call leave out its `parameters` if the method
+/// has no required parameter, as callers with nothing to pass may do.
 fn generate_method_call_enum(
     methods_info: &[MethodInfo],
     enum_name: &Ident,
-    user_methods_name: &Ident,
+    interface: &str,
     crate_path: &TokenStream,
-    with_wrapper: bool,
 ) -> Result<TokenStream, Error> {
     let (params_structs, variants): (Vec<TokenStream>, Vec<TokenStream>) = methods_info
         .iter()
-        .filter_map(|method| {
-            let full_path = method.full_method_path()?;
+        .map(|method| {
+            let full_path = format!("{interface}.{}", method.varlink_name);
             let variant_name = format_ident!("{}", method.varlink_name);
-            let params_name = method_params_name(user_methods_name, method);
+            let params_name = method_params_name(enum_name, method);
 
-            let params_struct = generate_params_struct(method, &params_name, with_wrapper);
+            let params_struct = generate_params_struct(method, &params_name);
             let variant = quote! {
                 #[serde(rename = #full_path)]
                 #variant_name(#[serde(borrow)] #crate_path::OptionalParams<#params_name<'__de>>)
             };
 
-            Some((params_struct, variant))
+            (params_struct, variant)
         })
         .unzip();
+    let unknown_variant = format_ident!("__{}Unknown", enum_name);
 
-    let unused_variant = format_ident!("__{}Unused", user_methods_name);
-    let unknown_variant = format_ident!("__{}Unknown", user_methods_name);
-
-    // Generate the inner user methods enum.
-    let user_methods_enum = if variants.is_empty() {
-        quote! {
-            #[allow(private_interfaces)]
-            #[derive(::core::fmt::Debug, ::serde::Deserialize)]
-            #[serde(tag = "method", content = "parameters")]
-            pub enum #user_methods_name<'__de> {
-                #unused_variant(::core::marker::PhantomData<&'__de ()>),
-            }
-        }
-    } else {
-        // Note: #[serde(other)] must be on the last variant.
-        quote! {
-            #[allow(private_interfaces)]
-            #[derive(::core::fmt::Debug, ::serde::Deserialize)]
-            #[serde(tag = "method", content = "parameters")]
-            pub enum #user_methods_name<'__de> {
-                #unused_variant(::core::marker::PhantomData<&'__de ()>),
-                #(#variants,)*
-                #[serde(other)]
-                #unknown_variant,
-            }
-        }
-    };
-
-    // Generate the outer untagged wrapper enum.
-    // VarlinkService is tried first (specific matches only), then UserMethods.
-    let outer_enum = with_wrapper.then(|| {
-        quote! {
-            #[allow(private_interfaces)]
-            #[derive(::core::fmt::Debug, ::serde::Deserialize)]
-            #[serde(untagged)]
-            pub enum #enum_name<'__de> {
-                #[serde(borrow)]
-                __VarlinkService(#crate_path::varlink_service::Method<'__de>),
-                __UserMethods(#user_methods_name<'__de>),
-            }
-        }
-    });
-
+    // Note: #[serde(other)] must be on the last variant.
     Ok(quote! {
         #(#params_structs)*
 
-        #user_methods_enum
-
-        #outer_enum
+        #[allow(private_interfaces)]
+        #[derive(::core::fmt::Debug, ::serde::Deserialize)]
+        #[serde(tag = "method", content = "parameters")]
+        pub enum #enum_name<'__de> {
+            #(#variants,)*
+            #[serde(other)]
+            #unknown_variant,
+        }
     })
 }
 
 /// Generate the struct that the parameters of a call to `method` are deserialized into.
 ///
 /// The struct refuses the parameters that the method doesn't have, which the server answers with
-/// an `InvalidParameter` error. Those of a `service` block's method, which takes some, ignore them
-/// instead: the method call type of such a service is an untagged enum, which loses the parameter
-/// that didn't fit, so the server would close the connection.
-fn generate_params_struct(
-    method: &MethodInfo,
-    struct_name: &Ident,
-    in_service_block: bool,
-) -> TokenStream {
+/// an `InvalidParameter` error.
+fn generate_params_struct(method: &MethodInfo, struct_name: &Ident) -> TokenStream {
     // Only include serialized params (exclude peer info params).
     let params: Vec<_> = method.serialized_params().collect();
     let marker = marker_name(&params);
@@ -531,18 +398,12 @@ fn generate_params_struct(
             #field_name: #converted_ty,
         }
     });
-    let deny_unknown_fields = if !in_service_block || params.is_empty() {
-        quote! { #[serde(deny_unknown_fields)] }
-    } else {
-        quote! {}
-    };
 
     // The parameters borrow from the input that the call is deserialized from. `serde` only infers
     // that for some types (e.g. `&str`), so state it for all others (e.g. `Vec<&str>`).
     quote! {
         #[derive(::core::fmt::Debug, ::serde::Deserialize)]
-        #deny_unknown_fields
-        #[serde(bound(deserialize = "'de: '__de"))]
+        #[serde(deny_unknown_fields, bound(deserialize = "'de: '__de"))]
         struct #struct_name<'__de> {
             #(#fields)*
             // The lifetime must be used even if no parameter does.
@@ -930,7 +791,6 @@ fn generate_reply_params_enum(
     methods_info: &[MethodInfo],
     method_call_name: &Ident,
     enum_name: &Ident,
-    crate_path: &TokenStream,
 ) -> Result<TokenStream, Error> {
     // Collect unique return types from methods.
     let mut variants: Vec<TokenStream> = Vec::new();
@@ -960,244 +820,207 @@ fn generate_reply_params_enum(
 
     let unused_variant = format_ident!("__{}Unused", enum_name);
 
-    // Always add varlink service reply variant for introspection.
-    let varlink_reply_variant = format_ident!("__{}VarlinkService", enum_name);
-
-    if variants.is_empty() {
-        return Ok(quote! {
-            #[allow(private_interfaces)]
-            #[derive(::core::fmt::Debug, ::serde::Serialize)]
-            #[serde(untagged)]
-            pub enum #enum_name<'__ser> {
-                #varlink_reply_variant(#crate_path::varlink_service::Reply<'__ser>),
-                #unused_variant(::core::marker::PhantomData<&'__ser ()>),
-            }
-        });
-    }
-
     Ok(quote! {
         #[allow(private_interfaces)]
         #[derive(::core::fmt::Debug, ::serde::Serialize)]
         #[serde(untagged)]
         pub enum #enum_name<'__ser> {
-            #varlink_reply_variant(#crate_path::varlink_service::Reply<'__ser>),
             #(#variants,)*
+            // The lifetime must be used even if no type does.
             #unused_variant(::core::marker::PhantomData<&'__ser ()>),
         }
     })
 }
 
-/// Generate interface description constants for each interface.
-fn generate_interface_descriptions(
+/// Generate the constant of the interface description, named `const_name`.
+fn generate_interface_description(
     methods_info: &[MethodInfo],
-    service_attrs: &ServiceAttrs,
-    interfaces: &[String],
-    crate_path: &TokenStream,
-    type_name: &str,
+    interface_attrs: &InterfaceAttrs,
+    const_name: &Ident,
     impl_comments: &[String],
 ) -> Result<TokenStream, Error> {
-    let mut descriptions: Vec<TokenStream> = Vec::new();
+    let InterfaceAttrs {
+        interface,
+        crate_path,
+        custom_types,
+    } = interface_attrs;
 
-    for (idx, interface) in interfaces.iter().enumerate() {
-        // Indexed, not name-derived: names can collide after case/punctuation folding.
-        // Type name case is preserved (not uppercased) so that types differing only in case
-        // (e.g. `FooBar` and `Foobar`) don't collide on the same generated constant.
-        let const_name = format_ident!("__{}_INTERFACE_{}", type_name, idx);
+    // Generate inner const method definitions.
+    // Each method needs its own const to avoid destructor issues.
+    let method_consts: Vec<TokenStream> = methods_info
+        .iter()
+        .enumerate()
+        .map(|(idx, method)| {
+            let method_const_name = format_ident!("__METHOD_{}", idx);
+            let method_name_expr =
+                crate::introspect::shared::type_name_expr(&method.varlink_name, crate_path);
 
-        // Collect methods for this interface.
-        let interface_methods: Vec<&MethodInfo> = methods_info
-            .iter()
-            .filter(|m| m.interface.as_ref() == Some(interface))
-            .collect();
-
-        // The `types = [...]` of a block of several interfaces doesn't say which of them the types
-        // belong to.
-        let block_types: &[Type] = if interfaces.len() == 1 {
-            &service_attrs.custom_types
-        } else {
-            &[]
-        };
-
-        // Generate inner const method definitions.
-        // Each method needs its own const to avoid destructor issues.
-        let method_consts: Vec<TokenStream> = interface_methods
-            .iter()
-            .enumerate()
-            .map(|(idx, method)| {
-                let method_const_name = format_ident!("__METHOD_{}", idx);
-                let method_name_expr =
-                    crate::introspect::shared::type_name_expr(&method.varlink_name, crate_path);
-
-                // Input parameters (excluding peer info params).
-                let in_params: Vec<TokenStream> = method
-                    .serialized_params()
-                    .map(|p| {
-                        let param_name_expr =
-                            crate::introspect::shared::field_name_expr(&p.wire_name(), crate_path);
-                        let ty = convert_type_lifetimes(&p.ty, "'static");
-                        quote! {
-                            &#crate_path::idl::Parameter::new(
-                                #param_name_expr,
-                                <#ty as #crate_path::introspect::Type>::TYPE,
-                                &[],
-                            )
-                        }
-                    })
-                    .collect();
-
-                // Generate a const for this method's in params slice.
-                let in_params_const = if in_params.is_empty() {
+            // Input parameters (excluding peer info params).
+            let in_params: Vec<TokenStream> = method
+                .serialized_params()
+                .map(|p| {
+                    let param_name_expr =
+                        crate::introspect::shared::field_name_expr(&p.wire_name(), crate_path);
+                    let ty = convert_type_lifetimes(&p.ty, "'static");
                     quote! {
-                        const __IN_PARAMS: &[&#crate_path::idl::Parameter<'static>] = &[];
-                    }
-                } else {
-                    quote! {
-                        const __IN_PARAMS: &[&#crate_path::idl::Parameter<'static>] =
-                            &[#(#in_params),*];
-                    }
-                };
-
-                // TODO: Varlink methods natively express flat named outputs, as in
-                // `-> (field: type, …)`, but Rust lacks anonymous named structs. Today, users must
-                // wrap their output in a named struct (e.g. `struct Reply { books: Vec<Book> }`),
-                // which the macro then "unwraps" by emitting the struct fields as the method's
-                // out-params. This causes wrapper structs to appear redundantly as top-level type
-                // definitions in the IDL. A future enhancement could let users write
-                // `-> (field: type)` directly in the method attribute to sidestep the
-                // wrapper-struct requirement.
-                let out_params_const = method
-                    .reply_type()
-                    .map(|ty| {
-                        // The method's lifetimes aren't in scope in the constant.
-                        let ty = convert_type_lifetimes(ty, "'static");
-                        quote! {
-                            const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] =
-                                #crate_path::introspect::reply_params(
-                                    <#ty as #crate_path::introspect::Type>::TYPE,
-                                );
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        quote! {
-                            const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] = &[];
-                        }
-                    });
-
-                // Like systemd, mark the flags that the method supports or requires in comments
-                // right before it, since the IDL can't express them. Tools rely on these.
-                let mut comments = method.comments.clone();
-                if method.is_streaming {
-                    // The method gets the call's `more` flag, so it can send a single reply.
-                    comments.push("[Supports 'more' flag]".to_owned());
-                }
-                if method.is_upgrade {
-                    // Calls without the `upgrade` flag get `ExpectedUpgrade`.
-                    comments.push("[Requires 'upgrade' flag]".to_owned());
-                }
-                let comment_objects =
-                    crate::introspect::shared::generate_comment_objects(&comments, crate_path);
-
-                Ok(quote! {
-                    const #method_const_name: &#crate_path::idl::Method<'static> = &{
-                        #in_params_const
-                        #out_params_const
-                        #crate_path::idl::Method::new(
-                            #method_name_expr,
-                            __IN_PARAMS,
-                            __OUT_PARAMS,
-                            &[#(#comment_objects),*],
+                        &#crate_path::idl::Parameter::new(
+                            #param_name_expr,
+                            <#ty as #crate_path::introspect::Type>::TYPE,
+                            &[],
                         )
-                    };
+                    }
                 })
-            })
-            .collect::<Result<_, Error>>()?;
+                .collect();
 
-        // Generate the list of method references.
-        let method_refs: Vec<TokenStream> = (0..interface_methods.len())
-            .map(|idx| {
-                let method_const_name = format_ident!("__METHOD_{}", idx);
-                quote! { #method_const_name }
-            })
-            .collect();
-
-        let listed_types = block_types
-            .iter()
-            .chain(interface_methods.iter().flat_map(|m| &m.custom_types))
-            .map(|ty| {
-                let ty = convert_type_lifetimes(ty, "'static");
-                quote! { <#ty as #crate_path::introspect::CustomType>::CUSTOM_TYPE }
-            });
-        let used_types = interface_methods
-            .iter()
-            .flat_map(|m| m.serialized_params().map(|p| &p.ty).chain(m.reply_type()))
-            .map(|ty| {
-                let ty = convert_type_lifetimes(ty, "'static");
-                quote! { <#ty as #crate_path::introspect::Type>::TYPE }
-            });
-
-        // Collect the errors of each error type for this interface, including those raised by
-        // streaming method items. Deduplicate the types using string representation.
-        let mut seen_error_types = HashSet::new();
-        let error_variants: Vec<TokenStream> = methods_info
-            .iter()
-            .filter(|m| m.interface.as_ref() == Some(interface))
-            .flat_map(|m| {
-                m.error_type
-                    .as_ref()
-                    .into_iter()
-                    .chain(m.stream_error_type.as_ref())
-            })
-            .filter(|err_ty| {
-                let type_str = err_ty.to_token_stream().to_string();
-                seen_error_types.insert(type_str)
-            })
-            .map(|err_ty| {
-                let err_ty = convert_type_lifetimes(err_ty, "'static");
-                quote! { #crate_path::introspect::errors_of::<#err_ty>(#interface) }
-            })
-            .collect();
-
-        let interface_comment_objects =
-            crate::introspect::shared::generate_comment_objects(impl_comments, crate_path);
-
-        descriptions.push(quote! {
-            #[doc(hidden)]
-            #[allow(non_upper_case_globals)]
-            const #const_name: &#crate_path::idl::Interface<'static> = &{
-                #(#method_consts)*
-                const __ERROR_TYPES: &[&[&#crate_path::idl::Error<'static>]] =
-                    &[#(#error_variants),*];
-                const __ERRORS: &[&#crate_path::idl::Error<'static>] = {
-                    const __MERGED: (
-                        [&#crate_path::idl::Error<'static>; 0 #(+ #error_variants.len())*],
-                        usize,
-                    ) = #crate_path::introspect::merge_errors(__ERROR_TYPES);
-                    __MERGED.0.split_at(__MERGED.1).0
-                };
-                const __METHODS: &[&#crate_path::idl::Method<'static>] = &[#(#method_refs),*];
-                const __TYPES: #crate_path::introspect::InterfaceTypes =
-                    #crate_path::introspect::InterfaceTypes::new(
-                        &[#(#listed_types),*],
-                        &[#(#used_types),*],
-                        // Not the merged ones, as errors that are the same can still use different
-                        // types of one name.
-                        __ERROR_TYPES,
-                    );
-                const _: () = #crate_path::introspect::assert::assert_names_unique(
-                    &__TYPES, __METHODS, __ERRORS,
-                );
-                #crate_path::idl::Interface::new(
-                    #crate_path::names::InterfaceName::from_static_str_unchecked(#interface),
-                    __METHODS,
-                    &__TYPES.definitions::<{ __TYPES.num_types() }>(),
-                    __ERRORS,
-                    &[#(#interface_comment_objects),*],
-                )
+            // Generate a const for this method's in params slice.
+            let in_params_const = if in_params.is_empty() {
+                quote! {
+                    const __IN_PARAMS: &[&#crate_path::idl::Parameter<'static>] = &[];
+                }
+            } else {
+                quote! {
+                    const __IN_PARAMS: &[&#crate_path::idl::Parameter<'static>] =
+                        &[#(#in_params),*];
+                }
             };
-        });
-    }
 
-    Ok(quote! { #(#descriptions)* })
+            // TODO: Varlink methods natively express flat named outputs, as in
+            // `-> (field: type, …)`, but Rust lacks anonymous named structs. Today, users must
+            // wrap their output in a named struct (e.g. `struct Reply { books: Vec<Book> }`),
+            // which the macro then "unwraps" by emitting the struct fields as the method's
+            // out-params. This causes wrapper structs to appear redundantly as top-level type
+            // definitions in the IDL. A future enhancement could let users write
+            // `-> (field: type)` directly in the method attribute to sidestep the
+            // wrapper-struct requirement.
+            let out_params_const = method
+                .reply_type()
+                .map(|ty| {
+                    // The method's lifetimes aren't in scope in the constant.
+                    let ty = convert_type_lifetimes(ty, "'static");
+                    quote! {
+                        const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] =
+                            #crate_path::introspect::reply_params(
+                                <#ty as #crate_path::introspect::Type>::TYPE,
+                            );
+                    }
+                })
+                .unwrap_or_else(|| {
+                    quote! {
+                        const __OUT_PARAMS: &[&#crate_path::idl::Parameter<'static>] = &[];
+                    }
+                });
+
+            // Like systemd, mark the flags that the method supports or requires in comments
+            // right before it, since the IDL can't express them. Tools rely on these.
+            let mut comments = method.comments.clone();
+            if method.is_streaming {
+                // The method gets the call's `more` flag, so it can send a single reply.
+                comments.push("[Supports 'more' flag]".to_owned());
+            }
+            if method.is_upgrade {
+                // Calls without the `upgrade` flag get `ExpectedUpgrade`.
+                comments.push("[Requires 'upgrade' flag]".to_owned());
+            }
+            let comment_objects =
+                crate::introspect::shared::generate_comment_objects(&comments, crate_path);
+
+            Ok(quote! {
+                const #method_const_name: &#crate_path::idl::Method<'static> = &{
+                    #in_params_const
+                    #out_params_const
+                    #crate_path::idl::Method::new(
+                        #method_name_expr,
+                        __IN_PARAMS,
+                        __OUT_PARAMS,
+                        &[#(#comment_objects),*],
+                    )
+                };
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+
+    // Generate the list of method references.
+    let method_refs: Vec<TokenStream> = (0..methods_info.len())
+        .map(|idx| {
+            let method_const_name = format_ident!("__METHOD_{}", idx);
+            quote! { #method_const_name }
+        })
+        .collect();
+
+    let listed_types = custom_types
+        .iter()
+        .chain(methods_info.iter().flat_map(|m| &m.custom_types))
+        .map(|ty| {
+            let ty = convert_type_lifetimes(ty, "'static");
+            quote! { <#ty as #crate_path::introspect::CustomType>::CUSTOM_TYPE }
+        });
+    let used_types = methods_info
+        .iter()
+        .flat_map(|m| m.serialized_params().map(|p| &p.ty).chain(m.reply_type()))
+        .map(|ty| {
+            let ty = convert_type_lifetimes(ty, "'static");
+            quote! { <#ty as #crate_path::introspect::Type>::TYPE }
+        });
+
+    // Collect the errors of each error type, including those raised by streaming method items.
+    // Deduplicate the types using string representation.
+    let mut seen_error_types = HashSet::new();
+    let error_variants: Vec<TokenStream> = methods_info
+        .iter()
+        .flat_map(|m| {
+            m.error_type
+                .as_ref()
+                .into_iter()
+                .chain(m.stream_error_type.as_ref())
+        })
+        .filter(|err_ty| {
+            let type_str = err_ty.to_token_stream().to_string();
+            seen_error_types.insert(type_str)
+        })
+        .map(|err_ty| {
+            let err_ty = convert_type_lifetimes(err_ty, "'static");
+            quote! { #crate_path::introspect::errors_of::<#err_ty>(#interface) }
+        })
+        .collect();
+
+    let interface_comment_objects =
+        crate::introspect::shared::generate_comment_objects(impl_comments, crate_path);
+
+    Ok(quote! {
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        const #const_name: &#crate_path::idl::Interface<'static> = &{
+            #(#method_consts)*
+            const __ERROR_TYPES: &[&[&#crate_path::idl::Error<'static>]] =
+                &[#(#error_variants),*];
+            const __ERRORS: &[&#crate_path::idl::Error<'static>] = {
+                const __MERGED: (
+                    [&#crate_path::idl::Error<'static>; 0 #(+ #error_variants.len())*],
+                    usize,
+                ) = #crate_path::introspect::merge_errors(__ERROR_TYPES);
+                __MERGED.0.split_at(__MERGED.1).0
+            };
+            const __METHODS: &[&#crate_path::idl::Method<'static>] = &[#(#method_refs),*];
+            const __TYPES: #crate_path::introspect::InterfaceTypes =
+                #crate_path::introspect::InterfaceTypes::new(
+                    &[#(#listed_types),*],
+                    &[#(#used_types),*],
+                    // Not the merged ones, as errors that are the same can still use different
+                    // types of one name.
+                    __ERROR_TYPES,
+                );
+            const _: () = #crate_path::introspect::assert::assert_names_unique(
+                &__TYPES, __METHODS, __ERRORS,
+            );
+            #crate_path::idl::Interface::new(
+                #crate_path::names::InterfaceName::from_static_str_unchecked(#interface),
+                __METHODS,
+                &__TYPES.definitions::<{ __TYPES.num_types() }>(),
+                __ERRORS,
+                &[#(#interface_comment_objects),*],
+            )
+        };
+    })
 }
 
 /// Wrap a `MethodReply` expression into a `HandleResult` with no file descriptors.
@@ -1240,20 +1063,16 @@ fn wrap_handle_result_with_fds(inner: TokenStream, _fds_expr: TokenStream) -> To
     inner
 }
 
-/// Generate the `match` over the user methods that calls the method represented by `__user_method`.
+/// Generate the `match` over the methods that calls the method represented by `__method`.
 ///
-/// It's the body of a `handle` method, in whose scope `__user_method` is a reference to the user
-/// methods enum, and `__zlink_call` the call, `__zlink_peer_info` what is known of the peer,
-/// `__zlink_fds` the file descriptors that came with the call and, in `Interface::handle`,
-/// `__zlink_state` the state that the interfaces of the service share.
-fn generate_user_methods_match(
-    methods_info: &[MethodInfo],
-    ctx: &HandleBodyContext<'_>,
-) -> TokenStream {
+/// It's the body of `Interface::handle`, in whose scope `__method` is a reference to the method
+/// call enum, `__zlink_call` the call, `__zlink_peer_info` what is known of the peer,
+/// `__zlink_fds` the file descriptors that came with the call and `__zlink_state` the state that
+/// the interfaces of the service share.
+fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'_>) -> TokenStream {
     let HandleBodyContext {
         crate_path,
         method_call_name,
-        user_methods_name,
         reply_params_name,
         reply_error_name,
         reply_stream_params_name,
@@ -1262,10 +1081,9 @@ fn generate_user_methods_match(
         error_type_map,
         stream_item_type_map,
         needs_stream_boxing,
-        ..
     } = ctx;
 
-    let mut user_match_arms: Vec<TokenStream> = Vec::new();
+    let mut match_arms: Vec<TokenStream> = Vec::new();
     let return_types = methods_info.iter().filter_map(|m| m.return_type.as_ref());
     let type_to_variant = build_type_variant_map(return_types);
     let varlink_error_variant = format_ident!("__{}VarlinkService", reply_error_name);
@@ -1279,10 +1097,6 @@ fn generate_user_methods_match(
     );
 
     for method in methods_info {
-        let Some(_full_path) = method.full_method_path() else {
-            continue;
-        };
-
         let enum_variant_name = format_ident!("{}", method.varlink_name);
         let method_name = &method.name;
 
@@ -1290,10 +1104,10 @@ fn generate_user_methods_match(
         let serialized_params: Vec<_> = method.serialized_params().collect();
 
         // Build the pattern for the match arm.
-        let params_name = method_params_name(user_methods_name, method);
+        let params_name = method_params_name(method_call_name, method);
         let param_names: Vec<_> = serialized_params.iter().map(|p| &p.name).collect();
         let pattern = quote! {
-            #user_methods_name::#enum_variant_name(
+            #method_call_name::#enum_variant_name(
                 #crate_path::OptionalParams(#params_name { #(#param_names,)* .. })
             )
         };
@@ -1680,7 +1494,7 @@ fn generate_user_methods_match(
         } else {
             (quote! { __zlink_call.upgrade() }, &refuse_upgrade)
         };
-        user_match_arms.push(quote! {
+        match_arms.push(quote! {
             #pattern => {
                 if #refused {
                     #refusal
@@ -1691,20 +1505,8 @@ fn generate_user_methods_match(
         });
     }
 
-    let unused_variant = format_ident!("__{}Unused", user_methods_name);
-    let unknown_variant = format_ident!("__{}Unknown", user_methods_name);
-
-    // Add the unused variant arm first (to match enum order).
-    user_match_arms.insert(
-        0,
-        quote! {
-            #user_methods_name::#unused_variant(_) => {
-                unreachable!("unused variant should never be matched")
-            }
-        },
-    );
-
     // Add a catch-all arm for unknown methods (returns MethodNotFound error).
+    let unknown_variant = format_ident!("__{}Unknown", method_call_name);
     let unknown_method_reply = wrap_handle_result_no_fds(quote! {
         #crate_path::service::MethodReply::Error(
             #reply_error_name::#varlink_error_variant(
@@ -1714,15 +1516,15 @@ fn generate_user_methods_match(
             )
         )
     });
-    user_match_arms.push(quote! {
-        #user_methods_name::#unknown_variant => {
+    match_arms.push(quote! {
+        #method_call_name::#unknown_variant => {
             #unknown_method_reply
         }
     });
 
     quote! {
-        match __user_method {
-            #(#user_match_arms)*
+        match __method {
+            #(#match_arms)*
         }
     }
 }
@@ -1760,152 +1562,6 @@ fn inlined_binding(param: &ParamInfo, value: TokenStream) -> TokenStream {
     let ty = convert_type_lifetimes(&param.ty, "'_");
 
     quote! { let #mutability #name: #ty = #value; }
-}
-
-/// Generate the arms of the `match` in `Service::handle` that handle the calls to the
-/// `org.varlink.service` interface.
-fn generate_varlink_service_match(
-    service_attrs: &ServiceAttrs,
-    ctx: &HandleBodyContext<'_>,
-) -> TokenStream {
-    let HandleBodyContext {
-        crate_path,
-        method_call_name,
-        reply_params_name,
-        reply_error_name,
-        interfaces,
-        type_name,
-        ..
-    } = ctx;
-
-    let varlink_error_variant = format_ident!("__{}VarlinkService", reply_error_name);
-    let varlink_reply_variant = format_ident!("__{}VarlinkService", reply_params_name);
-    let refuse_upgrade = refuse_upgrade(ctx);
-
-    // Generate interface description match arms for GetInterfaceDescription.
-    let interface_match_arms: Vec<TokenStream> = interfaces
-        .iter()
-        .enumerate()
-        .map(|(idx, interface)| {
-            let const_name = format_ident!("__{}_INTERFACE_{}", type_name, idx);
-            let desc_reply = wrap_handle_result_no_fds(quote! {
-                #crate_path::service::MethodReply::Single(Some(
-                    #reply_params_name::#varlink_reply_variant(
-                        #crate_path::varlink_service::Reply::InterfaceDescription(desc)
-                    )
-                ))
-            });
-            quote! {
-                #interface => {
-                    let desc =
-                        #crate_path::varlink_service::InterfaceDescription::from(#const_name);
-                    #desc_reply
-                }
-            }
-        })
-        .collect();
-
-    // Build the interfaces list for GetInfo. The interface names were validated when the
-    // attributes were parsed, so the generated code builds them without checking them again.
-    let interfaces_list: Vec<TokenStream> = interfaces
-        .iter()
-        .map(|iface| {
-            quote! { #crate_path::names::InterfaceName::from_static_str_unchecked(#iface) }
-        })
-        .collect();
-
-    // Service metadata.
-    let vendor = service_attrs
-        .vendor
-        .as_ref()
-        .map(|v| quote! { #v })
-        .unwrap_or_else(|| quote! { "" });
-    let product = service_attrs
-        .product
-        .as_ref()
-        .map(|v| quote! { #v })
-        .unwrap_or_else(|| quote! { "" });
-    let version = service_attrs
-        .version
-        .as_ref()
-        .map(|v| quote! { #v })
-        .unwrap_or_else(|| quote! { "" });
-    let url = service_attrs
-        .url
-        .as_ref()
-        .map(|v| quote! { #v })
-        .unwrap_or_else(|| quote! { "" });
-
-    // Generate the varlink service methods match.
-    let get_info_reply = wrap_handle_result_no_fds(quote! {
-        #crate_path::service::MethodReply::Single(Some(
-            #reply_params_name::#varlink_reply_variant(
-                #crate_path::varlink_service::Reply::Info(info)
-            )
-        ))
-    });
-    let varlink_desc_reply = wrap_handle_result_no_fds(quote! {
-        #crate_path::service::MethodReply::Single(Some(
-            #reply_params_name::#varlink_reply_variant(
-                #crate_path::varlink_service::Reply::InterfaceDescription(desc)
-            )
-        ))
-    });
-    let interface_not_found_reply = wrap_handle_result_no_fds(quote! {
-        #crate_path::service::MethodReply::Error(
-            #reply_error_name::#varlink_error_variant(
-                #crate_path::varlink_service::Error::InterfaceNotFound {
-                    interface: ::std::borrow::Cow::Borrowed(interface.as_str()),
-                }
-            )
-        )
-    });
-    // `Info::new` converts the interface names it is given. They are `InterfaceName`s already, so
-    // the conversion can't fail, which makes the `Result` pattern in the `GetInfo` arm irrefutable.
-    quote! {
-        #method_call_name::__VarlinkService(_) if __zlink_call.upgrade() => {
-            #refuse_upgrade
-        }
-        #method_call_name::__VarlinkService(__varlink_method) => {
-            match __varlink_method {
-                #crate_path::varlink_service::Method::GetInfo => {
-                    let ::core::result::Result::Ok(info) =
-                        #crate_path::varlink_service::Info::new(
-                            #vendor,
-                            #product,
-                            #version,
-                            #url,
-                            [
-                                #(#interfaces_list,)*
-                                #crate_path::names::InterfaceName::from_static_str_unchecked(
-                                    #crate_path::varlink_service::INTERFACE_NAME.as_str(),
-                                ),
-                            ],
-                        );
-                    #get_info_reply
-                }
-                #crate_path::varlink_service::Method::GetInterfaceDescription { interface } => {
-                    // Patterns can't call functions, so the name goes through a constant.
-                    const __ZLINK_VARLINK_SERVICE_INTERFACE: &str =
-                        #crate_path::varlink_service::INTERFACE_NAME.as_str();
-
-                    match interface.as_str() {
-                        #(#interface_match_arms)*
-                        __ZLINK_VARLINK_SERVICE_INTERFACE => {
-                            let desc =
-                                #crate_path::varlink_service::InterfaceDescription::from(
-                                    #crate_path::varlink_service::DESCRIPTION
-                                );
-                            #varlink_desc_reply
-                        }
-                        _ => {
-                            #interface_not_found_reply
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// The reply refusing a call to a method that doesn't support upgrades, which asks for one.
@@ -1948,6 +1604,6 @@ fn state_arg(reference: &syn::TypeReference) -> TokenStream {
 }
 
 /// The name of the struct that the parameters of a call to `method` are deserialized into.
-fn method_params_name(user_methods_name: &Ident, method: &MethodInfo) -> Ident {
-    format_ident!("{}{}Params", user_methods_name, method.varlink_name)
+fn method_params_name(method_call_name: &Ident, method: &MethodInfo) -> Ident {
+    format_ident!("{}{}Params", method_call_name, method.varlink_name)
 }
