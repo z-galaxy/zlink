@@ -1,6 +1,6 @@
 [package]
 name = "zlink-idl"
-version = "0.10.0"
+version = "0.11.0"
 description = "Varlink IDL types and parser"
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,7 @@ winnow = { version = "1.0", default-features = false, features = [
     "alloc",
     "ascii",
 ], optional = true }
-zlink-names = { path = "../zlink-names", version = "=0.10.0" }
+zlink-names = { path = "../zlink-names", version = "=0.11.0" }
 
 [package.metadata.docs.rs]
 all-features = true

@@ -1,6 +1,6 @@
 [package]
 name = "zlink-codegen"
-version = "0.11.0"
+version = "0.12.0"
 description = "Utility to generate zlink code from varlink IDL files"
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,7 @@ name = "zlink-codegen"
 path = "src/main.rs"
 
 [dependencies]
-zlink = { path = "../zlink", version = "0.10.1", features = [
+zlink = { path = "../zlink", version = "0.11.0", features = [
     "idl",
     "idl-parse",
 ] }

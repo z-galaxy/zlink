@@ -2104,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "zlink"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "clap",
  "colored",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-codegen"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "clap",
  "doc-comment",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-core"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "base64",
  "bytes",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-idl"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "winnow",
  "zlink-names",
@@ -2185,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-macros"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "futures-util",
  "proc-macro2",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-names"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-smol"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "async-broadcast",
  "async-io",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-tokio"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "futures-util",
  "pin-project-lite",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-zruntime"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "futures-core",
  "futures-util",
