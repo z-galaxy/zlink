@@ -86,7 +86,6 @@ impl TryFrom<StdUnixStream> for Stream {
     type Error = crate::Error;
 
     fn try_from(stream: StdUnixStream) -> Result<Self> {
-        stream.set_nonblocking(true)?;
         Async::new(stream)?.try_into()
     }
 }

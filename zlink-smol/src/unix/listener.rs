@@ -33,7 +33,6 @@ where
 {
     let path = path.as_ref();
     let std_listener = StdUnixListener::bind(path)?;
-    std_listener.set_nonblocking(true)?;
 
     Ok(Listener::new(
         Async::new(std_listener)?,
@@ -112,7 +111,6 @@ impl TryFrom<OwnedFd> for Listener {
 
     fn try_from(fd: OwnedFd) -> Result<Self> {
         let std_listener = StdUnixListener::from(fd);
-        std_listener.set_nonblocking(true)?;
 
         Ok(Listener::new(
             Async::new(std_listener)?,
