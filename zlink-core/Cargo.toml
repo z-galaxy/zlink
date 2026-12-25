@@ -35,6 +35,7 @@ serde_json = { version = "1.0.139", default-features = false, features = [
 ] }
 itoa = { version = "1.0", default-features = false }
 ryu = { version = "1.0", default-features = false }
+zmij = { version = "1.0", default-features = false }
 zcheapstr = { version = "1.4.0", default-features = false, features = ["serde"] }
 futures-util = { version = "0.3.31", default-features = false, features = [
     "async-await",
