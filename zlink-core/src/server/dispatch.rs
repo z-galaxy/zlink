@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 use serde::{
     Deserialize,
     de::{
-        self, DeserializeSeed, IntoDeserializer, MapAccess,
+        self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor,
         value::{MapAccessDeserializer, MapDeserializer},
     },
 };
@@ -108,11 +108,8 @@ where
     /// Skip what's left of the call, whose method no interface has, and give the name of that
     /// method.
     pub fn skip(self) -> Result<CheapStr<'de>, A::Error> {
-        if let Rest::Map(mut rest) = self.rest {
-            while rest
-                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
-                .is_some()
-            {}
+        if let Rest::Map(rest) = self.rest {
+            de::IgnoredAny.visit_map(rest)?;
         }
 
         Ok(self.method)
