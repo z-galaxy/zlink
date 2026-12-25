@@ -29,6 +29,7 @@ struct HandleBodyContext<'a> {
     reply_stream_name: &'a Ident,
     error_type_map: &'a HashMap<String, usize>,
     stream_item_type_map: &'a HashMap<String, usize>,
+    stream_error_type_map: &'a HashMap<String, usize>,
     /// Whether streaming methods require boxing (any uses `impl Trait`).
     needs_stream_boxing: bool,
 }
@@ -136,6 +137,7 @@ pub(super) fn generate_trait_impl(
         reply_stream_name: &reply_stream_name,
         error_type_map: &error_type_map,
         stream_item_type_map: &stream_item_type_map,
+        stream_error_type_map: &stream_error_type_map,
         needs_stream_boxing,
     };
     let methods_match = generate_methods_match(methods_info, &handle_body_ctx);
@@ -216,6 +218,7 @@ pub(super) fn generate_trait_impl(
                 &reply_stream_params_name,
                 &reply_stream_error_ty,
                 &stream_item_type_map,
+                &stream_error_type_map,
                 crate_path,
             );
             (
@@ -433,9 +436,9 @@ fn marker_name(params: &[&ParamInfo]) -> Ident {
     format_ident!("{}", name)
 }
 
-/// Generate the combo ReplyError enum and From impls for each error type.
+/// Generate the combo ReplyError enum.
 /// Always includes varlink_service::Error for introspection support.
-/// Returns the enum definition, From impls, and the error type map.
+/// Returns the enum definition and the error type map.
 fn generate_reply_error_enum(
     methods_info: &[MethodInfo],
     enum_name: &Ident,
@@ -449,7 +452,6 @@ fn generate_reply_error_enum(
     type_variant_pairs.sort_by_key(|(_, idx)| *idx);
 
     let mut variants: Vec<TokenStream> = Vec::new();
-    let mut from_impls: Vec<TokenStream> = Vec::new();
 
     for (type_str, idx) in type_variant_pairs {
         // Find the actual error type from methods.
@@ -462,14 +464,6 @@ fn generate_reply_error_enum(
                 let converted = convert_type_lifetimes(error_type, "'__ser");
                 variants.push(quote! {
                     #variant_name(#converted)
-                });
-
-                from_impls.push(quote! {
-                    impl<'__ser> ::core::convert::From<#converted> for #enum_name<'__ser> {
-                        fn from(e: #converted) -> Self {
-                            #enum_name::#variant_name(e)
-                        }
-                    }
                 });
                 break;
             }
@@ -487,16 +481,6 @@ fn generate_reply_error_enum(
             #varlink_error_variant(#crate_path::varlink_service::Error<'__ser>),
             #(#variants,)*
         }
-
-        impl<'__ser> ::core::convert::From<#crate_path::varlink_service::Error<'__ser>>
-            for #enum_name<'__ser>
-        {
-            fn from(e: #crate_path::varlink_service::Error<'__ser>) -> Self {
-                #enum_name::#varlink_error_variant(e)
-            }
-        }
-
-        #(#from_impls)*
     };
 
     (enum_def, error_type_map)
@@ -523,7 +507,6 @@ fn generate_reply_stream_error_enum(
     type_variant_pairs.sort_by_key(|(_, idx)| *idx);
 
     let mut variants: Vec<TokenStream> = Vec::new();
-    let mut from_impls: Vec<TokenStream> = Vec::new();
 
     for (type_str, idx) in type_variant_pairs {
         for method in methods_info {
@@ -534,14 +517,6 @@ fn generate_reply_stream_error_enum(
                 let variant_name = format_ident!("__{}Variant{}", enum_name, idx);
                 variants.push(quote! {
                     #variant_name(#err_type)
-                });
-
-                from_impls.push(quote! {
-                    impl ::core::convert::From<#err_type> for #enum_name {
-                        fn from(e: #err_type) -> Self {
-                            #enum_name::#variant_name(e)
-                        }
-                    }
                 });
                 break;
             }
@@ -555,8 +530,6 @@ fn generate_reply_stream_error_enum(
         pub enum #enum_name {
             #(#variants,)*
         }
-
-        #(#from_impls)*
     };
 
     (enum_def, type_map)
@@ -626,10 +599,11 @@ fn generate_reply_stream_params_enum(
 ///
 /// Used by both the boxed (`impl Trait`) and concrete-type stream wrappers.
 fn build_stream_map_body(
-    has_err: bool,
+    stream: &StreamInfo,
     params_variant: &Ident,
     reply_stream_params_name: &Ident,
     reply_stream_error_ty: &TokenStream,
+    stream_error_type_map: &HashMap<String, usize>,
     crate_path: &TokenStream,
 ) -> TokenStream {
     let result_ty = quote! {
@@ -641,12 +615,20 @@ fn build_stream_map_body(
     let wrap_ok = quote! {
         #result_ty::Ok(__rep.map(|__p| #reply_stream_params_name::#params_variant(__p)))
     };
-    if has_err {
+    if let Some(ty) = &stream.error_type {
+        let variant_idx = stream_error_type_map[&ty.to_token_stream().to_string()];
+        // The type is the `ReplyStreamError` enum, as the stream yields errors.
+        let error_variant = format_ident!(
+            "__{}Variant{}",
+            reply_stream_error_ty.to_string(),
+            variant_idx
+        );
+
         quote! {
             match __r {
                 ::core::result::Result::Ok(__rep) => { #wrap_ok }
                 ::core::result::Result::Err(__err) => {
-                    #result_ty::Err(::core::convert::Into::into(__err))
+                    #result_ty::Err(#reply_stream_error_ty::#error_variant(__err))
                 }
             }
         }
@@ -702,6 +684,7 @@ fn generate_reply_stream_enum(
     reply_stream_params_name: &Ident,
     reply_stream_error_ty: &TokenStream,
     stream_item_type_map: &HashMap<String, usize>,
+    stream_error_type_map: &HashMap<String, usize>,
     crate_path: &TokenStream,
 ) -> TokenStream {
     let projection_name = format_ident!("{}Proj", enum_name);
@@ -730,7 +713,7 @@ fn generate_reply_stream_enum(
 
     // Generate poll_next match arms. The user method's stream might yield:
     //   * `Reply<T>`                                       — wrap in `Ok(...)`
-    //   * `Result<Reply<T>, E>`                             — convert error via `Into`
+    //   * `Result<Reply<T>, E>`                             — wrap the error in its variant
     //   * `(Reply<T>, FDs)`                 (return_fds)    — wrap in `Ok(...)` (with FDs)
     //   * `(Result<Reply<T>, E>, FDs)`      (return_fds + error)
     //
@@ -745,10 +728,11 @@ fn generate_reply_stream_enum(
             let params_variant =
                 format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
             let map_body = build_stream_map_body(
-                stream.error_type.is_some(),
+                stream,
                 &params_variant,
                 reply_stream_params_name,
                 reply_stream_error_ty,
+                stream_error_type_map,
                 crate_path,
             );
             let item_map = build_stream_item_map_closure(&map_body, method.return_fds, crate_path);
@@ -1247,6 +1231,7 @@ fn generate_reply_stream(
         reply_stream_error_ty,
         reply_stream_name,
         stream_item_type_map,
+        stream_error_type_map,
         needs_stream_boxing,
         ..
     } = ctx;
@@ -1260,10 +1245,11 @@ fn generate_reply_stream(
     let variant_idx = stream_item_type_map[&stream.item_type.to_token_stream().to_string()];
     let variant = format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
     let map_body = build_stream_map_body(
-        stream.error_type.is_some(),
+        stream,
         &variant,
         reply_stream_params_name,
         reply_stream_error_ty,
+        stream_error_type_map,
         crate_path,
     );
     let item_map = build_stream_item_map_closure(&map_body, method.return_fds, crate_path);

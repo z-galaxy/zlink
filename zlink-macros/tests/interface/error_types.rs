@@ -51,6 +51,14 @@ fn description_lists_errors_of_all_types() {
     assert_eq!(types.collect::<Vec<_>>(), ["Loan", "Cause"]);
 }
 
+#[test]
+fn error_type_can_be_spelled_differently() {
+    let description = <Clerk as Interface<MockSocket>>::DESCRIPTION;
+
+    let errors = description.errors().map(|error| error.name().as_str());
+    assert_eq!(errors.collect::<Vec<_>>(), ["NotFound", "Closed"]);
+}
+
 struct Pinger;
 
 #[zlink::interface("org.example.pinger")]
@@ -77,6 +85,44 @@ impl Janitor {
         Err(CatalogError::Outdated {
             edition: Edition { year: 1984 },
         })
+    }
+}
+
+/// An interface whose methods return the same error types, spelled in different ways.
+struct Clerk;
+
+#[zlink::interface("org.example.library")]
+impl Clerk {
+    async fn sort(&self) -> Result<(), GiveBackError> {
+        Err(GiveBackError::Closed)
+    }
+
+    async fn stamp(&self) -> Result<(), self::GiveBackError> {
+        Err(GiveBackError::Closed)
+    }
+
+    async fn file(&self) -> Result<(), varlink_service::Error<'_>> {
+        Err(varlink_service::Error::PermissionDenied)
+    }
+
+    async fn unfile(&self) -> Result<(), zlink::varlink_service::Error<'_>> {
+        Err(varlink_service::Error::PermissionDenied)
+    }
+
+    #[zlink(more)]
+    async fn call_in(
+        &self,
+        _more: bool,
+    ) -> impl Stream<Item = Result<Reply<Book>, GiveBackError>> + Unpin {
+        stream::iter([Err(GiveBackError::Closed)])
+    }
+
+    #[zlink(more)]
+    async fn call_out(
+        &self,
+        _more: bool,
+    ) -> impl Stream<Item = Result<Reply<Book>, self::GiveBackError>> + Unpin {
+        stream::iter([Err(GiveBackError::Closed)])
     }
 }
 
