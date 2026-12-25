@@ -94,6 +94,10 @@ pub(super) fn generate_chain_extension_method(
     };
     let where_clause = &generics.where_clause;
     let args = arg_infos.iter().map(ArgInfo::arg);
+    let doc = format!(
+        "Add a `{}` call to this chain.",
+        crate::naming::unraw(method_name)
+    );
     let signature = quote! {
         fn #method_name #generics(
             self,
@@ -106,7 +110,7 @@ pub(super) fn generate_chain_extension_method(
 
     (
         quote! {
-            /// Add a #method_name call to this chain.
+            #[doc = #doc]
             #signature;
         },
         quote! {
