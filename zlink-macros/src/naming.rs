@@ -270,6 +270,22 @@ pub(crate) fn error_name(
     )
 }
 
+/// The name a custom type should carry in the IDL.
+///
+/// `#[zlink(rename)]` wins over the Rust ident. The type's own `rename_all` isn't for its name, but
+/// for those of its fields or variants.
+#[cfg(feature = "introspection")]
+pub(crate) fn type_name(attrs: &[Attribute], ident: &Ident) -> Result<String, Error> {
+    resolve(
+        attrs,
+        ident,
+        None,
+        RenameAll::apply_to_variant,
+        Grammar::Type,
+        "type name",
+    )
+}
+
 /// Reject a container-level `#[zlink(rename)]` with `msg`, for derives where it means nothing.
 ///
 /// Silently ignoring it would let users ship IDL that does not say what they wrote.
