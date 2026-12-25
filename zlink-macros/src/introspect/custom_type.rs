@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Data, DataEnum, DeriveInput, Error, Fields, Type, parse_quote};
+use syn::{Data, DeriveInput, Error, Fields, Type, parse_quote};
 
 use crate::{
     naming::{self, RenameAll},
@@ -27,8 +27,7 @@ fn derive_custom_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let crate_path = utils::parse_crate_path(&input.attrs)?;
 
-    let type_comments = utils::extract_doc_comments(&input.attrs);
-    let type_comment_objects = shared::generate_comment_objects(&type_comments, &crate_path);
+    let comments = shared::comments_expr(&utils::extract_doc_comments(&input.attrs), &crate_path);
     let type_name_expr = shared::type_name_expr(&name_str, &crate_path);
 
     let custom_type = match &input.data {
@@ -44,23 +43,18 @@ fn derive_custom_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
                 static FIELD_REFS: &[&#crate_path::idl::Field<'static>] = #field_refs_init;
 
                 #crate_path::idl::CustomType::Object(
-                    #crate_path::idl::CustomObject::new(#type_name_expr, FIELD_REFS, &[#(#type_comment_objects),*])
+                    #crate_path::idl::CustomObject::new(#type_name_expr, FIELD_REFS, #comments)
                 )
             })
         }
         Data::Enum(data_enum) => {
-            let variant_refs =
-                generate_enum_variant_definitions(data_enum, &crate_path, rename_all)?;
+            let variants = shared::enum_variants_expr(data_enum, &crate_path, rename_all)?;
 
-            quote!({
-                static VARIANT_REFS: &[&#crate_path::idl::EnumVariant<'static>] = &[
-                    #(#variant_refs),*
-                ];
-
+            quote! {
                 #crate_path::idl::CustomType::Enum(
-                   #crate_path::idl::CustomEnum::new(#type_name_expr, VARIANT_REFS, &[#(#type_comment_objects),*])
+                    #crate_path::idl::CustomEnum::new(#type_name_expr, #variants, #comments)
                 )
-            })
+            }
         }
         Data::Union(_) => {
             return Err(Error::new_spanned(
@@ -100,12 +94,4 @@ fn generate_field_definitions(
     rename_all: Option<RenameAll>,
 ) -> Result<(Vec<TokenStream2>, TokenStream2), Error> {
     shared::generate_field_definitions(fields, self_type, crate_path, None, rename_all)
-}
-
-fn generate_enum_variant_definitions(
-    data_enum: &DataEnum,
-    crate_path: &TokenStream2,
-    rename_all: Option<RenameAll>,
-) -> Result<Vec<TokenStream2>, Error> {
-    shared::generate_enum_variant_definitions(data_enum, crate_path, rename_all)
 }

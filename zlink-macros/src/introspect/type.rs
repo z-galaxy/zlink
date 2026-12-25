@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Data, DataEnum, DeriveInput, Error, Fields, Type, parse_quote};
+use syn::{Data, DeriveInput, Error, Fields, Type, parse_quote};
 
 use crate::{
     naming::{self, RenameAll},
@@ -51,18 +51,12 @@ fn derive_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
             }
         }
         Data::Enum(data_enum) => {
-            let variant_refs =
-                generate_enum_variant_definitions(data_enum, &crate_path, rename_all)?;
+            let variants = shared::enum_variants_expr(data_enum, &crate_path, rename_all)?;
 
             quote! {
                 impl #impl_generics #crate_path::introspect::Type for #name #ty_generics #where_clause {
-                    const TYPE: &'static #crate_path::idl::Type<'static> = &{
-                        static VARIANT_REFS: &[&#crate_path::idl::EnumVariant<'static>] = &[
-                            #(#variant_refs),*
-                        ];
-
-                        #crate_path::idl::Type::Enum(#crate_path::idl::List::Borrowed(VARIANT_REFS))
-                    };
+                    const TYPE: &'static #crate_path::idl::Type<'static> =
+                        &#crate_path::idl::Type::Enum(#crate_path::idl::List::Borrowed(#variants));
                 }
             }
         }
@@ -84,12 +78,4 @@ fn generate_field_definitions(
     rename_all: Option<RenameAll>,
 ) -> Result<(Vec<TokenStream2>, TokenStream2), Error> {
     shared::generate_field_definitions(fields, self_type, crate_path, None, rename_all)
-}
-
-fn generate_enum_variant_definitions(
-    data_enum: &DataEnum,
-    crate_path: &TokenStream2,
-    rename_all: Option<RenameAll>,
-) -> Result<Vec<TokenStream2>, Error> {
-    shared::generate_enum_variant_definitions(data_enum, crate_path, rename_all)
 }

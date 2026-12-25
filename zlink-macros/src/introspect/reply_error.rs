@@ -96,13 +96,13 @@ fn generate_error_definitions(
         // variants, which have no fields to apply it to) so a bogus value is always rejected,
         // matching the wire derive's `generate_serialize_variant_arm`.
         let field_rename_all = naming::parse_rename_all(&variant.attrs, naming::Grammar::Field)?;
+        let comments =
+            shared::comments_expr(&utils::extract_doc_comments(&variant.attrs), crate_path);
 
         match &variant.fields {
             Fields::Unit => {
-                let comments = utils::extract_doc_comments(&variant.attrs);
-                let comment_objects = shared::generate_comment_objects(&comments, crate_path);
                 let error_variant = quote! {
-                    &#crate_path::idl::Error::new(#variant_name_expr, &[], &[#(#comment_objects),*])
+                    &#crate_path::idl::Error::new(#variant_name_expr, &[], #comments)
                 };
                 error_variants.push(error_variant);
             }
@@ -131,16 +131,13 @@ fn generate_error_definitions(
                     field_rename_all,
                 )?;
 
-                let comments = utils::extract_doc_comments(&variant.attrs);
-                let comment_objects = shared::generate_comment_objects(&comments, crate_path);
-
                 let error_variant = quote! {
                     &{
                         #(#field_statics)*
 
                         static FIELD_REFS: &[&#crate_path::idl::Field<'static>] = #field_refs_init;
 
-                        #crate_path::idl::Error::new(#variant_name_expr, FIELD_REFS, &[#(#comment_objects),*])
+                        #crate_path::idl::Error::new(#variant_name_expr, FIELD_REFS, #comments)
                     }
                 };
                 error_variants.push(error_variant);
@@ -155,8 +152,6 @@ fn generate_error_definitions(
 
                 let field_type =
                     utils::standalone_type(&fields.unnamed.first().unwrap().ty, self_type);
-                let comments = utils::extract_doc_comments(&variant.attrs);
-                let comment_objects = shared::generate_comment_objects(&comments, crate_path);
                 let error_variant = quote! {
                     &{
                         match <#field_type as #crate_path::introspect::Type>::TYPE {
@@ -164,7 +159,7 @@ fn generate_error_definitions(
                                 let #crate_path::idl::List::Borrowed(field_slice) = fields else {
                                     panic!("Owned List not supported in const context")
                                 };
-                                #crate_path::idl::Error::new(#variant_name_expr, field_slice, &[#(#comment_objects),*])
+                                #crate_path::idl::Error::new(#variant_name_expr, field_slice, #comments)
                             }
                             _ => panic!("Tuple variant field type must have Type::Object"),
                         }

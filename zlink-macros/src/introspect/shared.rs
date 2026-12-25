@@ -7,15 +7,9 @@ use crate::{
     utils,
 };
 
-/// Generate comment objects from a list of comments.
-pub(crate) fn generate_comment_objects(
-    comments: &[String],
-    crate_path: &TokenStream2,
-) -> Vec<TokenStream2> {
-    comments
-        .iter()
-        .map(|c| quote! { &#crate_path::idl::Comment::new(#c) })
-        .collect()
+/// The slice of `Comment`s that holds `comments`.
+pub(crate) fn comments_expr(comments: &[String], crate_path: &TokenStream2) -> TokenStream2 {
+    quote! { &[#(&#crate_path::idl::Comment::new(#comments)),*] }
 }
 
 /// The expression that builds a `TypeName` from a name that was validated at compile time.
@@ -121,15 +115,15 @@ pub(super) fn generate_field_definitions(
                     quote::format_ident!("FIELD_{}", naming::unraw(field_name).to_uppercase())
                 };
 
-                let comments = utils::extract_doc_comments(&field.attrs);
-                let comment_objects = generate_comment_objects(&comments, crate_path);
+                let comments =
+                    comments_expr(&utils::extract_doc_comments(&field.attrs), crate_path);
 
                 field_statics.push(quote! {
                     static #static_name: #crate_path::idl::Field<'static> =
                         #crate_path::idl::Field::new(
                             #field_name_expr,
                             <#field_type as #crate_path::introspect::Type>::TYPE,
-                            &[#(#comment_objects),*]
+                            #comments
                         );
                 });
                 simple_refs.push(quote! { &#static_name });
@@ -155,13 +149,14 @@ pub(super) fn generate_field_definitions(
     Ok((field_statics, init))
 }
 
-/// Generate enum variant definitions for unit variants only.
-pub(super) fn generate_enum_variant_definitions(
+/// The slice, of type `&'static [&'static EnumVariant<'static>]`, that holds the variants of an
+/// enum, which can only be unit ones.
+pub(super) fn enum_variants_expr(
     data_enum: &DataEnum,
     crate_path: &TokenStream2,
     rename_all: Option<RenameAll>,
-) -> Result<Vec<TokenStream2>, Error> {
-    let mut variant_refs = Vec::new();
+) -> Result<TokenStream2, Error> {
+    let mut variants = Vec::new();
 
     for variant in &data_enum.variants {
         match crate::attr_mode::field_mode(&variant.attrs, &variant.ident)? {
@@ -181,16 +176,12 @@ pub(super) fn generate_enum_variant_definitions(
                 let variant_name =
                     naming::enum_variant_name(&variant.attrs, &variant.ident, rename_all)?;
                 let variant_name_expr = field_name_expr(&variant_name, crate_path);
-                let comments = utils::extract_doc_comments(&variant.attrs);
-                let comment_objects = generate_comment_objects(&comments, crate_path);
-                let variant_ref = quote! {
-                    &#crate_path::idl::EnumVariant::new(
-                        #variant_name_expr,
-                        &[#(#comment_objects),*]
-                    )
-                };
+                let comments =
+                    comments_expr(&utils::extract_doc_comments(&variant.attrs), crate_path);
 
-                variant_refs.push(variant_ref);
+                variants.push(quote! {
+                    &#crate_path::idl::EnumVariant::new(#variant_name_expr, #comments)
+                });
             }
             Fields::Named(_) => {
                 return Err(Error::new_spanned(
@@ -209,5 +200,8 @@ pub(super) fn generate_enum_variant_definitions(
         }
     }
 
-    Ok(variant_refs)
+    Ok(quote!({
+        static __VARIANTS: &[&#crate_path::idl::EnumVariant<'static>] = &[#(#variants),*];
+        __VARIANTS
+    }))
 }

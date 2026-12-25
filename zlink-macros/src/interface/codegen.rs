@@ -613,8 +613,7 @@ fn generate_interface_description(
                 // Calls without the `upgrade` flag get `ExpectedUpgrade`.
                 comments.push("[Requires 'upgrade' flag]".to_owned());
             }
-            let comment_objects =
-                crate::introspect::shared::generate_comment_objects(&comments, crate_path);
+            let comments = crate::introspect::shared::comments_expr(&comments, crate_path);
 
             quote! {
                 const #method_const_name: &#crate_path::idl::Method<'static> = &{
@@ -624,7 +623,7 @@ fn generate_interface_description(
                         #method_name_expr,
                         __IN_PARAMS,
                         __OUT_PARAMS,
-                        &[#(#comment_objects),*],
+                        #comments,
                     )
                 };
             }
@@ -674,8 +673,7 @@ fn generate_interface_description(
         })
         .collect();
 
-    let interface_comment_objects =
-        crate::introspect::shared::generate_comment_objects(impl_comments, crate_path);
+    let interface_comments = crate::introspect::shared::comments_expr(impl_comments, crate_path);
 
     quote! {
         #[doc(hidden)]
@@ -708,7 +706,7 @@ fn generate_interface_description(
                 __METHODS,
                 &__TYPES.definitions::<{ __TYPES.num_types() }>(),
                 __ERRORS,
-                &[#(#interface_comment_objects),*],
+                #interface_comments,
             )
         };
     }
