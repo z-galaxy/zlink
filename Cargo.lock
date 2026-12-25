@@ -2213,7 +2213,6 @@ dependencies = [
 name = "zlink-zruntime"
 version = "0.11.0"
 dependencies = [
- "futures-core",
  "futures-util",
  "serde",
  "tempfile",

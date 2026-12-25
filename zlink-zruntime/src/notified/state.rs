@@ -76,7 +76,7 @@ where
 #[derive(Debug)]
 pub struct Stream<ReplyParams>(Replies<BroadcastReceiver<ReplyParams>, ReplyParams>);
 
-impl<ReplyParams> futures_core::Stream for Stream<ReplyParams>
+impl<ReplyParams> futures_util::Stream for Stream<ReplyParams>
 where
     ReplyParams: Clone + Send + 'static,
 {
@@ -103,7 +103,7 @@ mod tests {
             let mut stream = state.stream();
             state.set(3).await;
             let reply = std::future::poll_fn(|cx| {
-                futures_core::Stream::poll_next(Pin::new(&mut stream), cx)
+                futures_util::Stream::poll_next(Pin::new(&mut stream), cx)
             })
             .await
             .unwrap();
