@@ -81,7 +81,7 @@ impl crate::Listener for Listener {
     type Socket = super::Stream;
 
     async fn accept(&mut self) -> Result<Option<Connection<Self::Socket>>> {
-        let (stream, _) = self.listener.accept().await?;
+        let (stream, _) = super::read_with(&self.listener, |listener| listener.accept()).await?;
         #[cfg(target_os = "linux")]
         unix_utils::tag_socket(&stream, SocketRole::Server);
 

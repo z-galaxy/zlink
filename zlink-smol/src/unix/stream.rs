@@ -1,3 +1,4 @@
+use super::read_with;
 #[cfg(target_os = "linux")]
 use crate::unix_utils::{self, SocketRole};
 use crate::{
@@ -110,46 +111,22 @@ pub struct ReadHalf(Arc<Async<StdUnixStream>>);
 
 impl socket::ReadHalf for ReadHalf {
     async fn read(&mut self, buf: &mut [u8]) -> Result<ReadResult> {
-        self.recv(buf, |stream, buf| crate::unix_utils::recvmsg(stream, buf))
+        read_with(&self.0, |stream| crate::unix_utils::recvmsg(stream, buf))
             .await
+            .map_err(Into::into)
     }
 
     async fn read_without_fds(&mut self, buf: &mut [u8]) -> Result<ReadResult> {
-        self.recv(buf, |stream, buf| {
+        read_with(&self.0, |stream| {
             crate::unix_utils::recvmsg_without_fds(stream, buf)
         })
         .await
+        .map_err(Into::into)
     }
 
     #[cfg(target_os = "linux")]
     fn set_pass_fds(&self, pass: bool) -> Result<()> {
         unix_utils::set_pass_fds(self, pass).map_err(Into::into)
-    }
-}
-
-impl ReadHalf {
-    // Reads into `buf` with `recv`, once the socket is readable.
-    async fn recv<Recv>(&mut self, buf: &mut [u8], recv: Recv) -> Result<ReadResult>
-    where
-        Recv: Fn(&StdUnixStream, &mut [u8]) -> std::io::Result<ReadResult>,
-    {
-        use std::{future::poll_fn, task::Poll};
-
-        poll_fn(|cx| {
-            loop {
-                match recv(self.0.get_ref(), buf) {
-                    Ok(result) => return Poll::Ready(Ok(result)),
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        match self.0.poll_readable(cx) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(res) => res?,
-                        }
-                    }
-                    Err(e) => return Poll::Ready(Err(e.into())),
-                }
-            }
-        })
-        .await
     }
 }
 
