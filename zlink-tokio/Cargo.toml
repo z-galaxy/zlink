@@ -22,10 +22,6 @@ defmt = ["zlink-core/defmt"]
 [dependencies]
 zlink-core = { path = "../zlink-core", version = "=0.11.0", default-features = false, features = ["std"] }
 tokio = { version = "1.44.0", features = ["net", "io-util", "rt"] }
-futures-util = { version = "0.3.31", default-features = false, features = [
-    "async-await",
-    "alloc",
-] }
 tokio-stream = { version = "0.1.17", default-features = false, features = [
     "sync",
 ] }

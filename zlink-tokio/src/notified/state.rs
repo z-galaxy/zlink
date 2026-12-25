@@ -65,7 +65,7 @@ where
 #[derive(Debug)]
 pub struct Stream<ReplyParams>(Replies<Values<ReplyParams>, ReplyParams>);
 
-impl<ReplyParams> futures_util::Stream for Stream<ReplyParams>
+impl<ReplyParams> tokio_stream::Stream for Stream<ReplyParams>
 where
     ReplyParams: Clone + Send + 'static,
 {
