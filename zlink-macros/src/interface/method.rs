@@ -464,17 +464,10 @@ impl MethodAttrs {
     /// Extract method attributes from a method's attribute list, removing processed attributes.
     fn extract(attrs: &mut Vec<Attribute>) -> Result<Self, Error> {
         let mut result = Self::default();
-        let mut indices_to_remove = Vec::new();
 
-        for (i, attr) in attrs.iter().enumerate() {
-            if !attr.path().is_ident("zlink") {
-                continue;
-            }
-
-            indices_to_remove.push(i);
-
+        for attr in attrs.extract_if(.., |attr| attr.path().is_ident("zlink")) {
             let Meta::List(list) = &attr.meta else {
-                return Err(Error::new_spanned(attr, "expected `#[zlink(...)]`"));
+                return Err(Error::new_spanned(&attr, "expected `#[zlink(...)]`"));
             };
 
             if list.tokens.is_empty() {
@@ -522,11 +515,6 @@ impl MethodAttrs {
             });
 
             syn::parse::Parser::parse2(parser, list.tokens.clone())?;
-        }
-
-        // Remove zlink attributes in reverse order to preserve indices.
-        for &index in indices_to_remove.iter().rev() {
-            attrs.remove(index);
         }
 
         Ok(result)
