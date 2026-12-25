@@ -26,7 +26,7 @@ mod reply_error;
 mod proxy;
 
 #[cfg(feature = "service")]
-mod service;
+mod interface;
 
 #[cfg(feature = "service")]
 mod service_derive;
@@ -2511,7 +2511,7 @@ pub fn interface(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    service::interface(attr.into(), input.into()).into()
+    interface::interface(attr.into(), input.into()).into()
 }
 
 /// Derives `Service` for a struct whose fields are the interfaces of the service.
