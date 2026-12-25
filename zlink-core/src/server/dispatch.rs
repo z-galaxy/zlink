@@ -2,11 +2,13 @@
 //! call before deserializing its parameters. Not part of the public API.
 
 use alloc::boxed::Box;
-use core::marker::PhantomData;
 
 use serde::{
     Deserialize,
-    de::{self, DeserializeSeed, IntoDeserializer, MapAccess, value::MapAccessDeserializer},
+    de::{
+        self, DeserializeSeed, IntoDeserializer, MapAccess,
+        value::{MapAccessDeserializer, MapDeserializer},
+    },
 };
 use serde_json::value::RawValue;
 pub use zcheapstr::CheapStr;
@@ -90,12 +92,16 @@ where
                 value: None,
                 inner,
             })),
-            Rest::Parameters(parameters) => T::deserialize(MapAccessDeserializer::new(Read {
-                method,
-                value: None,
-                parameters,
-                error: PhantomData,
-            })),
+            Rest::Parameters(parameters) => {
+                let parameters = parameters.map(|parameters| ("parameters", parameters));
+
+                T::deserialize(MapAccessDeserializer::new(Replay {
+                    method,
+                    value: None,
+                    inner: MapDeserializer::<_, serde_json::Error>::new(parameters.into_iter()),
+                }))
+                .map_err(de::Error::custom)
+            }
         }
     }
 
@@ -212,57 +218,9 @@ where
     }
 }
 
-/// A map that gives the `method` field of a call that was read in full, then its `parameters`.
-struct Read<'a, 'de, E> {
-    /// The method, until its key is given.
-    method: Option<&'a CheapStr<'de>>,
-    /// The method, between its key and its value.
-    value: Option<&'a CheapStr<'de>>,
-    parameters: Option<&'de RawValue>,
-    error: PhantomData<E>,
-}
-
-impl<'de, E> MapAccess<'de> for Read<'_, 'de, E>
-where
-    E: de::Error,
-{
-    type Error = E;
-
-    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, E>
-    where
-        K: DeserializeSeed<'de>,
-    {
-        let key = match self.method.take() {
-            Some(method) => {
-                self.value = Some(method);
-                "method"
-            }
-            None if self.parameters.is_some() => "parameters",
-            None => return Ok(None),
-        };
-
-        seed.deserialize(key.into_deserializer()).map(Some)
-    }
-
-    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, E>
-    where
-        V: DeserializeSeed<'de>,
-    {
-        if let Some(method) = self.value.take() {
-            return deserialize_name(method, seed);
-        }
-        let Some(parameters) = self.parameters.take() else {
-            return Err(E::custom("value of a method call requested before its key"));
-        };
-
-        seed.deserialize(&mut serde_json::Deserializer::from_str(parameters.get()))
-            .map_err(E::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use core::fmt;
+    use core::{fmt, marker::PhantomData};
 
     use serde::{Deserializer, de::Visitor};
 
