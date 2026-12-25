@@ -172,31 +172,21 @@ impl socket::WriteHalf for WriteHalf {
         fds: &[impl AsFd],
         #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
     ) -> Result<usize> {
-        use std::{future::poll_fn, task::Poll};
-
         // Convert to BorrowedFd for zocket.
         let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
 
-        poll_fn(|cx| {
-            loop {
-                match crate::unix_utils::sendmsg(
-                    self.0.as_ref(),
+        self.0
+            .write_with(|stream| {
+                crate::unix_utils::sendmsg(
+                    stream,
                     buf,
                     &fds,
                     #[cfg(target_os = "linux")]
                     creds,
-                ) {
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        match self.0.poll_writable(cx) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(res) => res?,
-                        }
-                    }
-                    v => return Poll::Ready(v.map_err(Into::into)),
-                }
-            }
-        })
-        .await
+                )
+            })
+            .await
+            .map_err(Into::into)
     }
 }
 
