@@ -44,7 +44,6 @@ pub enum Reply<'a> {
     #[serde(borrow)]
     Info(Info<'a>),
     /// Reply for `GetInterfaceDescription` method.
-    /// Note: InterfaceDescription only supports 'static lifetime for deserialization.
     #[cfg(feature = "idl")]
     InterfaceDescription(InterfaceDescription<'static>),
 }
