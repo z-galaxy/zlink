@@ -15,6 +15,7 @@ mod upgrade;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
+    fmt::Debug,
     future::{Future, poll_fn},
     pin::{Pin, pin},
     task::{Context, Poll},
@@ -23,7 +24,8 @@ use futures_util::{FutureExt, StreamExt};
 pub use multi::{MakeService, MultiServer, MultiStopped, Unsaved};
 use replies::{Replies, Unfinished};
 use select_all::SelectAll;
-use service::{MethodReply, TakeOver, Upgraded};
+use serde::Serialize;
+use service::{MethodReply, ReplyStreamItem, TakeOver, Upgraded};
 
 use crate::{Connection, Reply, call::Incoming, connection::Socket, varlink_service};
 
@@ -336,22 +338,11 @@ where
 
                     match item {
                         Some(Ok(item)) => {
-                            #[cfg(feature = "std")]
-                            let (item, fds) = item;
                             let conn = &mut reply_streams[idx].conn;
-                            #[cfg(feature = "std")]
                             let sending = async {
-                                match item {
-                                    Ok(reply) => conn.send_reply(&reply, fds).await,
-                                    Err(error) => conn.send_error(&error, fds).await,
-                                }
-                            };
-                            #[cfg(not(feature = "std"))]
-                            let sending = async {
-                                match item {
-                                    Ok(reply) => conn.send_reply(&reply).await,
-                                    Err(error) => conn.send_error(&error).await,
-                                }
+                                enqueue_item(conn, item)?;
+
+                                conn.flush().await
                             };
                             // Write the reply, unless the server stops first, which closes the
                             // connection anyway.
@@ -574,6 +565,33 @@ where
     Ok(next)
 }
 
+/// Enqueue `item`, which a stream of replies gave, on `conn`, for the server to write.
+fn enqueue_item<Sock, Params, Error>(
+    conn: &mut Connection<Sock>,
+    item: ReplyStreamItem<Params, Error>,
+) -> crate::Result<()>
+where
+    Sock: Socket,
+    Params: Serialize + Debug,
+    Error: Serialize + Debug,
+{
+    #[cfg(feature = "std")]
+    let (item, fds) = item;
+
+    match item {
+        Ok(reply) => conn.enqueue(
+            &reply,
+            #[cfg(feature = "std")]
+            fds,
+        ),
+        Err(error) => conn.enqueue(
+            &error,
+            #[cfg(feature = "std")]
+            fds,
+        ),
+    }
+}
+
 /// Drive `future` to completion while serving the upgraded connections.
 ///
 /// The server serves all its connections from a single task, so it would otherwise stop serving
@@ -682,7 +700,7 @@ mod tests {
     use crate::{
         Call, ReadyListener, Service,
         connection::{PeerInfo, socket::ReadHalf},
-        service::{HandleResult, Infallible, ReplyStreamItem},
+        service::{HandleResult, Infallible},
         test_utils::mock_socket::MockSocket,
     };
 

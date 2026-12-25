@@ -12,7 +12,7 @@ use core::{
 use futures_util::StreamExt;
 
 use super::{
-    NextStep, Replies, SetUp, handle_call, listener,
+    NextStep, Replies, SetUp, enqueue_item, handle_call, listener,
     service::{self, TakeOver, Upgraded},
 };
 use crate::{Connection, connection::Socket};
@@ -632,19 +632,7 @@ where
 
                         return self;
                     };
-                    #[cfg(feature = "std")]
-                    let (item, fds) = item;
-                    #[cfg(feature = "std")]
-                    let enqueued = match item {
-                        Ok(reply) => conn.enqueue(&reply, fds),
-                        Err(error) => conn.enqueue(&error, fds),
-                    };
-                    #[cfg(not(feature = "std"))]
-                    let enqueued = match item {
-                        Ok(reply) => conn.enqueue(&reply),
-                        Err(error) => conn.enqueue(&error),
-                    };
-                    if let Err(e) = enqueued {
+                    if let Err(e) = enqueue_item(conn, item) {
                         warn!("Error writing to client {}: {:?}", conn.id(), e);
                         *self = Slot::Closed;
 
