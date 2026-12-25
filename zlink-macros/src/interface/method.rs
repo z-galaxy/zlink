@@ -8,7 +8,7 @@ use syn::{
 
 use crate::{
     naming::{self, Grammar, NameSource},
-    utils::{extract_zlink_attrs, parse_rename_value},
+    utils::{extract_zlink_attrs, parse_rename_value, ungrouped},
 };
 
 use super::types::ParamInfo;
@@ -323,6 +323,7 @@ impl StreamInfo {
         let ReturnType::Type(_, ty) = &sig.output else {
             return Err(Error::new_spanned(sig, expected));
         };
+        let ty = ungrouped(ty);
         let error = |reason: &str| Error::new_spanned(ty, format!("{expected} ({reason})"));
 
         let item = extract_stream_item_type(ty)
@@ -342,7 +343,7 @@ impl StreamInfo {
             extract_reply_or_result_reply(&reply).ok_or_else(|| error(invalid_reply))?;
 
         Ok(Self {
-            ty: (**ty).clone(),
+            ty: ty.clone(),
             item_type,
             error_type,
         })
@@ -571,6 +572,10 @@ fn validate_fd_index(params: &[ParamInfo]) -> Result<(), Error> {
 /// Extract the reply and error types from the return type of a method that doesn't return a stream:
 /// the `T`, unless it is `()`, and the `E` of `Result<T, E>`, or the type itself and no error type.
 /// With `return_fds`, the method returns either of these in a tuple with the FDs.
+///
+/// A `macro_rules` macro can pass on the whole of the return type or any part of it, in an
+/// invisible group, so each of the functions that parse a part of it takes the part out of its
+/// group first, through `ungrouped`.
 fn extract_return_types(
     sig: &Signature,
     return_fds: bool,
@@ -600,14 +605,14 @@ fn extract_return_types(
     Ok(match extract_result_types(&ty) {
         Some((reply_type, error_type)) => (reply_type, Some(error_type)),
         None if is_unit_type(&ty) => (None, None),
-        None => (Some(ty), None),
+        None => (Some(ungrouped(&ty).clone()), None),
     })
 }
 
 /// Extract `T` and `E` types from `Result<T, E>`. Returns `None` if the type is not a `Result`.
 /// Returns `Some((None, E))` if the Result's Ok type is `()`.
 fn extract_result_types(ty: &Type) -> Option<(Option<Type>, Type)> {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = ungrouped(ty) else {
         return None;
     };
 
@@ -632,7 +637,7 @@ fn extract_result_types(ty: &Type) -> Option<(Option<Type>, Type)> {
         return None;
     };
 
-    let ok_type = (!is_unit_type(ok_type)).then(|| ok_type.clone());
+    let ok_type = (!is_unit_type(ok_type)).then(|| ungrouped(ok_type).clone());
 
     Some((ok_type, err_type.clone()))
 }
@@ -720,7 +725,7 @@ pub(super) fn extract_reply_or_result_reply(ty: &Type) -> Option<(Type, Option<T
 /// Extract the inner type `T` from `Reply<T>`.
 /// Returns `None` if the type is not a `Reply<T>`.
 fn extract_reply_inner_type(ty: &Type) -> Option<Type> {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = ungrouped(ty) else {
         return None;
     };
 
@@ -752,7 +757,7 @@ fn is_bool_type(ty: &Type) -> bool {
 
 /// Check if a type is the unit type `()`.
 fn is_unit_type(ty: &Type) -> bool {
-    let Type::Tuple(tuple) = ty else {
+    let Type::Tuple(tuple) = ungrouped(ty) else {
         return false;
     };
     tuple.elems.is_empty()
@@ -761,7 +766,7 @@ fn is_unit_type(ty: &Type) -> bool {
 /// Extract the first element type from a tuple type `(T, ...)`.
 /// Returns `None` if the type is not a tuple with at least one element.
 pub(super) fn extract_first_tuple_element(ty: &Type) -> Option<Type> {
-    let Type::Tuple(tuple) = ty else {
+    let Type::Tuple(tuple) = ungrouped(ty) else {
         return None;
     };
     tuple.elems.first().cloned()
@@ -1026,6 +1031,54 @@ mod tests {
 
             let method = MethodInfo::extract(&mut method).unwrap();
             assert!(method.return_type.is_none(), "{output}");
+        }
+    }
+
+    #[test]
+    fn return_types_from_a_macro_are_taken() {
+        // A `macro_rules` macro passes a type on in an invisible group, and can pass on the whole
+        // of a return type or any part of it.
+        let grouped = |ty| Group::new(Delimiter::None, ty);
+        let unit = grouped(quote! { () });
+        let result = grouped(quote! { Result<Reply, Error> });
+        let reply_and_state = grouped(quote! { (#unit, State) });
+        let item = grouped(quote! { Result<Reply<Tick>, Error> });
+        let stream = grouped(quote! { impl Stream<Item = #item> });
+
+        for (attr, output) in [
+            (quote! {}, quote! { #unit }),
+            (quote! {}, quote! { Result<#unit, Error> }),
+            (quote! {}, quote! { #result }),
+            #[cfg(feature = "std")]
+            (quote! { return_fds }, quote! { (#result, Vec<OwnedFd>) }),
+            (quote! { upgrade }, quote! { #reply_and_state }),
+            (
+                quote! { upgrade },
+                quote! { Result<#reply_and_state, Error> },
+            ),
+            (quote! { more }, quote! { impl Stream<Item = #item> }),
+            (quote! { more }, quote! { #stream }),
+        ] {
+            // The groups have no delimiters, so they're gone from what's printed.
+            let ungrouped: TokenStream = output.to_string().parse().unwrap();
+            let [of_grouped, of_ungrouped] = [&output, &ungrouped].map(|output| {
+                let mut method: ImplItemFn = parse_quote! {
+                    #[zlink(#attr)]
+                    async fn probe(&self, more: bool) -> #output { todo!() }
+                };
+                let info = MethodInfo::extract(&mut method).unwrap();
+                let reply = compact(info.reply_type().cloned());
+                let error = info.error_type.or(info.stream.and_then(|s| s.error_type));
+                let output = method.sig.output.to_token_stream().to_string();
+
+                (
+                    reply,
+                    compact(error),
+                    compact(info.upgrade_state),
+                    output.replace(' ', ""),
+                )
+            });
+            assert_eq!(of_grouped, of_ungrouped);
         }
     }
 
