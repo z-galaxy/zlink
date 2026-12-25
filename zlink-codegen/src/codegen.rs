@@ -188,14 +188,8 @@ impl CodeGenerator {
         // Rename the field unless its identifier is spelled like its name. A raw identifier isn't,
         // although serde strips the `r#`.
         let safe_field_name = rust_ident(&field_name);
-        let field_name_attr = if safe_field_name != field.name().as_str() {
-            format!("#[serde(rename = \"{}\")]", field.name())
-        } else {
-            String::new()
-        };
-
-        if !field_name_attr.is_empty() {
-            self.writeln(&field_name_attr)?;
+        if safe_field_name != field.name().as_str() {
+            self.writeln(&format!("#[serde(rename = \"{}\")]", field.name()))?;
         }
 
         // A nullable field that's `None` is left out rather than sent as `null`, which a receiver
@@ -457,14 +451,8 @@ impl CodeGenerator {
         // Rename the field unless its identifier is spelled like its name. A raw identifier isn't,
         // although the `ReplyError` derive strips the `r#`.
         let safe_field_name = rust_ident(&field_name);
-        let field_name_attr = if safe_field_name != field.name().as_str() {
-            format!("#[zlink(rename = \"{}\")]", field.name())
-        } else {
-            String::new()
-        };
-
-        if !field_name_attr.is_empty() {
-            self.writeln(&field_name_attr)?;
+        if safe_field_name != field.name().as_str() {
+            self.writeln(&format!("#[zlink(rename = \"{}\")]", field.name()))?;
         }
 
         self.writeln(&format!("{}: {},", safe_field_name, rust_type))?;
