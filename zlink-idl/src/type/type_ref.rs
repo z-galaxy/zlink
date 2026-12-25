@@ -33,7 +33,7 @@ impl<'a> Deref for TypeRef<'a> {
 
 impl<'a> fmt::Display for TypeRef<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.inner())
+        self.inner().fmt(f)
     }
 }
 

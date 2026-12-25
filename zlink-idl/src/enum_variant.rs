@@ -69,7 +69,7 @@ impl<'a> fmt::Display for EnumVariant<'a> {
             writeln!(f, "{comment}")?;
         }
         // Then the variant name
-        write!(f, "{}", self.name)
+        self.name.fmt(f)
     }
 }
 
