@@ -7,6 +7,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
 };
+use zcheapstr::CheapStr;
 
 /// A reply as a connection receives it, successful or not.
 ///
@@ -98,36 +99,20 @@ impl<'de> Deserialize<'de> for Member {
     where
         D: Deserializer<'de>,
     {
-        struct MemberVisitor;
-
-        impl Visitor<'_> for MemberVisitor {
-            type Value = Member;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the name of a member of a reply")
+        let name = CheapStr::deserialize(deserializer)?;
+        let member = match &*name {
+            "error" => Member::Error,
+            "parameters" => Member::Parameters,
+            "continues" => Member::Continues,
+            _ if name.contains('.') => Member::Extension,
+            _ => {
+                return Err(de::Error::unknown_field(
+                    &name,
+                    &["error", "parameters", "continues"],
+                ));
             }
+        };
 
-            fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                let member = match name {
-                    "error" => Member::Error,
-                    "parameters" => Member::Parameters,
-                    "continues" => Member::Continues,
-                    _ if name.contains('.') => Member::Extension,
-                    _ => {
-                        return Err(E::unknown_field(
-                            name,
-                            &["error", "parameters", "continues"],
-                        ));
-                    }
-                };
-
-                Ok(member)
-            }
-        }
-
-        deserializer.deserialize_identifier(MemberVisitor)
+        Ok(member)
     }
 }
