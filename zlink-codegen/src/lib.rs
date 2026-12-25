@@ -158,17 +158,16 @@ pub fn generate_files(config: &CodegenOptions) -> Result<(), Error> {
     }
 
     // Read and parse all interface files
-    let mut file_contents = Vec::new();
-    for interface_file in &config.files {
-        let content = fs::read_to_string(interface_file)?;
-        file_contents.push(content);
-    }
-
-    let mut interfaces = Vec::new();
-    for content in &file_contents {
-        let interface = Interface::try_from(content.as_str()).map_err(zlink::Error::from)?;
-        interfaces.push(interface);
-    }
+    let file_contents = config
+        .files
+        .iter()
+        .map(fs::read_to_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    let interfaces = file_contents
+        .iter()
+        .map(|content| Interface::try_from(content.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(zlink::Error::from)?;
 
     // Determine output mode
     if let Some(output_path) = &config.output {
