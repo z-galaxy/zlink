@@ -189,6 +189,7 @@ async fn call_pipelining() {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
+    #[serde(tag = "method")]
     struct TestMethod {
         name: &'static str,
         value: u32,
@@ -265,6 +266,7 @@ async fn pipelining_vs_individual_sends() {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
+    #[serde(tag = "method")]
     struct TestMethod {
         operation: &'static str,
         id: u32,
@@ -478,6 +480,49 @@ fn errors_of_a_value_keep_their_message() {
     assert_eq!(error.to_string(), "the value isn't fit to be sent");
 }
 
+#[tokio::test]
+async fn call_without_a_method_is_refused() {
+    use serde::Serialize;
+    use serde_json::json;
+
+    // Without the `tag` and `content` attributes, the variant is the only member of the object.
+    #[derive(Debug, Serialize)]
+    enum Untagged {
+        #[serde(rename = "org.example.Test")]
+        Test { value: u32 },
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ExtensionFirst {
+        #[serde(rename = "com.example.trace")]
+        trace: u32,
+        method: &'static str,
+    }
+
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 1);
+    for result in [
+        enqueue_call(&mut write_conn, Untagged::Test { value: 42 }),
+        enqueue_call(&mut write_conn, json!({"value": 42})),
+        enqueue_call(&mut write_conn, json!({"parameters": {"value": 42}})),
+        enqueue_call(&mut write_conn, json!({"method": null})),
+        enqueue_call(&mut write_conn, ()),
+    ] {
+        assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+    }
+
+    // Nothing of these is sent along with the next call, whose method can come after other members.
+    let method = ExtensionFirst {
+        trace: 1,
+        method: "org.example.Test",
+    };
+    enqueue_call(&mut write_conn, method).unwrap();
+    write_conn.flush().await.unwrap();
+    assert_eq!(
+        write_conn.write_half().written_data(),
+        b"{\"com.example.trace\":1,\"method\":\"org.example.Test\"}\0"
+    );
+}
+
 /// A write half that holds on to what is written to it until it's flushed, as a TLS stream does.
 #[derive(Debug, Default)]
 struct BufferingWriteHalf {
@@ -516,4 +561,18 @@ where
     return write_conn.enqueue(value, vec![]);
     #[cfg(not(feature = "std"))]
     return write_conn.enqueue(value);
+}
+
+fn enqueue_call<Method>(
+    write_conn: &mut WriteConnection<MockWriteHalf>,
+    method: Method,
+) -> crate::Result<()>
+where
+    Method: serde::Serialize + core::fmt::Debug,
+{
+    write_conn.enqueue_call(
+        &crate::Call::new(method),
+        #[cfg(feature = "std")]
+        vec![],
+    )
 }

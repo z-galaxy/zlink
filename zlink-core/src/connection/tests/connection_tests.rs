@@ -272,7 +272,7 @@ async fn call_method_returns_an_empty_reply_to_a_oneway_call() {
     assert_eq!(reply.continues(), None);
     assert_eq!(
         conn.write().write_half().written_data(),
-        b"{\"a\":1,\"b\":2,\"oneway\":true}\0"
+        b"{\"method\":\"Add\",\"a\":1,\"b\":2,\"oneway\":true}\0"
     );
 
     let call = Call::new(Add { a: 50, b: 50 });
@@ -361,6 +361,7 @@ async fn sent_sockets_stay_open_on_their_way_on_macos() {
 }
 
 #[derive(Debug, serde::Serialize)]
+#[serde(tag = "method")]
 struct Add {
     a: u32,
     b: u32,

@@ -127,6 +127,24 @@ async fn enqueue_call_with_fds_succeeds() {
 }
 
 #[tokio::test]
+async fn refused_call_takes_its_fds_along() {
+    let (r_fd, _w_fd) = UnixStream::pair().unwrap();
+
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
+
+    // It has no `method`.
+    let call = Call::new(serde_json::json!({"parameters": {"value": 42}}));
+    write_conn
+        .enqueue_call(&call, vec![r_fd.into()])
+        .unwrap_err();
+
+    let call = Call::new(TestMethod::Test { value: 42 });
+    write_conn.send_call(&call, vec![]).await.unwrap();
+
+    assert_eq!(write_conn.write_half().fd_write_count(), 0);
+}
+
+#[tokio::test]
 async fn enqueue_call_without_fds_succeeds() {
     let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 0);
 

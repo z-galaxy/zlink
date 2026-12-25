@@ -8,7 +8,10 @@ use alloc::vec::Vec;
 use serde::Serialize;
 
 use super::{BUFFER_SIZE, Call, Reply, socket::WriteHalf};
-use crate::log::debug2format;
+use crate::{
+    call::{NO_METHOD, has_method},
+    log::debug2format,
+};
 
 #[cfg(feature = "std")]
 use crate::Fd;
@@ -197,10 +200,21 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             self.id,
             debug2format(call)
         );
+        let start = self.pos;
         #[cfg(feature = "std")]
         self.enqueue(call, fds)?;
         #[cfg(not(feature = "std"))]
         self.enqueue(call)?;
+        // Most calls start with the method. The others are read to find it, without the NUL byte
+        // that ends them.
+        let message = &self.buffer[start..self.pos];
+        if !message.starts_with(br#"{"method":""#) && !has_method(&message[..message.len() - 1]) {
+            self.pos = start;
+            #[cfg(feature = "std")]
+            self.pending_fds.retain(|fds| fds.offset < start);
+
+            return Err(crate::Error::Json(serde::ser::Error::custom(NO_METHOD)));
+        }
         if !call.oneway() {
             self.calls.add(call.more());
         }

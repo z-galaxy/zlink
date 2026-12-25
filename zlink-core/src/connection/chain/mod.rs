@@ -302,6 +302,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
+    #[serde(tag = "method")]
     struct GetUser {
         id: u32,
     }
