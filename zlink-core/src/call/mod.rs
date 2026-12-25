@@ -1,6 +1,6 @@
-// We manually implement `Serialize` and `Deserialize` for `Call` because we need to flatten the
-// `method` field and `serde` requires `alloc` for both serialization and deserialization when
-// using the `flatten` attribute.
+// `Deserialize` is implemented by hand: what `serde` derives for a type with a `flatten` field
+// reads all the fields into a buffer first, and then the method type from there, which takes
+// longer.
 mod de;
 #[cfg(feature = "service")]
 pub(crate) use de::deserialize_name;

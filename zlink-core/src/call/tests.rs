@@ -134,6 +134,13 @@ mod std {
     }
 
     #[test]
+    fn serialize_call_with_method_that_is_no_object() {
+        // Only the fields of an object can become members of the call.
+        serde_json::to_string(&Call::new("org.example.test.Simple")).unwrap_err();
+        serde_json::to_string(&Call::new(["org.example.test.Simple"])).unwrap_err();
+    }
+
+    #[test]
     fn deserialize_call_with_method_only() {
         let json =
             r#"{"method":"org.example.test.Method","parameters":{"name":"test","value":42}}"#;
