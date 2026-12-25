@@ -172,18 +172,14 @@ pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
     let mut comments = Vec::new();
 
     for attr in attrs {
-        if attr.path().is_ident("doc") {
-            // Try different parsing methods
-            if let Ok(lit_str) = attr.parse_args::<syn::LitStr>() {
-                comments.extend(comment_lines(&lit_str.value()));
-            } else if let syn::Meta::NameValue(meta_name_value) = &attr.meta
-                && let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(lit_str),
-                    ..
-                }) = &meta_name_value.value
-            {
-                comments.extend(comment_lines(&lit_str.value()));
-            }
+        if attr.path().is_ident("doc")
+            && let syn::Meta::NameValue(meta_name_value) = &attr.meta
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(lit_str),
+                ..
+            }) = &meta_name_value.value
+        {
+            comments.extend(comment_lines(&lit_str.value()));
         }
     }
 
