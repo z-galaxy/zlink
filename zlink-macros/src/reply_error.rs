@@ -120,32 +120,12 @@ fn derive_reply_error_impl(input: &DeriveInput) -> Result<TokenStream2, Error> {
 pub(crate) fn parse_interface_from_attrs(
     attrs: &[syn::Attribute],
 ) -> Result<Option<String>, Error> {
-    for attr in attrs {
-        if !attr.path().is_ident("zlink") {
-            continue;
-        }
+    let Some(interface) = utils::parse_zlink_lit_str(attrs, "interface")? else {
+        return Ok(None);
+    };
+    naming::validate_interface(&interface)?;
 
-        let mut interface_result = None;
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("interface") {
-                let value = meta.value()?;
-                let lit_str: syn::LitStr = value.parse()?;
-                crate::naming::validate_interface(&lit_str)?;
-                interface_result = Some(lit_str.value());
-            } else {
-                // Skip unknown attributes by consuming their values.
-                let _ = meta.value()?;
-                let _: syn::Expr = meta.input.parse()?;
-            }
-            Ok(())
-        })?;
-
-        if interface_result.is_some() {
-            return Ok(interface_result);
-        }
-    }
-
-    Ok(None)
+    Ok(Some(interface.value()))
 }
 
 /// Validate that enum variants are supported by the `ReplyError` derive macro.

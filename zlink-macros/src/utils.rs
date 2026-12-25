@@ -2,9 +2,9 @@
 use proc_macro2::Span;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Attribute, Error, Type, TypeGroup, TypeParen};
+use syn::{Attribute, Error, LitStr, Type, TypeGroup, TypeParen};
 #[cfg(any(feature = "proxy", feature = "service"))]
-use syn::{Expr, ExprLit, Lit, LitStr, Meta, Token, punctuated::Punctuated};
+use syn::{Expr, ExprLit, Lit, Meta, Token, punctuated::Punctuated};
 #[cfg(feature = "introspection")]
 use syn::{GenericArgument, Lifetime, PathArguments, TypeArray, TypePtr, TypeSlice};
 
@@ -21,28 +21,40 @@ use syn::{GenericArgument, Lifetime, PathArguments, TypeArray, TypePtr, TypeSlic
 /// struct MyStruct;
 /// ```
 pub(crate) fn parse_crate_path(attrs: &[Attribute]) -> Result<TokenStream2, Error> {
-    for attr in attrs {
-        if attr.path().is_ident("zlink") {
-            let mut result = None;
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("crate") {
-                    let value = meta.value()?;
-                    let lit_str: syn::LitStr = value.parse()?;
-                    let crate_path = lit_str.value();
-                    result = Some(syn::parse_str(&crate_path)?);
-                } else {
-                    skip_unknown_meta(&meta)?;
-                }
-                Ok(())
-            })?;
-
-            if let Some(path) = result {
-                return Ok(path);
-            }
-        }
+    match parse_zlink_lit_str(attrs, "crate")? {
+        Some(path) => syn::parse_str(&path.value()),
+        None => Ok(quote! { ::zlink }),
     }
-    // Default to ::zlink
-    Ok(quote! { ::zlink })
+}
+
+/// The string value of `#[zlink(<key> = "...")]`, if present.
+///
+/// Parse errors are reported rather than swallowed, so that a mistake in an attribute isn't taken
+/// for its absence.
+pub(crate) fn parse_zlink_lit_str(attrs: &[Attribute], key: &str) -> Result<Option<LitStr>, Error> {
+    let mut result = None;
+
+    for attr in attrs {
+        if !attr.path().is_ident("zlink") {
+            continue;
+        }
+
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident(key) {
+                let lit: LitStr = meta.value()?.parse()?;
+                if result.is_some() {
+                    return Err(meta.error(format!("duplicate `{key}` attribute")));
+                }
+                result = Some(lit);
+            } else {
+                skip_unknown_meta(&meta)?;
+            }
+
+            Ok(())
+        })?;
+    }
+
+    Ok(result)
 }
 
 /// The expression that collects the file descriptors in `fds`, any collection of anything that

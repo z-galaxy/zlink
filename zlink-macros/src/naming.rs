@@ -1,6 +1,6 @@
 use syn::{Attribute, Error, Ident, LitStr};
 
-use crate::utils::skip_unknown_meta;
+use crate::utils::parse_zlink_lit_str;
 
 /// The grammar a resolved Varlink name must follow.
 ///
@@ -405,36 +405,6 @@ where
     validate(&name, grammar, what, NameSource::Ident(ident))?;
 
     Ok(name)
-}
-
-/// The string value of `#[zlink(<key> = "...")]`, if present.
-///
-/// Parse errors are reported rather than swallowed, which is what the rename attributes need in
-/// order to reject bad input.
-fn parse_zlink_lit_str(attrs: &[Attribute], key: &str) -> Result<Option<LitStr>, Error> {
-    let mut result = None;
-
-    for attr in attrs {
-        if !attr.path().is_ident("zlink") {
-            continue;
-        }
-
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident(key) {
-                let lit: LitStr = meta.value()?.parse()?;
-                if result.is_some() {
-                    return Err(meta.error(format!("duplicate `{key}` attribute")));
-                }
-                result = Some(lit);
-            } else {
-                skip_unknown_meta(&meta)?;
-            }
-
-            Ok(())
-        })?;
-    }
-
-    Ok(result)
 }
 
 const VALID_RENAME_ALL: &[&str] = &[
