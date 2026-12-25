@@ -8,11 +8,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
-
-#[cfg(target_os = "linux")]
 use crate::unix_utils::{self, SocketRole};
-use crate::{Connection, Result};
+use crate::{Connection, Result, unix_utils::BoundListener};
 
 /// Create a new unix domain socket listener and bind it to `path`.
 ///
@@ -34,11 +31,10 @@ where
     let path = path.as_ref();
     let std_listener = StdUnixListener::bind(path)?;
 
-    Ok(Listener::new(
+    Ok(Listener(BoundListener::new(
         Async::new(std_listener)?,
-        #[cfg(target_os = "linux")]
-        Some(path.to_owned()),
-    ))
+        Some(path),
+    )))
 }
 
 /// A unix domain socket listener.
@@ -51,36 +47,13 @@ where
 /// updated after it's tagged, for the clients that wait for it to accept connections (see
 /// [`bind`]).
 #[derive(Debug)]
-pub struct Listener {
-    listener: Async<StdUnixListener>,
-    /// The path [`bind`] was given, if this listener came from it.
-    #[cfg(target_os = "linux")]
-    path: Option<PathBuf>,
-}
-
-impl Listener {
-    /// Wrap a bound listener, tagging it and, when `path` is known, its entrypoint inode, whose
-    /// timestamps it then updates.
-    fn new(
-        listener: Async<StdUnixListener>,
-        #[cfg(target_os = "linux")] path: Option<PathBuf>,
-    ) -> Self {
-        #[cfg(target_os = "linux")]
-        unix_utils::announce_listener(&listener, path.as_deref());
-
-        Self {
-            listener,
-            #[cfg(target_os = "linux")]
-            path,
-        }
-    }
-}
+pub struct Listener(BoundListener<Async<StdUnixListener>>);
 
 impl crate::Listener for Listener {
     type Socket = super::Stream;
 
     async fn accept(&mut self) -> Result<Option<Connection<Self::Socket>>> {
-        let (stream, _) = super::read_with(&self.listener, |listener| listener.accept()).await?;
+        let (stream, _) = super::read_with(self.0.listener(), |listener| listener.accept()).await?;
         #[cfg(target_os = "linux")]
         unix_utils::tag_socket(&stream, SocketRole::Server);
 
@@ -89,20 +62,12 @@ impl crate::Listener for Listener {
 
     #[cfg(target_os = "linux")]
     fn set_xattr(&self, name: &str, value: impl AsRef<[u8]>) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the entrypoint inode of a listener adopted from a file descriptor is not known",
-            )
-            .into());
-        };
-
-        unix_utils::set_entrypoint_xattr(path, name, value.as_ref()).map_err(Into::into)
+        self.0.set_xattr(name, value.as_ref()).map_err(Into::into)
     }
 
     #[cfg(target_os = "linux")]
     fn set_pass_fds(&self, pass: bool) -> Result<()> {
-        unix_utils::set_pass_fds(&self.listener, pass).map_err(Into::into)
+        unix_utils::set_pass_fds(self, pass).map_err(Into::into)
     }
 }
 
@@ -112,17 +77,13 @@ impl TryFrom<OwnedFd> for Listener {
     fn try_from(fd: OwnedFd) -> Result<Self> {
         let std_listener = StdUnixListener::from(fd);
 
-        Ok(Listener::new(
-            Async::new(std_listener)?,
-            #[cfg(target_os = "linux")]
-            None,
-        ))
+        Ok(Self(BoundListener::new(Async::new(std_listener)?, None)))
     }
 }
 
 impl AsFd for Listener {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.listener.as_fd()
+        self.0.as_fd()
     }
 }
 

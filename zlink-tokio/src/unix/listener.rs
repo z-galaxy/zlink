@@ -4,11 +4,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
-
-#[cfg(target_os = "linux")]
 use crate::unix_utils::{self, SocketRole};
-use crate::{Connection, Result};
+use crate::{Connection, Result, unix_utils::BoundListener};
 
 /// Create a new unix domain socket listener and bind it to `path`.
 ///
@@ -30,11 +27,7 @@ where
     let path = path.as_ref();
     let listener = tokio::net::UnixListener::bind(path)?;
 
-    Ok(Listener::new(
-        listener,
-        #[cfg(target_os = "linux")]
-        Some(path.to_owned()),
-    ))
+    Ok(Listener(BoundListener::new(listener, Some(path))))
 }
 
 /// A unix domain socket listener.
@@ -47,36 +40,13 @@ where
 /// updated after it's tagged, for the clients that wait for it to accept connections (see
 /// [`bind`]).
 #[derive(Debug)]
-pub struct Listener {
-    listener: tokio::net::UnixListener,
-    /// The path [`bind`] was given, if this listener came from it.
-    #[cfg(target_os = "linux")]
-    path: Option<PathBuf>,
-}
-
-impl Listener {
-    /// Wrap a bound listener, tagging it and, when `path` is known, its entrypoint inode, whose
-    /// timestamps it then updates.
-    fn new(
-        listener: tokio::net::UnixListener,
-        #[cfg(target_os = "linux")] path: Option<PathBuf>,
-    ) -> Self {
-        #[cfg(target_os = "linux")]
-        unix_utils::announce_listener(&listener, path.as_deref());
-
-        Self {
-            listener,
-            #[cfg(target_os = "linux")]
-            path,
-        }
-    }
-}
+pub struct Listener(BoundListener<tokio::net::UnixListener>);
 
 impl crate::Listener for Listener {
     type Socket = super::Stream;
 
     async fn accept(&mut self) -> Result<Option<Connection<Self::Socket>>> {
-        let (stream, _) = self.listener.accept().await?;
+        let (stream, _) = self.0.listener().accept().await?;
         #[cfg(target_os = "linux")]
         unix_utils::tag_socket(&stream, SocketRole::Server);
 
@@ -85,30 +55,18 @@ impl crate::Listener for Listener {
 
     #[cfg(target_os = "linux")]
     fn set_xattr(&self, name: &str, value: impl AsRef<[u8]>) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the entrypoint inode of a listener adopted from a file descriptor is not known",
-            )
-            .into());
-        };
-
-        unix_utils::set_entrypoint_xattr(path, name, value.as_ref()).map_err(Into::into)
+        self.0.set_xattr(name, value.as_ref()).map_err(Into::into)
     }
 
     #[cfg(target_os = "linux")]
     fn set_pass_fds(&self, pass: bool) -> Result<()> {
-        unix_utils::set_pass_fds(&self.listener, pass).map_err(Into::into)
+        unix_utils::set_pass_fds(self, pass).map_err(Into::into)
     }
 }
 
 impl From<tokio::net::UnixListener> for Listener {
     fn from(listener: tokio::net::UnixListener) -> Self {
-        Listener::new(
-            listener,
-            #[cfg(target_os = "linux")]
-            None,
-        )
+        Self(BoundListener::new(listener, None))
     }
 }
 
@@ -119,19 +77,13 @@ impl TryFrom<OwnedFd> for Listener {
         let std_listener = std::os::unix::net::UnixListener::from(fd);
         std_listener.set_nonblocking(true)?;
 
-        let listener = tokio::net::UnixListener::from_std(std_listener)?;
-
-        Ok(Listener::new(
-            listener,
-            #[cfg(target_os = "linux")]
-            None,
-        ))
+        Ok(tokio::net::UnixListener::from_std(std_listener)?.into())
     }
 }
 
 impl AsFd for Listener {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.listener.as_fd()
+        self.0.as_fd()
     }
 }
 

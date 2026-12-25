@@ -13,11 +13,12 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
-    path::Path,
+    path::PathBuf,
 };
 use std::{
     io::{self, IoSlice},
     os::fd::{AsFd, BorrowedFd},
+    path::Path,
 };
 
 use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
@@ -148,103 +149,122 @@ pub fn tag_socket(fd: impl AsFd, role: SocketRole) {
     }
 }
 
-/// Announce a listening socket to its clients: tag it, and the socket inode at `path`, with their
-/// Varlink roles (see [`tag_listener`]), and then update the timestamps of the inode (see
-/// [`touch_entrypoint`]).
-///
-/// The order is the one that the Varlink specification (UAPI.20) recommends, so that the clients
-/// that the update of the timestamps wakes find the `entrypoint` tag in place. The timestamps are
-/// updated whatever came of the tagging, even where the kernel can't tag sockets. Best effort,
-/// like [`tag_socket`].
-#[cfg(target_os = "linux")]
+/// The Unix socket listener of a runtime, `L`, along with the path that it was bound to.
 #[doc(hidden)]
-pub fn announce_listener(fd: impl AsFd, path: Option<&Path>) {
-    tag_listener(fd, path);
-    touch_entrypoint(path);
+#[derive(Debug)]
+pub struct BoundListener<L> {
+    listener: L,
+    /// The absolute path that the socket was bound to, if it's known.
+    #[cfg(target_os = "linux")]
+    path: Option<PathBuf>,
 }
 
-/// Tag a listening socket as `listen` and, when `path` is an absolute path, the socket inode at
-/// `path` as `entrypoint`.
-///
-/// `path` must be the very path that was handed to `bind()`: a path recovered through
-/// `getsockname()` may be stale or belong to another namespace, so it must never be used for file
-/// system operations. Only an absolute path is used, since a relative one is resolved against the
-/// working directory at the time of each call, which may differ from the one `bind()` saw.
-/// Listeners adopted from a file descriptor therefore pass `None` and only get the `listen` tag.
-///
-/// Unlike systemd, which tags the inode between `bind()` and `listen()`, this runs once the socket
-/// is already listening, since the standard library performs both steps in one call. Consumers
-/// enumerate listening sockets first and read the tag afterwards, so the microsecond-long window
-/// at startup is of no practical consequence. Best effort, like [`tag_socket`].
-#[cfg(target_os = "linux")]
-fn tag_listener(fd: impl AsFd, path: Option<&Path>) {
-    if !socket_xattr_supported() {
-        return;
+impl<L> BoundListener<L>
+where
+    L: AsFd,
+{
+    /// Announce `listener`, which was bound to `path`, to its clients.
+    ///
+    /// On Linux, this tags the socket, and its inode at `path`, with their Varlink roles, and then
+    /// updates the timestamps of the inode. It's best effort, like [`tag_socket`].
+    ///
+    /// `path` must be the very path that was handed to `bind()`: a path recovered through
+    /// `getsockname()` may be stale or belong to another namespace, so it must never be used for
+    /// file system operations. A listener adopted from a file descriptor therefore passes `None`.
+    /// Only an absolute path is used, since a relative one is resolved against the working
+    /// directory at the time of each call, which may differ from the one `bind()` saw. Without a
+    /// path to use, only the socket is tagged.
+    pub fn new(listener: L, path: Option<&Path>) -> Self {
+        let listener = Self {
+            listener,
+            #[cfg(target_os = "linux")]
+            path: path.filter(|path| path.is_absolute()).map(Into::into),
+        };
+        #[cfg(target_os = "linux")]
+        listener.announce();
+        // Listeners are only announced on Linux.
+        #[cfg(not(target_os = "linux"))]
+        let _ = path;
+
+        listener
     }
 
-    tag_socket(fd, SocketRole::Listen);
-    let Some(path) = path.filter(|path| path.is_absolute()) else {
-        return;
-    };
+    /// The listener itself.
+    pub fn listener(&self) -> &L {
+        &self.listener
+    }
 
-    if let Err(e) = lsetxattr(path, VARLINK_XATTR, b"entrypoint") {
-        debug!(
-            "Failed to set user.varlink to entrypoint: {:?}",
-            debug2format(&e)
-        );
+    /// Set an extended attribute on the inode of the socket.
+    ///
+    /// This backs [`Listener::set_xattr`] for Unix socket listeners; see there for the errors
+    /// reported.
+    ///
+    /// [`Listener::set_xattr`]: crate::Listener::set_xattr
+    #[cfg(target_os = "linux")]
+    pub fn set_xattr(&self, name: &str, value: &[u8]) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the entrypoint inode of this listener is not known",
+            ));
+        };
+        if !socket_xattr_supported() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the kernel does not support extended attributes on socket inodes",
+            ));
+        }
+
+        lsetxattr(path, &CString::new(name)?, value)
+    }
+
+    /// Tag the socket and its inode, and then update the timestamps of the inode.
+    ///
+    /// The order is the one that the Varlink specification (UAPI.20) recommends, so that the
+    /// clients that the update of the timestamps wakes find the `entrypoint` tag in place. The
+    /// timestamps are updated whatever came of the tagging, even where the kernel can't tag
+    /// sockets.
+    #[cfg(target_os = "linux")]
+    fn announce(&self) {
+        tag_socket(&self.listener, SocketRole::Listen);
+        let Some(path) = &self.path else {
+            return;
+        };
+
+        // Unlike systemd, which tags the inode between `bind()` and `listen()`, this runs once the
+        // socket is already listening, since the standard library performs both steps in one call.
+        // Consumers enumerate listening sockets first and read the tag afterwards, so the
+        // microsecond-long window at startup is of no practical consequence.
+        if socket_xattr_supported()
+            && let Err(e) = lsetxattr(path, VARLINK_XATTR, b"entrypoint")
+        {
+            debug!(
+                "Failed to set user.varlink to entrypoint: {:?}",
+                debug2format(&e)
+            );
+        }
+
+        // The inode appears in the file system when `bind()` is called, but the socket accepts
+        // connections only once `listen()` is, so a client that watches the file system for the
+        // inode to appear (with `inotify(7)`, say) may try to connect too early, and fail. The
+        // update makes the file system report a change of the inode's attributes (`IN_ATTRIB`),
+        // which the specification has such clients retry their connection on.
+        if let Err(e) = touch(path) {
+            debug!(
+                "Failed to update the timestamps of the entrypoint socket inode: {:?}",
+                debug2format(&e)
+            );
+        }
     }
 }
 
-/// Update the timestamps of the entrypoint socket inode at `path`, once the socket listens.
-///
-/// The inode appears in the file system when `bind()` is called, but the socket accepts connections
-/// only once `listen()` is, so a client that watches the file system for the inode to appear (with
-/// `inotify(7)`, say) may try to connect too early, and fail. The update makes the file system
-/// report a change of the inode's attributes (`IN_ATTRIB`), which the Varlink specification
-/// (UAPI.20) has such clients retry their connection on.
-///
-/// As with [`tag_listener`], `path` must be the very path that was handed to `bind()`, and only an
-/// absolute one is used: a listener adopted from a file descriptor, or bound to a relative path,
-/// passes `None`, and its inode isn't updated. A symlink that took the place of the inode isn't
-/// followed. Best effort, like [`tag_socket`].
-#[cfg(target_os = "linux")]
-fn touch_entrypoint(path: Option<&Path>) {
-    let Some(path) = path.filter(|path| path.is_absolute()) else {
-        return;
-    };
-
-    if let Err(e) = touch(path) {
-        debug!(
-            "Failed to update the timestamps of the entrypoint socket inode: {:?}",
-            debug2format(&e)
-        );
+impl<L> AsFd for BoundListener<L>
+where
+    L: AsFd,
+{
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
     }
-}
-
-/// Set an extended attribute on the entrypoint socket inode at `path`.
-///
-/// `path` is the one handed to `bind()`. Like [`tag_listener`], this only ever writes through an
-/// absolute path. This backs
-/// [`Listener::set_xattr`] for Unix socket listeners; see there for the errors reported.
-///
-/// [`Listener::set_xattr`]: crate::Listener::set_xattr
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn set_entrypoint_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
-    if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the entrypoint inode of this listener is not known",
-        ));
-    }
-    if !socket_xattr_supported() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the kernel does not support extended attributes on socket inodes",
-        ));
-    }
-
-    lsetxattr(path, &CString::new(name)?, value)
 }
 
 /// The value of the extended attribute `name` of the open file descriptor `fd`.
@@ -556,8 +576,7 @@ mod tests {
     fn listener_tags_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        tag_listener(&listener, Some(&path));
+        let listener = BoundListener::new(UnixListener::bind(&path).unwrap(), Some(&path));
 
         let listen_value = read_fxattr(&listener, VARLINK_XATTR);
         let entrypoint_value = read_lxattr(&path, VARLINK_XATTR);
@@ -578,10 +597,9 @@ mod tests {
             std::process::id()
         );
         let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
-        let listener = UnixListener::bind_addr(&addr).unwrap();
 
         // There is no inode to tag; only the socket itself gets a role.
-        tag_listener(&listener, None);
+        let listener = BoundListener::new(UnixListener::bind_addr(&addr).unwrap(), None);
 
         let listen_value = read_fxattr(&listener, VARLINK_XATTR);
         if socket_xattr_supported() {
@@ -595,15 +613,16 @@ mod tests {
     fn relative_path_is_never_used() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sock");
-        let listener = UnixListener::bind(&path).unwrap();
 
         // The inode exists, but a relative path could resolve elsewhere by the time it is used,
-        // so neither helper touches the file system with one.
-        tag_listener(&listener, Some(Path::new("test.sock")));
+        // so the file system isn't touched with one.
+        let listener = BoundListener::new(
+            UnixListener::bind(&path).unwrap(),
+            Some(Path::new("test.sock")),
+        );
         assert!(read_lxattr(&path, VARLINK_XATTR).is_err());
 
-        let err =
-            set_entrypoint_xattr(Path::new("test.sock"), "user.zlink.test", b"1").unwrap_err();
+        let err = listener.set_xattr("user.zlink.test", b"1").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -737,18 +756,18 @@ mod tests {
     }
 
     #[test]
-    fn set_entrypoint_xattr_round_trip() {
+    fn listener_xattr_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sock");
-        let _listener = UnixListener::bind(&path).unwrap();
+        let listener = BoundListener::new(UnixListener::bind(&path).unwrap(), Some(&path));
 
-        let result = set_entrypoint_xattr(&path, "user.zlink.test", b"1");
+        let result = listener.set_xattr("user.zlink.test", b"1");
 
         if socket_xattr_supported() {
             result.unwrap();
             assert_eq!(read_lxattr(&path, c"user.zlink.test").unwrap(), b"1");
             // A name can't hold a NUL.
-            let err = set_entrypoint_xattr(&path, "user.zlink\0nul", b"1").unwrap_err();
+            let err = listener.set_xattr("user.zlink\0nul", b"1").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         } else {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
