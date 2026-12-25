@@ -2,13 +2,11 @@
 //! call before deserializing its parameters. Not part of the public API.
 
 use alloc::boxed::Box;
-use core::{fmt, marker::PhantomData};
+use core::marker::PhantomData;
 
 use serde::{
-    Deserialize, Deserializer,
-    de::{
-        self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
-    },
+    Deserialize,
+    de::{self, DeserializeSeed, IntoDeserializer, MapAccess, value::MapAccessDeserializer},
 };
 use serde_json::value::RawValue;
 pub use zcheapstr::CheapStr;
@@ -167,37 +165,13 @@ enum Rest<'de, A> {
 
 /// The name of a field of a method call. Reading it never allocates, whichever way the
 /// deserializer hands the name over.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
 enum Key {
     Method,
     Parameters,
+    #[serde(other)]
     Other,
-}
-
-impl<'de> Deserialize<'de> for Key {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct KeyVisitor;
-
-        impl Visitor<'_> for KeyVisitor {
-            type Value = Key;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the name of a field")
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(match v {
-                    "method" => Key::Method,
-                    "parameters" => Key::Parameters,
-                    _ => Key::Other,
-                })
-            }
-        }
-
-        deserializer.deserialize_identifier(KeyVisitor)
-    }
 }
 
 /// A map that gives the `method` field of a call again, then the fields after it, from `inner`.
@@ -288,7 +262,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use serde::Deserialize;
+    use core::fmt;
+
+    use serde::{Deserializer, de::Visitor};
 
     use super::*;
     use crate::{Call, varlink_service};
