@@ -8,20 +8,6 @@ use syn::{
     Type,
 };
 
-/// Convert snake_case to PascalCase.
-pub(super) fn snake_case_to_pascal_case(input: &str) -> String {
-    input
-        .split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            let Some(first) = chars.next() else {
-                return String::new();
-            };
-            first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
-        })
-        .collect()
-}
-
 /// The span of the generated code that fails to compile where a type in the signature of `method`
 /// doesn't implement the traits that it has to, for the error to point at the name of the method.
 pub(super) fn error_span(method: &TraitItemFn) -> Span {
@@ -124,22 +110,12 @@ pub(super) fn resolve_serialized_name(
 }
 
 /// The method's full wire name, `<interface>.<Method>`.
-///
-/// An explicit `#[zlink(rename = "...")]` is taken verbatim; otherwise the unraw'd ident is
-/// converted to PascalCase. Either way, it has to be a name Varlink can express.
 pub(super) fn resolve_method_path(
     interface: &str,
     ident: &Ident,
     rename: Option<&LitStr>,
 ) -> Result<String, Error> {
-    let (name, source) = match rename {
-        Some(lit) => (lit.value(), NameSource::Rename(lit)),
-        None => (
-            snake_case_to_pascal_case(&naming::unraw(ident)),
-            NameSource::Ident(ident),
-        ),
-    };
-    naming::validate(&name, Grammar::Type, "method name", source)?;
+    let name = naming::method_name(ident, rename)?;
 
     Ok(format!("{interface}.{name}"))
 }

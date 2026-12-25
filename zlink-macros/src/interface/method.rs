@@ -67,17 +67,7 @@ impl MethodInfo {
         // Extract method attributes.
         let method_attrs = MethodAttrs::extract(&mut method.attrs)?;
 
-        // Determine the Varlink method name. The ident is unraw'd first: `r#` is Rust syntax, not
-        // part of the name, and it would otherwise reach `format_ident!` as `R#type`.
-        let (varlink_name, name_source) = match &method_attrs.rename {
-            Some(lit) => (lit.value(), NameSource::Rename(lit)),
-            None => (
-                snake_case_to_pascal_case(&naming::unraw(&name)),
-                NameSource::Ident(&name),
-            ),
-        };
-        // A method is named like a type, so it must be expressible as one.
-        naming::validate(&varlink_name, Grammar::Type, "method name", name_source)?;
+        let varlink_name = naming::method_name(&name, method_attrs.rename.as_ref())?;
 
         // Check if this is a streaming method.
         let is_streaming = method_attrs.is_streaming;
@@ -684,20 +674,6 @@ fn validate_fd_index(params: &[ParamInfo]) -> Result<(), Error> {
         )),
         _ => Ok(()),
     }
-}
-
-/// Convert snake_case to PascalCase.
-fn snake_case_to_pascal_case(input: &str) -> String {
-    input
-        .split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            let Some(first) = chars.next() else {
-                return String::new();
-            };
-            first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
-        })
-        .collect()
 }
 
 /// Extract `T` and `E` types from `Result<T, E>`. Returns `None` if the type is not a `Result`.

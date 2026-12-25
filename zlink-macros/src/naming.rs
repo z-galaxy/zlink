@@ -315,6 +315,24 @@ pub(crate) fn parse_rename(attrs: &[Attribute]) -> Result<Option<LitStr>, Error>
     parse_zlink_lit_str(attrs, "rename")
 }
 
+/// The Varlink name of a method.
+///
+/// An explicit `#[zlink(rename = "...")]` is taken verbatim; otherwise the unraw'd ident is
+/// converted to PascalCase. Either way, it has to be a name Varlink can express.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn method_name(ident: &Ident, rename: Option<&LitStr>) -> Result<String, Error> {
+    let (name, source) = match rename {
+        Some(lit) => (lit.value(), NameSource::Rename(lit)),
+        None => (
+            snake_case_to_pascal_case(&unraw(ident)),
+            NameSource::Ident(ident),
+        ),
+    };
+    validate(&name, Grammar::Type, "method name", source)?;
+
+    Ok(name)
+}
+
 /// The unraw'd name of an ident: its leading `r#`, if any, stripped off.
 ///
 /// `r#` (e.g. `r#type`) is Rust syntax that lets a keyword be used as an identifier; it is never
@@ -326,6 +344,21 @@ pub(crate) fn unraw(ident: &Ident) -> String {
         Some(stripped) => stripped.to_owned(),
         None => name,
     }
+}
+
+/// Convert snake_case to PascalCase.
+#[cfg(any(feature = "proxy", feature = "service"))]
+fn snake_case_to_pascal_case(input: &str) -> String {
+    input
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            let Some(first) = chars.next() else {
+                return String::new();
+            };
+            first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+        })
+        .collect()
 }
 
 fn resolve<F>(

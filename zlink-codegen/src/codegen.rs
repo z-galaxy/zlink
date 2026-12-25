@@ -813,9 +813,9 @@ fn type_needs_borrow(ty: &Type) -> bool {
 /// Convert snake_case to PascalCase, the way the `proxy` macro does to name the Varlink method of a
 /// proxy method that has no `#[zlink(rename)]`.
 ///
-/// This is a copy of `snake_case_to_pascal_case` in `zlink-macros/src/proxy/utils.rs`, with which
-/// it has to agree. The integration tests call the methods through the real macro, so they notice
-/// if it doesn't.
+/// This is a copy of `snake_case_to_pascal_case` in `zlink-macros/src/naming.rs`, with which it has
+/// to agree. The integration tests call the methods through the real macro, so they notice if it
+/// doesn't.
 fn snake_case_to_pascal_case(input: &str) -> String {
     input
         .split('_')
