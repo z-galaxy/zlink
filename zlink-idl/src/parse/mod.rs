@@ -45,12 +45,6 @@ fn whitespace_only<'a>(input: &mut &'a [u8]) -> ModalResult<(), InputError<&'a [
     multispace0.void().parse_next(input)
 }
 
-/// Convert bytes to str with input lifetime.
-fn bytes_to_str(bytes: &[u8]) -> &str {
-    // SAFETY: We only accept ASCII characters in our parsers
-    core::str::from_utf8(bytes).unwrap()
-}
-
 /// Parse a primitive type.
 fn primitive_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
     alt((
@@ -317,7 +311,10 @@ fn comment_def<'a>(input: &mut &'a [u8]) -> ModalResult<Comment<'a>, InputError<
         ),
         take_while(0.., |c: u8| c != b'\n'),
     )
-    .map(|content| Comment::new(bytes_to_str(content)))
+    .map(|content| {
+        // The input is that of a string, and only cut at ASCII characters.
+        Comment::new(core::str::from_utf8(content).unwrap())
+    })
     .parse_next(input)
 }
 
