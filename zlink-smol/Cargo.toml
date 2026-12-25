@@ -28,7 +28,6 @@ futures-util = { version = "0.3.31", default-features = false, features = [
 ] }
 async-io = "2.3"
 async-broadcast = "0.7"
-pin-project-lite = "0.2"
 
 [dev-dependencies]
 smol = { version = "2.0" }

@@ -14,7 +14,6 @@ server = [
     "zlink-core/server",
     "zruntime/broadcast",
     "dep:futures-core",
-    "dep:pin-project-lite",
 ]
 proxy = ["zlink-core/proxy"]
 service = ["server", "introspection", "zlink-core/service"]
@@ -27,7 +26,6 @@ defmt = ["zlink-core/defmt"]
 [dependencies]
 futures-core = { version = "0.3.34", default-features = false, optional = true }
 futures-util = { version = "0.3.31", default-features = false, features = ["io"] }
-pin-project-lite = { version = "0.2.16", optional = true }
 zlink-core = { path = "../zlink-core", version = "=0.11.0", default-features = false, features = ["std"] }
 zruntime = { version = "0.2.3", default-features = false, features = [
     "runtime",
