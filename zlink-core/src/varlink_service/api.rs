@@ -64,21 +64,12 @@ pub enum OwnedReply {
     InterfaceDescription(InterfaceDescription<'static>),
 }
 
-#[cfg(feature = "idl")]
 impl<'a> From<Reply<'a>> for OwnedReply {
     fn from(reply: Reply<'a>) -> Self {
         match reply {
             Reply::Info(info) => OwnedReply::Info(info.into()),
+            #[cfg(feature = "idl")]
             Reply::InterfaceDescription(desc) => OwnedReply::InterfaceDescription(desc),
-        }
-    }
-}
-
-#[cfg(not(feature = "idl"))]
-impl<'a> From<Reply<'a>> for OwnedReply {
-    fn from(reply: Reply<'a>) -> Self {
-        match reply {
-            Reply::Info(info) => OwnedReply::Info(info.into()),
         }
     }
 }
