@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, format_ident, quote};
-use syn::{Error, GenericParam, ItemImpl, Type};
+use syn::{GenericParam, ItemImpl, Type};
 
 use super::{
     attrs::InterfaceAttrs,
@@ -53,7 +53,7 @@ pub(super) fn generate_trait_impl(
     methods_info: &[MethodInfo],
     interface_attrs: &InterfaceAttrs,
     impl_comments: &[String],
-) -> Result<TokenStream, Error> {
+) -> TokenStream {
     let crate_path = &interface_attrs.crate_path;
     let self_ty = &item_impl.self_ty;
 
@@ -84,11 +84,11 @@ pub(super) fn generate_trait_impl(
         &method_call_name,
         &interface_attrs.interface,
         crate_path,
-    )?;
+    );
 
     // Generate the Reply enum for parameters.
     let reply_params_enum =
-        generate_reply_params_enum(methods_info, &method_call_name, &reply_params_name)?;
+        generate_reply_params_enum(methods_info, &method_call_name, &reply_params_name);
 
     // Generate the combo ReplyError enum (always include varlink_service::Error).
     let (reply_error_enum, error_type_map) =
@@ -104,7 +104,7 @@ pub(super) fn generate_trait_impl(
         interface_attrs,
         &description_name,
         impl_comments,
-    )?;
+    );
 
     // Generate the ReplyStreamParams enum for streaming methods.
     let (reply_stream_params_enum, stream_item_type_map) =
@@ -276,7 +276,7 @@ pub(super) fn generate_trait_impl(
         }
     };
 
-    Ok(quote! {
+    quote! {
         #interface_description
 
         #method_call_enum
@@ -330,7 +330,7 @@ pub(super) fn generate_trait_impl(
                 #methods_match
             }
         }
-    })
+    }
 }
 
 /// Generate the MethodCall enum for deserializing incoming calls.
@@ -343,7 +343,7 @@ fn generate_method_call_enum(
     enum_name: &Ident,
     interface: &str,
     crate_path: &TokenStream,
-) -> Result<TokenStream, Error> {
+) -> TokenStream {
     let (params_structs, variants): (Vec<TokenStream>, Vec<TokenStream>) = methods_info
         .iter()
         .map(|method| {
@@ -363,7 +363,7 @@ fn generate_method_call_enum(
     let unknown_variant = format_ident!("__{}Unknown", enum_name);
 
     // Note: #[serde(other)] must be on the last variant.
-    Ok(quote! {
+    quote! {
         #(#params_structs)*
 
         #[allow(private_interfaces)]
@@ -374,7 +374,7 @@ fn generate_method_call_enum(
             #[serde(other)]
             #unknown_variant,
         }
-    })
+    }
 }
 
 /// Generate the struct that the parameters of a call to `method` are deserialized into.
@@ -792,7 +792,7 @@ fn generate_reply_params_enum(
     methods_info: &[MethodInfo],
     method_call_name: &Ident,
     enum_name: &Ident,
-) -> Result<TokenStream, Error> {
+) -> TokenStream {
     // Collect unique return types from methods.
     let mut variants: Vec<TokenStream> = Vec::new();
     let return_types = methods_info.iter().filter_map(|m| m.return_type.as_ref());
@@ -821,7 +821,7 @@ fn generate_reply_params_enum(
 
     let unused_variant = format_ident!("__{}Unused", enum_name);
 
-    Ok(quote! {
+    quote! {
         #[allow(private_interfaces)]
         #[derive(::core::fmt::Debug, ::serde::Serialize)]
         #[serde(untagged)]
@@ -830,7 +830,7 @@ fn generate_reply_params_enum(
             // The lifetime must be used even if no type does.
             #unused_variant(::core::marker::PhantomData<&'__ser ()>),
         }
-    })
+    }
 }
 
 /// Generate the constant of the interface description, named `const_name`.
@@ -839,7 +839,7 @@ fn generate_interface_description(
     interface_attrs: &InterfaceAttrs,
     const_name: &Ident,
     impl_comments: &[String],
-) -> Result<TokenStream, Error> {
+) -> TokenStream {
     let InterfaceAttrs {
         interface,
         crate_path,
@@ -925,7 +925,7 @@ fn generate_interface_description(
             let comment_objects =
                 crate::introspect::shared::generate_comment_objects(&comments, crate_path);
 
-            Ok(quote! {
+            quote! {
                 const #method_const_name: &#crate_path::idl::Method<'static> = &{
                     #in_params_const
                     #out_params_const
@@ -936,9 +936,9 @@ fn generate_interface_description(
                         &[#(#comment_objects),*],
                     )
                 };
-            })
+            }
         })
-        .collect::<Result<_, Error>>()?;
+        .collect();
 
     // Generate the list of method references.
     let method_refs: Vec<TokenStream> = (0..methods_info.len())
@@ -986,7 +986,7 @@ fn generate_interface_description(
     let interface_comment_objects =
         crate::introspect::shared::generate_comment_objects(impl_comments, crate_path);
 
-    Ok(quote! {
+    quote! {
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         const #const_name: &#crate_path::idl::Interface<'static> = &{
@@ -1020,7 +1020,7 @@ fn generate_interface_description(
                 &[#(#interface_comment_objects),*],
             )
         };
-    })
+    }
 }
 
 /// Generate the `match` over the methods that calls the method represented by `__method`.

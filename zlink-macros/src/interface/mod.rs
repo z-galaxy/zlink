@@ -73,7 +73,7 @@ fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Error> {
 
     // Generate the trait implementation (uses generics from item_impl if present).
     let trait_impl =
-        codegen::generate_trait_impl(&item_impl, &methods_info, &interface_attrs, &impl_comments)?;
+        codegen::generate_trait_impl(&item_impl, &methods_info, &interface_attrs, &impl_comments);
 
     // Prepare the output impl block.
     let mut output_impl = item_impl;
