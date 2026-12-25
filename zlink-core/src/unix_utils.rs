@@ -393,10 +393,8 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
 /// Whether `fd` is a Unix domain stream socket.
 #[cfg(all(feature = "handover", target_os = "linux"))]
 pub(crate) fn is_unix_stream(fd: impl AsFd) -> bool {
-    let fd = fd.as_fd();
-
-    socket_option(fd, libc::SO_TYPE).is_ok_and(|kind| kind == libc::SOCK_STREAM)
-        && socket_option(fd, libc::SO_DOMAIN).is_ok_and(|domain| domain == libc::AF_UNIX)
+    zocket::socket_type(&fd).is_ok_and(|kind| kind == zocket::SocketType::STREAM)
+        && zocket::socket_domain(&fd).is_ok_and(|domain| domain == zocket::Domain::UNIX)
 }
 
 /// The credentials of a process that came along with a message.
@@ -506,29 +504,6 @@ fn touch(path: &Path) -> io::Result<()> {
     }
 
     Ok(())
-}
-
-/// The value of the socket option `name` of `fd`, at the `SOL_SOCKET` level, which is an `int`.
-#[cfg(all(feature = "handover", target_os = "linux"))]
-fn socket_option(fd: BorrowedFd<'_>, name: libc::c_int) -> io::Result<libc::c_int> {
-    let mut value: libc::c_int = 0;
-    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `value` has room for the `len` bytes that the call writes at most, and `fd` stays
-    // open for as long as the call lasts.
-    let ret = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            name,
-            (&raw mut value).cast(),
-            &mut len,
-        )
-    };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    Ok(value)
 }
 
 /// The extended attribute holding a Varlink socket's role or entrypoint marker.
