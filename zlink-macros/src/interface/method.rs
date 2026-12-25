@@ -188,6 +188,15 @@ impl MethodInfo {
         let stream = is_streaming
             .then(|| StreamInfo::extract(&method.sig, return_fds))
             .transpose()?;
+        if let Some(stream) = &stream
+            && stream.is_impl_trait()
+        {
+            // The stream outlives the call to `handle` that gets it from the method, while an
+            // `impl Trait` captures the lifetimes of the parameters by default, such as that of
+            // `&self`, since edition 2024.
+            let ty = &stream.ty;
+            method.sig.output = syn::parse_quote!(-> #ty + 'static);
+        }
         let (return_type, error_type) = match stream {
             Some(_) => (None, None),
             None => extract_return_types(&method.sig, return_fds)?,
