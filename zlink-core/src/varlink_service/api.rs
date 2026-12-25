@@ -190,7 +190,8 @@ impl core::fmt::Display for Error<'_> {
 /// This is a newtype wrapper around `Error<'static>`, allowing it to be deserialized as owned data.
 /// This is required for the chain API because the internal buffer may be reused between stream
 /// iterations.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Error<'_>")]
 pub struct OwnedError(Error<'static>);
 
 impl OwnedError {
@@ -234,24 +235,6 @@ impl core::fmt::Display for OwnedError {
 impl<'a> From<Error<'a>> for OwnedError {
     fn from(err: Error<'a>) -> Self {
         Self(err.into_owned())
-    }
-}
-
-impl Serialize for OwnedError {
-    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for OwnedError {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Error::deserialize(deserializer).map(Self::from)
     }
 }
 
@@ -398,6 +381,17 @@ mod tests {
                 interface: Cow::Owned("test.interface".into())
             }
         );
+    }
+
+    #[test]
+    fn owned_error_serialization() {
+        let err = Error::MethodNotFound {
+            method: Cow::Borrowed("org.example.Foo"),
+        };
+        let json = serialize_error(&err);
+
+        let err = OwnedError::from(err);
+        assert_eq!(serde_json::to_string(&err).unwrap(), json);
     }
 
     #[test]

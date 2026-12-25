@@ -1,6 +1,6 @@
 #[cfg(feature = "introspection")]
 use crate::introspect::Type;
-use crate::names::{InterfaceName, OwnedInterfaceName};
+use crate::names::InterfaceName;
 use alloc::{borrow::Cow, vec::Vec};
 use serde::{Deserialize, Serialize};
 
@@ -92,7 +92,8 @@ impl<'a> Info<'a> {
 /// let json = r#"{"vendor":"Test","product":"Product","version":"1.0","url":"https://example.com","interfaces":["org.varlink.service"]}"#;
 /// let info: OwnedInfo = serde_json::from_str(json).unwrap();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Info<'_>")]
 pub struct OwnedInfo(Info<'static>);
 
 impl OwnedInfo {
@@ -147,38 +148,6 @@ impl core::ops::DerefMut for OwnedInfo {
 impl<'a> From<Info<'a>> for OwnedInfo {
     fn from(info: Info<'a>) -> Self {
         Self(info.into_owned())
-    }
-}
-
-impl<'de> Deserialize<'de> for OwnedInfo {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use alloc::string::String;
-
-        // Deserialize into owned strings directly.
-        #[derive(Deserialize)]
-        struct InfoOwned {
-            vendor: String,
-            product: String,
-            version: String,
-            url: String,
-            interfaces: Vec<OwnedInterfaceName>,
-        }
-
-        let info = InfoOwned::deserialize(deserializer)?;
-        Ok(Self(Info {
-            vendor: Cow::Owned(info.vendor),
-            product: Cow::Owned(info.product),
-            version: Cow::Owned(info.version),
-            url: Cow::Owned(info.url),
-            interfaces: info
-                .interfaces
-                .into_iter()
-                .map(OwnedInterfaceName::into_inner)
-                .collect(),
-        }))
     }
 }
 
