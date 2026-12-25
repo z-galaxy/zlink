@@ -184,6 +184,14 @@ macro_rules! impl_name {
             }
         }
 
+        impl ::core::str::FromStr for $owned {
+            type Err = $crate::Error;
+
+            fn from_str(name: &str) -> Result<Self, Self::Err> {
+                Self::try_from(name)
+            }
+        }
+
         impl TryFrom<::alloc::string::String> for $owned {
             type Error = $crate::Error;
 

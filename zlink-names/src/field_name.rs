@@ -117,6 +117,17 @@ mod tests {
     // The tests below cover the API that all the name families share, through this one.
 
     #[test]
+    fn owned_from_str() {
+        let name = "user_name".parse::<OwnedFieldName>().unwrap();
+        assert_eq!(name.as_str(), "user_name");
+
+        assert_eq!(
+            "user-name".parse::<OwnedFieldName>(),
+            Err(Error::InvalidFieldName)
+        );
+    }
+
+    #[test]
     fn owned_copies_are_independent() {
         let source = String::from("user_name");
         let name = FieldName::try_from(source.as_str()).unwrap();
