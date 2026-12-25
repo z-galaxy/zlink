@@ -142,11 +142,7 @@ impl Error<'_> {
     }
 }
 
-impl core::error::Error for Error<'_> {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        None
-    }
-}
+impl core::error::Error for Error<'_> {}
 
 impl core::fmt::Display for Error<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -211,11 +207,7 @@ impl core::ops::DerefMut for OwnedError {
     }
 }
 
-impl core::error::Error for OwnedError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        self.0.source()
-    }
-}
+impl core::error::Error for OwnedError {}
 
 impl core::fmt::Display for OwnedError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
