@@ -9,12 +9,12 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-serde = ["dep:serde"]
+serde = ["dep:serde", "zcheapstr/serde"]
 
 [dependencies]
 serde = { version = "1.0.218", default-features = false, features = ["alloc"], optional = true }
 winnow = { version = "1.0", default-features = false, features = ["parser"] }
-zcheapstr = { version = "1.2", default-features = false }
+zcheapstr = { version = "1.4", default-features = false }
 
 [dev-dependencies]
 serde = { version = "1.0.218", features = ["derive"] }
