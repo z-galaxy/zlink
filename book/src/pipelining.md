@@ -95,12 +95,12 @@ Things to know about chains:
 
 * **Oneway calls chain too**, and consume no reply slot: a chain of three calls where one is
   `oneway` yields exactly two replies.
-* **Mind the size.** `send` writes the whole chain before any reply is read, while a service may
-  read no more calls until there's room for its replies. If neither the calls nor the replies fit
-  the buffers of the socket (some 200 KiB on Linux), each side can end up waiting for the other to
-  read: the service to write a reply, and `send` to write the later calls. Split such a chain up,
-  and read the replies to each part before you send the next one. What a connection has queued can't
-  take more than 100 MiB in any case: adding a call beyond that fails with `Error::BufferOverflow`.
+* **Mind the size.** What a connection has queued can't take more than 100 MiB: adding a call beyond
+  that fails with `Error::BufferOverflow`. A chain doesn't have to fit the buffers of the socket
+  (some 200 KiB on Linux), though. While `send` waits for the service to read the calls, it reads
+  the replies that come, as the service may read no more calls until there's room for these, and
+  keeps them in memory for the stream. If they take more than 100 MiB, `send` fails with the same
+  error. Split such a chain up, and read the replies to each part before you send the next one.
 * **Pin or box the stream.** It isn't `Unpin`, so it has to be pinned to be polled, as `pin_mut!`
   does above, or boxed with [`StreamExt::boxed`], or [`StreamExt::boxed_local`] if it isn't
   `Send`, which also gives it a type that can be named. It's `Send` if the connection and the
@@ -160,7 +160,7 @@ let replies = conn
 # }
 ```
 
-And at the very bottom sit `WriteConnection::enqueue_call` (serialize a call into the write buffer
+And at the very bottom sit `Connection::enqueue_call` (serialize a call into the write buffer
 without flushing) and `flush` (write out everything queued) — which is all a chain really is.
 
 ## What you actually save

@@ -129,8 +129,8 @@ use crate::{
 #[cfg(feature = "std")]
 use alloc::vec;
 pub use chain::Chain;
-use core::{fmt::Debug, sync::atomic::AtomicUsize};
-use futures_util::future::try_join;
+use core::{fmt::Debug, pin::pin, sync::atomic::AtomicUsize};
+use futures_util::future::{Either, select, try_join};
 #[cfg(feature = "std")]
 use socket::FetchPeerCredentials;
 pub use write_connection::WriteConnection;
@@ -232,7 +232,9 @@ where
     ///
     /// Convenience wrapper around [`WriteConnection::send_call`], except that it sends nothing
     /// once the connection has received a message that broke the protocol (see
-    /// [`ReadConnection`]): it fails with [`Error::ProtocolViolation`] instead.
+    /// [`ReadConnection`]): it fails with [`Error::ProtocolViolation`] instead. While it waits for
+    /// room in the socket, it also reads the replies to earlier calls, as [`Connection::flush`]
+    /// does.
     ///
     /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn send_call<Method>(
@@ -245,13 +247,11 @@ where
     {
         self.read.fail_if_broken()?;
         #[cfg(feature = "std")]
-        {
-            self.write.send_call(call, fds).await
-        }
+        self.write.enqueue_call(call, fds)?;
         #[cfg(not(feature = "std"))]
-        {
-            self.write.send_call(call).await
-        }
+        self.write.enqueue_call(call)?;
+
+        self.flush().await
     }
 
     /// Receives a method call reply.
@@ -456,10 +456,43 @@ where
     /// even the calls and replies enqueued before it: it fails with [`Error::ProtocolViolation`]
     /// instead.
     ///
+    /// If the socket has no room for the calls, this has to wait for the service to read those
+    /// before them, and the service may read no more until there's room for its replies. So this
+    /// also reads the replies that come meanwhile, and keeps them in memory until they're received.
+    /// If they take more than 100 MiB, this fails with [`Error::BufferOverflow`]: the calls that
+    /// weren't written stay queued then, and the replies that were read can still be received. A
+    /// connection that waits for no replies, such as that of a server, reads nothing here.
+    ///
+    /// In std mode, the replies read here keep their file descriptors if one of the calls whose
+    /// replies are still to come returns some (see `Call::return_fds`), or if the connection is
+    /// already set to receive them (see `ReadConnection::set_receive_fds`). The file descriptors
+    /// are closed otherwise.
+    ///
+    /// [`Error::BufferOverflow`]: crate::Error::BufferOverflow
     /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     pub async fn flush(&mut self) -> Result<()> {
         self.read.fail_if_broken()?;
-        self.write.flush().await
+        // Only a client waits for replies. If a server read calls here, a client that never
+        // receives the replies to them could fill the memory of the server.
+        if !self.expects_replies() {
+            return self.write.flush().await;
+        }
+
+        #[cfg(feature = "std")]
+        let fds = self.write.calls.expected_fds(self.read.num_answered_calls);
+        let mut flushed = pin!(self.write.flush());
+        loop {
+            // The flush is polled first, so that nothing is read unless it waits for the service,
+            // which may read no more calls until its replies are read.
+            let read = pin!(self.read.read_from_socket(
+                #[cfg(feature = "std")]
+                fds,
+            ));
+            match select(flushed.as_mut(), read).await {
+                Either::Left((flushed, _)) => return flushed,
+                Either::Right((read, _)) => read?,
+            }
+        }
     }
 
     /// Start a chain of method calls.
@@ -827,7 +860,7 @@ where
         Ok(self.credentials.as_ref().unwrap())
     }
 
-    /// The credentials passed through over the socket with the latest message (if any).
+    /// The credentials passed over the socket with the latest message received (if any).
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub fn received_credentials(&self) -> Option<&std::sync::Arc<PassedCredentials>>
     where
@@ -892,8 +925,7 @@ where
 
     // Receives the replies to the calls made so far that weren't received yet, and discards them.
     async fn discard_replies(&mut self) -> Result<()> {
-        let calls = self.write.calls;
-        if calls.more(self.read.num_answered_calls).is_none() {
+        if !self.expects_replies() {
             return Ok(());
         }
 
@@ -901,13 +933,20 @@ where
         // Some of the calls can still be queued. The replies are read while these are written, as a
         // service may read no more of them until it has written its replies.
         let discarded = self.read.discard_replies(
-            calls,
+            self.write.calls,
             #[cfg(feature = "std")]
             ExpectedFds::NONE,
         );
         try_join(self.write.flush(), discarded).await?;
 
         Ok(())
+    }
+
+    // Whether some of the replies to the calls made so far weren't received yet.
+    fn expects_replies(&self) -> bool {
+        let next_reply = self.read.num_answered_calls;
+
+        self.write.calls.more(next_reply).is_some()
     }
 }
 

@@ -67,7 +67,7 @@ use super::{
     socket::{IntoStd, Socket},
     write_connection::MessageFds,
 };
-use crate::{Fd, unix_utils};
+use crate::{Call, Fd, unix_utils};
 
 impl<S> Connection<S>
 where
@@ -80,10 +80,11 @@ where
     /// given up whole (see [`Socket::join`] and [`IntoStd`]), what was read off it but not
     /// received, such as the method calls that a server read but didn't handle, and what was
     /// enqueued but not written, along with the file descriptors of both, and the credentials that
-    /// came with the latest read, which are those of what was read but not received. It also tells
-    /// of the calls that the connection made and whose replies weren't all received. The other
-    /// process goes on with it through [`Connection::take_over`]. The credentials of the peer, and
-    /// those to send, are left behind, for the other process to fetch or to set anew.
+    /// came with the latest read, which the other process takes for those of all that was read but
+    /// not received. It also tells of the calls that the connection made and whose replies weren't
+    /// all received. The other process goes on with it through [`Connection::take_over`]. The
+    /// credentials of the peer, and those to send, are left behind, for the other process to fetch
+    /// or to set anew.
     ///
     /// It fails with [`crate::Error::ProtocolViolation`] once the connection has received a message
     /// that broke the protocol (see [`ReadConnection`]), as the other process would receive what
@@ -125,11 +126,11 @@ where
     /// before the hand-over, open a new connection in place of such a one.
     ///
     /// The connection receives no file descriptors, whatever the one that was handed over was set
-    /// to. Where it's used directly, set it to receive them (see
-    /// [`ReadConnection::set_receive_fds`]) before it receives messages that come with some, those
-    /// that were read but not received included, as their file descriptors are closed otherwise.
-    /// `Server::take_over` and `MultiServer::take_over` set each connection that they take over to
-    /// receive them if its service does (see `Service::RECEIVES_FDS`).
+    /// to. Where it's used directly and needs them, set it to receive them (see
+    /// [`ReadConnection::set_receive_fds`]) before it receives or sends anything: those of the
+    /// messages that it receives are closed otherwise, those that were read but not received
+    /// included. `Server::take_over` and `MultiServer::take_over` set each connection that they
+    /// take over to receive them if its service does (see `Service::RECEIVES_FDS`).
     ///
     /// The socket becomes an `S` through its `TryFrom` impl, as those of the runtime crates make
     /// one on the runtime of the calling thread: tokio's panics outside of a runtime.
@@ -158,7 +159,7 @@ where
         );
         let mut write = WriteConnection::with_unwritten(write, id, unwritten, unwritten_fds);
         for more in unanswered_calls {
-            write.calls.add(more);
+            write.calls.add(&Call::new(()).set_more(more));
         }
 
         Ok(Self {

@@ -6,17 +6,17 @@
 //! tests do. The calls read but not received go over with the credentials that came with them, a
 //! reply that the first instance interrupted as it stopped is finished by the next one, and a
 //! connection on a local zruntime runtime goes on on one too. The connection of a client goes over
-//! as well, along with the calls that still have replies to come. The servers hand their
-//! connections over themselves, along with the state of their services, and of what makes those of
-//! a `MultiServer`, which the next instance resumes from, and close the connections whose state it
-//! can't read.
+//! as well, along with the calls that still have replies to come, and with the credentials of the
+//! replies that it read ahead. The servers hand their connections over themselves, along with the
+//! state of their services, and of what makes those of a `MultiServer`, which the next instance
+//! resumes from, and close the connections whose state it can't read.
 
 #![cfg(all(feature = "handover", feature = "service", target_os = "linux"))]
 
 use std::{
     cell::{Cell, RefCell},
     future::poll_fn,
-    io::{Read, Write},
+    io::{self, Read, Write},
     num::NonZeroU64,
     os::{fd::OwnedFd, unix::net::UnixStream as StdUnixStream},
     rc::Rc,
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 use zlink::{
     Call, Connection, MakeService, MultiServer, ReadyListener, Server, Service, Stopped, Unsaved,
-    connection::{Handover, Socket},
+    connection::{Handover, Pid, Socket},
     introspect::{self, CustomType},
     service::Resume,
 };
@@ -147,6 +147,34 @@ async fn credentials_of_calls_read_but_not_received_go_over() {
     server.receive_call::<Methods>().await.unwrap();
     let creds = server.read().received_credentials().unwrap();
     assert_eq!((creds.process_id(), creds.unix_user_id()), sender);
+}
+
+/// The credentials that came with the replies that a client read ahead, while its call waited for
+/// room in the socket, go over with them, even if the client received none of them.
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn credentials_of_replies_read_ahead_go_over() {
+    let (mut service, mut client_end) = StdUnixStream::pair().unwrap();
+    // The service never reads, so the call of the client finds no room in the socket.
+    client_end.set_nonblocking(true).unwrap();
+    let error = io::copy(&mut io::repeat(0), &mut client_end).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let mut client = Connection::new(Stream::try_from(client_end).unwrap());
+    service
+        .write_all(b"{\"parameters\":{\"count\":1}}\0")
+        .unwrap();
+    let call = Call::new(Methods::Count);
+    let sent = timeout(Duration::from_millis(100), client.send_call(&call, [])).await;
+    assert!(sent.is_err());
+
+    let (record, fds) = saved(&client.hand_over().unwrap());
+    let json: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_ne!(json["unreceived"], "");
+    let handover = Handover::restore(&record, fds).unwrap();
+    let mut client = Connection::<Stream>::take_over(handover).unwrap();
+    assert!(client.received_credentials().is_none());
+    assert_eq!(received_count(&mut client).await, 1);
+    let creds = client.received_credentials().unwrap();
+    assert_eq!(creds.process_id(), Pid::from_raw(std::process::id()));
 }
 
 /// The calls that a client made go over with its connection: the replies to them that are still to

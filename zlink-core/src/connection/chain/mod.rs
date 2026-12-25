@@ -20,8 +20,8 @@ use serde::{Serialize, de::DeserializeOwned};
 /// the entire chain using [`Chain::send`] or [`Chain::send_ignore_replies`].
 ///
 /// A chain can have any number of calls, as long as what the connection has queued takes no more
-/// than 100 MiB (see [`Chain::append`]). One that doesn't fit the buffers of the socket, which are
-/// much smaller, takes some care (see [`Chain::send`]).
+/// than 100 MiB (see [`Chain::append`]), and neither do the replies that come before all of the
+/// calls are sent (see [`Chain::send`]).
 ///
 /// Oneway calls (where `Call::oneway() == Some(true)`) do not expect replies and are handled
 /// automatically by the chain.
@@ -135,11 +135,11 @@ where
     /// weren't received asks for an upgrade (see [`Call::upgrade`]): a service that accepted the
     /// upgrade takes the next call for data of the other protocol.
     ///
-    /// All of the calls are sent before any reply is received, those to earlier calls included. A
-    /// service may read no more calls until there's room for its replies, so if neither the calls
-    /// nor the replies fit the buffers of the socket, each side can end up waiting for the other to
-    /// read: the service to write a reply, and the client to write the later calls. Split such a
-    /// chain up, and receive the replies to each part before you send the next one.
+    /// All of the calls are sent once this returns. If they don't fit the buffers of the socket,
+    /// this has to wait for the service to read them, and reads the replies that come meanwhile
+    /// into memory, those to earlier calls included, as [`Connection::flush`] does. If these take
+    /// more than 100 MiB, this fails with [`Error::BufferOverflow`]. Split such a chain up, and
+    /// receive the replies to each part before you send the next one.
     ///
     /// The replies are of owned types (`DeserializeOwned`), as they can't borrow from the buffer
     /// that the connection reads into, which the next reply reuses. This limitation may be lifted
@@ -153,6 +153,7 @@ where
     ///
     /// [`StreamExt::boxed`]: futures_util::StreamExt::boxed
     /// [`StreamExt::boxed_local`]: futures_util::StreamExt::boxed_local
+    /// [`Error::BufferOverflow`]: crate::Error::BufferOverflow
     /// [`Error::ProtocolViolation`]: crate::Error::ProtocolViolation
     /// [`ReadConnection`]: super::ReadConnection
     pub async fn send<ReplyParams, ReplyError>(
@@ -163,7 +164,7 @@ where
         ReplyError: DeserializeOwned + Debug,
     {
         // Flush all enqueued calls.
-        self.connection.write.flush().await?;
+        self.connection.flush().await?;
 
         Ok(reply_stream::new(
             self.connection.read_mut(),

@@ -65,8 +65,13 @@ pub struct ReadConnection<Read: ReadHalf> {
     // File descriptors received along with data in `buffer` that haven't been returned yet.
     #[cfg(feature = "std")]
     pending_fds: VecDeque<PendingFds>,
+    // The credentials that came with the latest message received.
     #[cfg(all(feature = "std", target_os = "linux"))]
     received_credentials: Option<std::sync::Arc<PassedCredentials>>,
+    // The credentials that came after these, each with the position in `buffer` where the data
+    // that came with them starts.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    pending_credentials: VecDeque<(usize, std::sync::Arc<PassedCredentials>)>,
     // Whether the messages received come with the file descriptors that the peer sent with them.
     #[cfg(feature = "std")]
     receive_fds: bool,
@@ -91,6 +96,8 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             pending_fds: VecDeque::new(),
             #[cfg(all(feature = "std", target_os = "linux"))]
             received_credentials: None,
+            #[cfg(all(feature = "std", target_os = "linux"))]
+            pending_credentials: VecDeque::new(),
             #[cfg(feature = "std")]
             receive_fds: false,
             broken: false,
@@ -114,9 +121,10 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// [`ReadHalf::read_without_fds`]), and closes any that come all the same. A server sets its
     /// connections to receive them if its service does (see `Service::RECEIVES_FDS`), and a
     /// client receives those of the replies to a call that returns them (see
-    /// [`Call::return_fds`]), whatever this is set to. Set this for a connection whose receives
-    /// can't tell which call a reply is to, such as [`ReadConnection::receive_reply`], or that
-    /// receives method calls that take file descriptors without a server.
+    /// [`Call::return_fds`]), whatever this is set to. Set this for a connection that receives
+    /// method calls that take file descriptors without a server, or whose receives can't tell which
+    /// call a reply is to, such as [`ReadConnection::receive_reply`]. For the latter, set it before
+    /// the call is sent, as its replies can be read at any time after that.
     ///
     /// This doesn't change whether the peer can send file descriptors over the socket (see
     /// [`ReadHalf::set_pass_fds`]).
@@ -409,6 +417,13 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             );
             fds.clear();
         }
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        while let Some((start, _)) = self.pending_credentials.front()
+            && *start <= null_index
+        {
+            let credentials = self.pending_credentials.pop_front();
+            self.received_credentials = credentials.map(|(_, credentials)| credentials);
+        }
         self.msg_pos = null_index + 1;
         if self.msg_pos == self.read_pos {
             // Everything read was received, so the buffer can be reused from its start.
@@ -473,21 +488,27 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             .map_or(self.msgs_end - 1, |i| pos + i)
     }
 
-    // Reads from the socket until at least one complete message is buffered, with room for file
-    // descriptors if the connection receives them or `expected` has the receive expect them.
-    async fn read_from_socket(
+    // Reads from the socket until at least one more complete message is buffered, with room for
+    // file descriptors if the connection receives them or `expected` has the receive expect them.
+    //
+    // Dropping the future loses nothing that was read.
+    pub(super) async fn read_from_socket(
         &mut self,
         #[cfg(feature = "std")] expected: ExpectedFds,
     ) -> Result<()> {
         if self.msg_pos > 0 {
-            // Move the start of the next message to the start of the buffer, making room for the
-            // rest of it.
+            // Move what wasn't received yet to the start of the buffer, making room for what comes
+            // after it.
             self.buffer.copy_within(self.msg_pos..self.read_pos, 0);
             #[cfg(feature = "std")]
             self.move_pending_fds_to_start();
+            #[cfg(all(feature = "std", target_os = "linux"))]
+            for (start, _) in &mut self.pending_credentials {
+                *start -= self.msg_pos;
+            }
             self.read_pos -= self.msg_pos;
+            self.msgs_end -= self.msg_pos;
             self.msg_pos = 0;
-            self.msgs_end = 0;
         }
 
         loop {
@@ -517,8 +538,14 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             }
             self.read_pos += result.bytes_read();
             #[cfg(all(feature = "std", target_os = "linux"))]
-            if let Some(creds) = result.take_credentials() {
-                self.received_credentials = Some(std::sync::Arc::new(creds));
+            if let Some(creds) = result.take_credentials()
+                && self
+                    .pending_credentials
+                    .back()
+                    .is_none_or(|(_, latest)| **latest != creds)
+            {
+                self.pending_credentials
+                    .push_back((read_start, std::sync::Arc::new(creds)));
             }
             #[cfg(feature = "std")]
             if !result.fds().is_empty() {
@@ -535,10 +562,11 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                 let pos = read_start;
 
                 // They have to come with the first byte of a message. What was read before this
-                // read is the start of one, so unless that one ends before `pos`, they came in the
-                // middle of it. On Linux, that goes unnoticed if this read has the start of a
-                // message too, that one or the next, as they may have come with that.
-                if read_start > 0 && !self.buffer[read_start..pos].contains(&b'\0') {
+                // read, but for the complete messages, is the start of one, so unless that one ends
+                // before `pos`, they came in the middle of it. On Linux, that goes unnoticed if
+                // this read has the start of a message too, that one or the next, as they may have
+                // come with that.
+                if read_start > self.msgs_end && !self.buffer[read_start..pos].contains(&b'\0') {
                     debug!(
                         "connection {}: received file descriptors in the middle of a message",
                         self.id
@@ -608,7 +636,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         }
     }
 
-    /// The credentials passed through over the socket with the latest message (if any).
+    /// The credentials passed over the socket with the latest message received (if any).
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub fn received_credentials(&self) -> Option<&std::sync::Arc<PassedCredentials>>
     where
@@ -643,19 +671,22 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         conn.read_pos = read_pos;
         conn.msgs_end = msgs_end;
         conn.pending_fds = fds;
-        conn.received_credentials = credentials;
+        conn.pending_credentials
+            .extend(credentials.map(|credentials| (0, credentials)));
 
         conn
     }
 
     /// Take the credentials that came with the latest read, which
-    /// [`ReadConnection::received_credentials`] gives for each message received until the next
-    /// read, those of what was read but not received included.
+    /// [`ReadConnection::with_unreceived`] gives to all of what was read but not received.
     #[cfg(all(feature = "handover", target_os = "linux"))]
     pub(super) fn take_received_credentials(
         &mut self,
     ) -> Option<std::sync::Arc<PassedCredentials>> {
-        self.received_credentials.take()
+        self.pending_credentials
+            .pop_back()
+            .map(|(_, credentials)| credentials)
+            .or(self.received_credentials.take())
     }
 
     /// Consume the connection into the read half of the socket, what was read from it but not

@@ -11,11 +11,17 @@ use super::{BUFFER_SIZE, Call, Reply, socket::WriteHalf};
 use crate::log::debug2format;
 
 #[cfg(feature = "std")]
+use super::read_connection::ExpectedFds;
+#[cfg(feature = "std")]
 use crate::Fd;
 
 /// A connection.
 ///
 /// The low-level API to send messages.
+///
+/// If the calls that you send don't fit the buffers of the socket, receive the replies through the
+/// [`ReadConnection`] at the same time: a service may read no more calls until there's room for its
+/// replies. A [`Connection`] reads them itself while it sends calls (see [`Connection::flush`]).
 ///
 /// A message with a float that is NaN or infinite fails to be sent, with [`Error::Json`], and
 /// nothing of it is queued: JSON can't represent such floats, and the Varlink specification
@@ -28,7 +34,10 @@ use crate::Fd;
 /// documentation. If the future of a method that writes is dropped before it completes, the
 /// unwritten data stays queued, and the next flush or send writes it first.
 ///
+/// [`Connection`]: super::Connection
+/// [`Connection::flush`]: super::Connection::flush
 /// [`Error::Json`]: crate::Error::Json
+/// [`ReadConnection`]: super::ReadConnection
 #[derive(Debug)]
 pub struct WriteConnection<Write: WriteHalf> {
     pub(super) socket: Write,
@@ -202,7 +211,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         #[cfg(not(feature = "std"))]
         self.enqueue(call)?;
         if !call.oneway() {
-            self.calls.add(call.more());
+            self.calls.add(call);
         }
 
         Ok(())
@@ -450,17 +459,24 @@ pub(super) struct QueuedCalls {
     more: u64,
     /// The last one of the calls before those 64 that set `more`.
     older_more: Option<u64>,
+    /// The last call whose replies can come with file descriptors.
+    #[cfg(feature = "std")]
+    last_fds: Option<u64>,
 }
 
 impl QueuedCalls {
-    /// Adds a call, which sets `more` or not.
-    pub(super) fn add(&mut self, more: bool) {
+    /// Adds `call`, which has to be one that gets replies.
+    pub(super) fn add<Method>(&mut self, call: &Call<Method>) {
         if self.more >> 63 == 1 {
             // The first of the last 64 calls, which this one takes the place of.
             self.older_more = Some(self.num - 64);
         }
+        #[cfg(feature = "std")]
+        if call.return_fds() {
+            self.last_fds = Some(self.num);
+        }
         self.num += 1;
-        self.more = (self.more << 1) | u64::from(more);
+        self.more = (self.more << 1) | u64::from(call.more());
     }
 
     /// Whether the call at `index` set `more`, if there is such a call.
@@ -475,5 +491,15 @@ impl QueuedCalls {
         }
 
         Some(Some(index) <= self.older_more)
+    }
+
+    /// The file descriptors that a read expects if it's made ahead of the receives of the replies
+    /// to the call at `index` and to those after it.
+    #[cfg(feature = "std")]
+    pub(super) fn expected_fds(self, index: u64) -> ExpectedFds {
+        ExpectedFds {
+            message: false,
+            later: Some(index) <= self.last_fds,
+        }
     }
 }

@@ -112,13 +112,13 @@ impl<M> Call<M> {
     /// (see [`Chain::send`]) hand out those of the replies to a call that sets this, and to any
     /// call if the connection receives them. The other receives, such as
     /// [`ReadConnection::receive_reply`], can't tell which call a reply is to, so they hand them
-    /// out only if the connection receives them, and close them otherwise: set the connection to
-    /// receive them, with `conn.read_mut().set_receive_fds(true)`, before you receive the replies
-    /// to such a call yourself, as you do those after the first to a call with `more`, which
-    /// `call_method` doesn't receive. If you send such a call before you've received the replies
-    /// to the calls sent before it, set the connection to receive them before you receive the
-    /// first of those replies: receiving a reply can read the replies after it from the socket
-    /// too, whose file descriptors are closed then unless the connection receives them.
+    /// out only if the connection receives them, and close them otherwise. If you receive the
+    /// replies to a call this way, as you do those after the first to a call with `more`, which
+    /// `call_method` doesn't receive, set the connection to receive them, with
+    /// `conn.read_mut().set_receive_fds(true)`, before you send the call. Once it's sent, its
+    /// replies can be read from the socket along with those to earlier calls, or while you send
+    /// later ones (see [`Connection::flush`]), and their file descriptors may be closed then unless
+    /// the connection receives them.
     ///
     /// This isn't part of the call that is sent, so it's always `false` for a call that was
     /// received.
@@ -126,6 +126,7 @@ impl<M> Call<M> {
     /// [`ReadConnection::set_receive_fds`]: crate::connection::ReadConnection::set_receive_fds
     /// [`ReadConnection::receive_reply`]: crate::connection::ReadConnection::receive_reply
     /// [`Connection::call_method`]: crate::Connection::call_method
+    /// [`Connection::flush`]: crate::Connection::flush
     /// [`Chain::send`]: crate::connection::Chain::send
     #[cfg(feature = "std")]
     pub fn return_fds(&self) -> bool {

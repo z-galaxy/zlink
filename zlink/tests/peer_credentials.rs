@@ -155,3 +155,63 @@ async fn passed_credentials_over_unix_socket() {
 
     client_task.await.unwrap();
 }
+
+/// Each reply comes with the credentials of the process that sent the end of it, even if the client
+/// reads the replies of several processes while its calls wait for room in the socket, as when a
+/// service restarts and hands its connections over to its next instance.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn passed_credentials_of_replies_read_ahead() {
+    use serde::Serialize;
+    use std::{
+        io,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::Command,
+        time::Duration,
+    };
+    use tokio::time::timeout;
+    use zlink::{Call, Connection, connection::Pid};
+
+    #[derive(Debug, Serialize)]
+    #[serde(tag = "method")]
+    enum Method {
+        #[serde(rename = "org.example.Ping")]
+        Ping,
+    }
+
+    let (service, mut client) = UnixStream::pair().unwrap();
+    // The service never reads, so the calls of the client find no room in the socket.
+    client.set_nonblocking(true).unwrap();
+    let error = io::copy(&mut io::repeat(0), &mut client).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let client: unix::Stream = client.try_into().unwrap();
+    let mut client = Connection::new(client);
+    let senders = [r"{}\0{}", r"\0", r"{}\0"].map(|replies| {
+        let socket = OwnedFd::from(service.try_clone().unwrap());
+        let mut process = Command::new("printf")
+            .arg(replies)
+            .stdout(socket)
+            .spawn()
+            .unwrap();
+        process.wait().unwrap();
+
+        process.id()
+    });
+
+    for _ in senders {
+        client.enqueue_call(&Call::new(Method::Ping)).unwrap();
+    }
+    let mut latest_sender = None;
+    for sender in senders {
+        // The service never reads, so `flush` stays pending while it buffers replies.
+        let flushed = timeout(Duration::from_millis(100), client.flush()).await;
+        assert!(flushed.is_err());
+        let received = client.received_credentials();
+        assert_eq!(received.and_then(|creds| creds.process_id()), latest_sender);
+
+        client.receive_reply::<(), ()>().await.unwrap().0.unwrap();
+        latest_sender = Pid::from_raw(sender);
+        let received = client.received_credentials().unwrap();
+        assert_eq!(received.process_id(), latest_sender);
+    }
+}

@@ -75,7 +75,7 @@ impl Credentials {
 }
 
 /// Credentials passed over of socket.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct PassedCredentials {
     unix_user_id: Uid,
     unix_primary_group_id: Gid,

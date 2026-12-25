@@ -188,12 +188,11 @@ A few things to note here:
   `call_method` and the chains of calls receive those of the replies to a call made with
   `set_return_fds(true)`, and to any call if the connection receives them. The other receives, such
   as `receive_reply`, can't tell which call a reply is to, so they receive them only if the
-  connection does, and close those that come anyway: set it to with
-  `conn.read_mut().set_receive_fds(true)` before you receive such replies yourself, as you do those
-  after the first to a call with `more`. If you send such a call before you've received the replies
-  to the calls sent before it, set it before you receive the first of those replies: receiving a
-  reply can read the replies after it from the socket too, whose file descriptors are closed then
-  unless the connection receives them.
+  connection does, and close those that come anyway. If you receive the replies to a call this way,
+  as you do those after the first to a call with `more`, set the connection to receive them, with
+  `conn.read_mut().set_receive_fds(true)`, before you send the call. Once it's sent, its replies can
+  be read from the socket along with those to earlier calls, or while you send later ones, and their
+  file descriptors may be closed then unless the connection receives them.
 * The reply types can *borrow* from the connection's internal read buffer (note the lifetime
   relationship in `receive_reply<'r, ...>`) — deserialization can be zero-copy. Using `&str` fields
   instead of `String` in your reply types avoids allocations entirely.
@@ -232,6 +231,12 @@ be turned into the halves of the underlying socket with `ReadConnection::into_re
 `WriteConnection::into_write_half`, to switch to another protocol after an
 [upgrade](service.html#upgrading-connections). The read half that the former returns first hands out
 the data that was read past the last message received.
+
+If you send many calls, or large ones, through a `WriteConnection`, receive the replies through the
+`ReadConnection` at the same time, as the tasks above do. A service may read no more calls until
+there's room in the socket for its replies, so once the calls don't fit either, each side would wait
+for the other. A whole `Connection` reads the replies itself while it sends calls, and keeps them in
+memory until you receive them.
 
 ## Server-side connections
 
