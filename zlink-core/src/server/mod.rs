@@ -1,3 +1,4 @@
+mod connection_limit;
 #[cfg(all(feature = "handover", target_os = "linux"))]
 mod handover;
 mod in_turn;
@@ -14,6 +15,7 @@ mod interface;
 mod upgrade;
 
 use alloc::{boxed::Box, vec::Vec};
+use connection_limit::ConnectionLimit;
 use core::{
     fmt::Debug,
     future::{Future, poll_fn},
@@ -98,6 +100,23 @@ where
     /// the listener stops accepting connections, the server returns once it's done with all of
     /// them, including the upgraded ones. [`Server::run_until`] stops it gracefully instead.
     ///
+    /// # Number of connections
+    ///
+    /// The server limits the number of connections that it serves at once (`std` only), so that its
+    /// clients can't use up the file descriptors of the process when they connect. It closes the
+    /// connections of further clients until others leave, as the Varlink specification recommends.
+    /// It may also refuse a client right after another one left, as it may not know that yet.
+    ///
+    /// The limit is three eighths of the number of file descriptors that the process can have open
+    /// (`RLIMIT_NOFILE`) when the server starts to run. That number is usually 1024 on Linux, which
+    /// makes 384 connections. If your service has more clients at once, raise `RLIMIT_NOFILE`
+    /// before you run the server. The connections that you give to the server count too, but it
+    /// serves all of them (see [`Server::with_connections`]).
+    ///
+    /// The limit counts neither the file descriptors that your service opens or receives from its
+    /// clients, nor the connections of other servers in the process. If these use up the rest, the
+    /// server fails to accept the next connection, and returns the error.
+    ///
     /// # Caveats
     ///
     /// Due to [a bug in the rust compiler][abrc], the future returned by this method can not be
@@ -162,7 +181,9 @@ where
             connections,
         } = self;
         Service::set_up_listener(&listener);
-        let connections = Self::serve(&mut listener, &mut service, connections, stop).await?;
+        let limit = ConnectionLimit::new();
+        let connections =
+            Self::serve(&mut listener, &mut service, connections, limit, stop).await?;
 
         Ok(Stopped {
             listener,
@@ -171,13 +192,14 @@ where
         })
     }
 
-    /// Serve `connections`, along with those that `listener` accepts, with `service` until `stop`
-    /// completes or the listener and all of the connections are closed, and give back the
-    /// connections that are between two method calls by then.
+    /// Serve `connections`, along with those that `listener` accepts, up to `limit`, with `service`
+    /// until `stop` completes or the listener and all of the connections are closed, and give back
+    /// the connections that are between two method calls by then.
     async fn serve<Stop>(
         listener: &mut Listener,
         service: &mut Service,
         connections: Vec<Connection<Listener::Socket>>,
+        mut limit: ConnectionLimit,
         stop: Stop,
     ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
@@ -206,8 +228,12 @@ where
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
         }
-        let mut accepting = pin!(accept(listener).fuse());
+        let mut accepting = pin!(accept(listener));
         let mut listener_closed = false;
+        // The connection that the server accepted last, until it has room for it, and how many more
+        // turns the others get before the server closes it.
+        let mut accepted = None;
+        let mut turns_left = 0;
         // The futures that wait for the next reply of each stream, and hold its connection
         // meanwhile. They're kept as the reads are.
         let mut reply_streams = Vec::new();
@@ -235,6 +261,16 @@ where
 
                 false
             });
+            if let Some(conn) = accepted.take() {
+                if limit.has_room(reads.len() + reply_streams.len() + background.len()) {
+                    reads.push(Box::pin(read_call(conn, &give_back)));
+                } else if turns_left == 0 {
+                    limit.refuse(*conn);
+                } else {
+                    turns_left -= 1;
+                    accepted = Some(conn);
+                }
+            }
             if listener_closed
                 && reads.is_empty()
                 && reply_streams.is_empty()
@@ -243,6 +279,15 @@ where
                 break;
             }
 
+            // The server accepts no other connection while it has no room for the last one.
+            let is_full = accepted.is_some();
+            let accepting_next = poll_fn(|cx| {
+                if is_full {
+                    return Poll::Pending;
+                }
+
+                accepting.as_mut().poll(cx)
+            });
             let reading = poll_fn(|cx| {
                 if reads_left == 0 {
                     // What comes after the reads gets its turn, even if more of them are ready. If
@@ -260,6 +305,13 @@ where
                     reply.as_mut().poll(cx)
                 })
             });
+            let idling = poll_fn(|_| {
+                if is_full {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
 
             futures_util::select_biased! {
                 // 0. Drive the futures in the background. They take in nothing more, so they can
@@ -270,15 +322,18 @@ where
                 // to.
                 () = stop => stopped = true,
                 // 2. Accept a new connection.
-                (listener, conn) = accepting => {
+                (listener, conn) = accepting_next.fuse() => {
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            reads.push(Box::pin(read_call(Box::new(conn), &give_back)));
+                            accepted = Some(Box::new(conn));
+                            // That's one more than the reads get in a row, so that the reply
+                            // streams get one too.
+                            turns_left = MAX_READS_IN_A_ROW + 1;
                         }
                         None => listener_closed = true,
                     }
-                    accepting.set(accept(listener).fuse());
+                    accepting.set(accept(listener));
                     // The other futures of the task get their turn too, even if the listener always
                     // has a connection to accept.
                     yield_now().await;
@@ -362,6 +417,9 @@ where
                     }
                     let _reply = reply_streams.swap_remove(idx);
                 }
+                // 5. Nothing else is ready, except perhaps reads that sit out this poll. So the
+                // server closes the connection that it has no room for without waiting any longer.
+                () = idling.fuse() => turns_left = 0,
             }
         }
         let served = reads.len() + reply_streams.len() + background.len();

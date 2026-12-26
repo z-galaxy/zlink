@@ -575,6 +575,43 @@ fn listener_with_a_backlog_lets_the_task_run_its_other_futures() {
 }
 
 #[tokio::test]
+async fn full_server_with_replies_to_send_closes_further_connections() {
+    // The server has room for one client, which has a stream that always has the next reply ready.
+    let stream: &[u8] = b"{\"method\":\"org.example.StreamEndlessly\",\"more\":true}\0";
+    let [streaming, further] = [&[stream][..], &[]].map(|reads| {
+        MockSocket::with_reads(
+            reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        )
+        .staying_open()
+    });
+    let calls = Rc::new(Calls::stopping_after(0));
+    let stop = poll_fn(|_| {
+        if calls.streamed.get() < 100 {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    });
+    let mut listener = Sockets(Some([further].into()));
+    let given_back = Server::serve(
+        &mut listener,
+        &mut Stopping(calls.clone()),
+        vec![Connection::new(streaming)],
+        ConnectionLimit::with_max_fds(0),
+        stop,
+    )
+    .await
+    .unwrap();
+
+    // The server serves no other client, but goes on to accept connections, so it closed that of
+    // the other client.
+    assert!(given_back.is_empty(), "{given_back:?}");
+    assert!(listener.0.is_none());
+}
+
+#[tokio::test]
 async fn server_stopped_at_once_accepts_nothing() {
     let socket = MockSocket::with_responses(&[]);
     let server = Server::new(
