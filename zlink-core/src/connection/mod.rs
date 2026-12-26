@@ -253,14 +253,13 @@ where
         Method: Serialize + Debug,
     {
         self.read.fail_if_broken()?;
-        #[cfg(feature = "std")]
-        {
-            self.write.send_call(call, fds).await
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.write.send_call(call).await
-        }
+        self.write
+            .send_call(
+                call,
+                #[cfg(feature = "std")]
+                fds,
+            )
+            .await
     }
 
     /// Receives a method call reply.
@@ -324,10 +323,12 @@ where
             self.discard_replies().await?;
         }
 
-        #[cfg(feature = "std")]
-        self.send_call(call, fds).await?;
-        #[cfg(not(feature = "std"))]
-        self.send_call(call).await?;
+        self.send_call(
+            call,
+            #[cfg(feature = "std")]
+            fds,
+        )
+        .await?;
 
         if call.oneway() {
             let reply = Ok(Reply::new(None));
@@ -399,14 +400,13 @@ where
         ReplyParams: Serialize + Debug,
     {
         self.read.fail_if_broken()?;
-        #[cfg(feature = "std")]
-        {
-            self.write.send_reply(reply, fds).await
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.write.send_reply(reply).await
-        }
+        self.write
+            .send_reply(
+                reply,
+                #[cfg(feature = "std")]
+                fds,
+            )
+            .await
     }
 
     /// Send an error reply over the socket.
@@ -426,14 +426,13 @@ where
         ReplyError: Serialize + Debug,
     {
         self.read.fail_if_broken()?;
-        #[cfg(feature = "std")]
-        {
-            self.write.send_error(error, fds).await
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.write.send_error(error).await
-        }
+        self.write
+            .send_error(
+                error,
+                #[cfg(feature = "std")]
+                fds,
+            )
+            .await
     }
 
     /// Enqueue a call to the server.
@@ -448,14 +447,11 @@ where
         Method: Serialize + Debug,
     {
         self.read.fail_if_broken()?;
-        #[cfg(feature = "std")]
-        {
-            self.write.enqueue_call(method, vec![])
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.write.enqueue_call(method)
-        }
+        self.write.enqueue_call(
+            method,
+            #[cfg(feature = "std")]
+            vec![],
+        )
     }
 
     /// Flush the connection.
@@ -718,22 +714,20 @@ where
     {
         let mut iter = calls.into_iter();
         let first: Call<Method> = iter.next().ok_or(crate::Error::EmptyChain)?.into();
-
-        #[cfg(feature = "std")]
-        let mut chain = Chain::new(self, &first, [])?;
-        #[cfg(not(feature = "std"))]
-        let mut chain = Chain::new(self, &first)?;
+        let mut chain = Chain::new(
+            self,
+            &first,
+            #[cfg(feature = "std")]
+            [],
+        )?;
 
         for call in iter {
             let call: Call<Method> = call.into();
-            #[cfg(feature = "std")]
-            {
-                chain = chain.append(&call, [])?;
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                chain = chain.append(&call)?;
-            }
+            chain = chain.append(
+                &call,
+                #[cfg(feature = "std")]
+                [],
+            )?;
         }
 
         Ok(chain)
@@ -890,14 +884,11 @@ where
             self.id(),
             crate::log::debug2format(value)
         );
-        #[cfg(feature = "std")]
-        {
-            self.write.enqueue(value, fds)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.write.enqueue(value)
-        }
+        self.write.enqueue(
+            value,
+            #[cfg(feature = "std")]
+            fds,
+        )
     }
 
     // Writes what's queued, but stops once the next reply after those to `calls` is buffered, as

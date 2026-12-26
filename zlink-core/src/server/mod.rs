@@ -538,10 +538,11 @@ where
             let error = varlink_service::Error::InvalidParameter {
                 parameter: parameter.into(),
             };
-            #[cfg(feature = "std")]
-            conn.enqueue(&error, alloc::vec![])?;
-            #[cfg(not(feature = "std"))]
-            conn.enqueue(&error)?;
+            conn.enqueue(
+                &error,
+                #[cfg(feature = "std")]
+                alloc::vec![],
+            )?;
 
             return Ok(NextStep::Receive);
         }
@@ -557,10 +558,11 @@ where
         MethodReply::Single(params) => (params, None),
         MethodReply::Upgrade(params, state) => (params, Some(state)),
         MethodReply::Error(err) => {
-            #[cfg(feature = "std")]
-            conn.enqueue(&err, reply_fds)?;
-            #[cfg(not(feature = "std"))]
-            conn.enqueue(&err)?;
+            conn.enqueue(
+                &err,
+                #[cfg(feature = "std")]
+                reply_fds,
+            )?;
 
             return Ok(NextStep::Receive);
         }
@@ -582,10 +584,11 @@ where
 
     // Only the replies to calls that set `more` can say whether more follow.
     let reply = Reply::new(params);
-    #[cfg(feature = "std")]
-    conn.enqueue(&reply, reply_fds)?;
-    #[cfg(not(feature = "std"))]
-    conn.enqueue(&reply)?;
+    conn.enqueue(
+        &reply,
+        #[cfg(feature = "std")]
+        reply_fds,
+    )?;
 
     // A successful reply confirms an upgrade, whether or not it comes with the state to take
     // the connection over with.

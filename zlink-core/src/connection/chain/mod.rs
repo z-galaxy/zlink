@@ -51,10 +51,11 @@ where
     {
         connection.read.fail_if_broken()?;
         let earlier_calls = connection.write.calls;
-        #[cfg(feature = "std")]
-        connection.write.enqueue_call(call, fds)?;
-        #[cfg(not(feature = "std"))]
-        connection.write.enqueue_call(call)?;
+        connection.write.enqueue_call(
+            call,
+            #[cfg(feature = "std")]
+            fds,
+        )?;
 
         let mut chain = Chain {
             connection,
@@ -102,10 +103,11 @@ where
     where
         Method: Serialize + Debug,
     {
-        #[cfg(feature = "std")]
-        self.connection.write.enqueue_call(call, fds)?;
-        #[cfg(not(feature = "std"))]
-        self.connection.write.enqueue_call(call)?;
+        self.connection.write.enqueue_call(
+            call,
+            #[cfg(feature = "std")]
+            fds,
+        )?;
         self.count(call);
 
         Ok(self)

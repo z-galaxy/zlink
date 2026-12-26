@@ -112,10 +112,11 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     where
         Method: Serialize + Debug,
     {
-        #[cfg(feature = "std")]
-        self.enqueue_call(call, fds)?;
-        #[cfg(not(feature = "std"))]
-        self.enqueue_call(call)?;
+        self.enqueue_call(
+            call,
+            #[cfg(feature = "std")]
+            fds,
+        )?;
 
         self.flush().await
     }
@@ -139,14 +140,12 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             self.id,
             debug2format(reply)
         );
-        #[cfg(feature = "std")]
-        {
-            self.write(reply, fds).await
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.write(reply).await
-        }
+        self.write(
+            reply,
+            #[cfg(feature = "std")]
+            fds,
+        )
+        .await
     }
 
     /// Send an error reply over the socket.
@@ -170,14 +169,12 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             self.id,
             debug2format(error)
         );
-        #[cfg(feature = "std")]
-        {
-            self.write(error, fds).await
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.write(error).await
-        }
+        self.write(
+            error,
+            #[cfg(feature = "std")]
+            fds,
+        )
+        .await
     }
 
     /// Enqueue a call to be sent over the socket.
@@ -201,10 +198,11 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             debug2format(call)
         );
         let start = self.buffer.len();
-        #[cfg(feature = "std")]
-        self.enqueue(call, fds)?;
-        #[cfg(not(feature = "std"))]
-        self.enqueue(call)?;
+        self.enqueue(
+            call,
+            #[cfg(feature = "std")]
+            fds,
+        )?;
         // Most calls start with the method. The others are read to find it, without the NUL byte
         // that ends them.
         let message = &self.buffer[start..];
@@ -303,14 +301,12 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     where
         T: Serialize + ?Sized + Debug,
     {
-        #[cfg(feature = "std")]
-        {
-            self.enqueue(value, fds)?;
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.enqueue(value)?;
-        }
+        self.enqueue(
+            value,
+            #[cfg(feature = "std")]
+            fds,
+        )?;
+
         self.flush().await
     }
 
