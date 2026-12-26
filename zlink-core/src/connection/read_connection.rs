@@ -220,7 +220,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         self.read_message(
             #[cfg(feature = "std")]
             fds,
-            |reply: serde_json::Result<Received<ReplyParams>>, json, is_last_reply| {
+            |reply: serde_json::Result<Received<'_, ReplyParams>>, json, is_last_reply| {
                 let error = match reply {
                     Ok(reply) => match reply.error {
                         Some(error) => error,
@@ -231,7 +231,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                             return Ok(Ok(reply));
                         }
                     },
-                    Err(e) => match serde_json::from_str::<Received<IgnoredAny>>(json) {
+                    Err(e) => match serde_json::from_str::<Received<'_, IgnoredAny>>(json) {
                         Ok(Received {
                             error: Some(error), ..
                         }) => error,
@@ -254,7 +254,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     }
                     Ok(KnownError::Error(e)) => Ok(Err(e)),
                     // So do the errors that the client doesn't know.
-                    Err(_) => Err(crate::Error::UnknownErrorReply(error).into()),
+                    Err(_) => Err(crate::Error::UnknownErrorReply(error.into()).into()),
                 }
             },
         )
@@ -346,7 +346,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             self.read_message(
                 #[cfg(feature = "std")]
                 fds,
-                |reply: serde_json::Result<Received<IgnoredAny>>, _, is_last_reply| {
+                |reply: serde_json::Result<Received<'_, IgnoredAny>>, _, is_last_reply| {
                     let reply = reply.map_err(|e| Fault::Protocol(e.into()))?;
                     *is_last_reply = reply.error.is_some() || ends_call(reply.continues, more)?;
 

@@ -1,6 +1,5 @@
 //! A reply as a connection receives it.
 
-use alloc::string::String;
 use core::{fmt, marker::PhantomData};
 
 use serde::{
@@ -15,13 +14,13 @@ use zcheapstr::CheapStr;
 /// Varlink specification has the connection be closed on such a reply. The vendor extensions are
 /// ignored, as the specification recommends.
 #[derive(Debug)]
-pub(crate) struct Received<Params> {
-    pub(crate) error: Option<String>,
+pub(crate) struct Received<'a, Params> {
+    pub(crate) error: Option<CheapStr<'a>>,
     pub(crate) parameters: Option<Params>,
     pub(crate) continues: Option<bool>,
 }
 
-impl<'de, Params> Deserialize<'de> for Received<Params>
+impl<'de, Params> Deserialize<'de> for Received<'de, Params>
 where
     Params: Deserialize<'de>,
 {
@@ -39,7 +38,7 @@ impl<'de, Params> Visitor<'de> for ReceivedVisitor<Params>
 where
     Params: Deserialize<'de>,
 {
-    type Value = Received<Params>;
+    type Value = Received<'de, Params>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a reply")
