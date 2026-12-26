@@ -60,27 +60,29 @@ fn primitive_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<
 
 /// Parse a field in a struct or parameter list.
 fn field<'a>(input: &mut &'a [u8]) -> ModalResult<Field<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
+    (
+        parse_preceding_comments,
+        field_name,
+        preceded((ws, literal(":"), ws), varlink_type),
+    )
+        .map(|(comments, name, ty)| {
+            // The name is a `FieldName` already, so there is no conversion that can fail.
+            let Ok(field) = Field::new_owned(name, ty, comments);
 
-    let name = field_name(input)?;
-    ws(input)?;
-    literal(":").parse_next(input)?;
-    ws(input)?;
-    let ty = varlink_type(input)?;
-
-    // The name is a `FieldName` already, so there is no conversion that can fail.
-    let Ok(field) = Field::new_owned(name, ty, comments);
-
-    Ok(field)
+            field
+        })
+        .parse_next(input)
 }
 
 /// Parse an enum variant: any preceding comments followed by the variant name.
 fn enum_variant<'a>(input: &mut &'a [u8]) -> ModalResult<EnumVariant<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
-    let name = field_name(input)?;
-    let Ok(variant) = EnumVariant::new_owned(name, comments);
+    (parse_preceding_comments, field_name)
+        .map(|(comments, name)| {
+            let Ok(variant) = EnumVariant::new_owned(name, comments);
 
-    Ok(variant)
+            variant
+        })
+        .parse_next(input)
 }
 
 /// Parse an inline type (struct or enum).
@@ -102,9 +104,9 @@ fn element_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'
 
 /// Parse an optional type: ?type.
 fn optional_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    literal("?").parse_next(input)?;
-    let inner = non_optional_type(input)?;
-    Ok(Type::Optional(TypeRef::new_owned(inner)))
+    preceded(literal("?"), non_optional_type)
+        .map(|inner| Type::Optional(TypeRef::new_owned(inner)))
+        .parse_next(input)
 }
 
 /// Parse any type except optional (to avoid recursion).
@@ -114,16 +116,16 @@ fn non_optional_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputErr
 
 /// Parse an array type: []type.
 fn array_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    literal("[]").parse_next(input)?;
-    let inner = varlink_type(input)?;
-    Ok(Type::Array(TypeRef::new_owned(inner)))
+    preceded(literal("[]"), varlink_type)
+        .map(|inner| Type::Array(TypeRef::new_owned(inner)))
+        .parse_next(input)
 }
 
 /// Parse a map type: [string]type.
 fn map_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    literal("[string]").parse_next(input)?;
-    let inner = varlink_type(input)?;
-    Ok(Type::Map(TypeRef::new_owned(inner)))
+    preceded(literal("[string]"), varlink_type)
+        .map(|inner| Type::Map(TypeRef::new_owned(inner)))
+        .parse_next(input)
 }
 
 /// Parse any Varlink type.
@@ -133,48 +135,47 @@ fn varlink_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'
 
 /// Parse a method definition: method Name(inputs) -> (outputs).
 fn method_def<'a>(input: &mut &'a [u8]) -> ModalResult<Method<'a>, InputError<&'a [u8]>> {
-    let (comments, name) = definition("method", type_name).parse_next(input)?;
-    ws(input)?;
-    let input_params = list(field).parse_next(input)?;
-    ws(input)?;
-    literal("->").parse_next(input)?;
-    ws(input)?;
-    let output_params = list(field).parse_next(input)?;
+    (
+        definition("method", type_name),
+        preceded(ws, list(field)),
+        preceded((ws, literal("->"), ws), list(field)),
+    )
+        .map(|((comments, name), input_params, output_params)| {
+            // The name is a `TypeName` already, so there is no conversion that can fail.
+            let Ok(method) = Method::new_owned(name, input_params, output_params, comments);
 
-    // The name is a `TypeName` already, so there is no conversion that can fail.
-    let Ok(method) = Method::new_owned(name, input_params, output_params, comments);
-
-    Ok(method)
+            method
+        })
+        .parse_next(input)
 }
 
 /// Parse an error definition: error Name (fields).
 fn error_def<'a>(input: &mut &'a [u8]) -> ModalResult<super::Error<'a>, InputError<&'a [u8]>> {
-    let (comments, name) = definition("error", type_name).parse_next(input)?;
-    ws(input)?;
-    let params = list(field).parse_next(input)?;
+    (definition("error", type_name), preceded(ws, list(field)))
+        .map(|((comments, name), params)| {
+            let Ok(error) = super::Error::new_owned(name, params, comments);
 
-    let Ok(error) = super::Error::new_owned(name, params, comments);
-
-    Ok(error)
+            error
+        })
+        .parse_next(input)
 }
 
 /// Parse a type definition: type Name <definition>.
 fn type_def<'a>(input: &mut &'a [u8]) -> ModalResult<CustomType<'a>, InputError<&'a [u8]>> {
-    let (comments, name) = definition("type", type_name).parse_next(input)?;
-    ws(input)?;
+    (definition("type", type_name), preceded(ws, members))
+        .map(|((comments, name), members)| match members {
+            Members::Fields(fields) => {
+                let Ok(custom_object) = CustomObject::new_owned(name, fields, comments);
 
-    Ok(match members(input)? {
-        Members::Fields(fields) => {
-            let Ok(custom_object) = CustomObject::new_owned(name, fields, comments);
+                CustomType::from(custom_object)
+            }
+            Members::Variants(variants) => {
+                let Ok(custom_enum) = CustomEnum::new_owned(name, variants, comments);
 
-            CustomType::from(custom_object)
-        }
-        Members::Variants(variants) => {
-            let Ok(custom_enum) = CustomEnum::new_owned(name, variants, comments);
-
-            CustomType::from(custom_enum)
-        }
-    })
+                CustomType::from(custom_enum)
+            }
+        })
+        .parse_next(input)
 }
 
 /// Parse zero or more comments that precede a definition. Whitespace before,
@@ -217,36 +218,34 @@ enum InterfaceMember<'a> {
 
 /// Parse an interface definition.
 fn interface_def<'a>(input: &mut &'a [u8]) -> ModalResult<Interface<'a>, InputError<&'a [u8]>> {
-    let (comments, name) = definition("interface", interface_name).parse_next(input)?;
+    let member = alt((
+        type_def.map(InterfaceMember::Custom),
+        method_def.map(InterfaceMember::Method),
+        error_def.map(InterfaceMember::Error),
+    ));
 
-    let members: Vec<InterfaceMember<'a>> = repeat(
-        0..,
-        preceded(
-            whitespace_only,
-            alt((
-                type_def.map(InterfaceMember::Custom),
-                method_def.map(InterfaceMember::Method),
-                error_def.map(InterfaceMember::Error),
-            )),
-        ),
+    (
+        definition("interface", interface_name),
+        repeat(0.., preceded(whitespace_only, member)),
     )
-    .parse_next(input)?;
+        .map(|((comments, name), members): (_, Vec<_>)| {
+            let mut methods = Vec::new();
+            let mut custom_types = Vec::new();
+            let mut errors = Vec::new();
+            for m in members {
+                match m {
+                    InterfaceMember::Custom(c) => custom_types.push(c),
+                    InterfaceMember::Method(m) => methods.push(m),
+                    InterfaceMember::Error(e) => errors.push(e),
+                }
+            }
 
-    let mut methods = Vec::new();
-    let mut custom_types = Vec::new();
-    let mut errors = Vec::new();
-    for m in members {
-        match m {
-            InterfaceMember::Custom(c) => custom_types.push(c),
-            InterfaceMember::Method(m) => methods.push(m),
-            InterfaceMember::Error(e) => errors.push(e),
-        }
-    }
+            // The name is an `InterfaceName` already, so there is no conversion that can fail.
+            let Ok(interface) = Interface::new_owned(name, methods, custom_types, errors, comments);
 
-    // The name is an `InterfaceName` already, so there is no conversion that can fail.
-    let Ok(interface) = Interface::new_owned(name, methods, custom_types, errors, comments);
-
-    Ok(interface)
+            interface
+        })
+        .parse_next(input)
 }
 
 /// Parse the start of a definition: any preceding comments, its keyword and its name.
