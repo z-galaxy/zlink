@@ -49,13 +49,11 @@ pub(super) fn fields_expr(
     };
 
     let mut checks = Vec::new();
-    // The fields for the common (no-flatten) path.
-    let mut simple_fields = Vec::new();
-    // Each group is an expression of type `&[&Field<'static>]`: a singleton for a normal field, or
-    // the inner object's fields for a flattened one. Only used when at least one field is
-    // flattened.
+    // The fields come in groups where some of them are flattened: the ones that each flattened
+    // field stands for, and the ones between two of those. `fields` are the ones after the last
+    // flattened field, so all of them if there is none.
     let mut groups = Vec::new();
-    let mut any_flatten = false;
+    let mut fields = Vec::new();
 
     for field in named {
         let field_name = field
@@ -66,7 +64,6 @@ pub(super) fn fields_expr(
         match crate::attr_mode::field_mode(&field.attrs, field_name)? {
             crate::attr_mode::FieldMode::Skip => continue,
             crate::attr_mode::FieldMode::Flatten => {
-                any_flatten = true;
                 let field_type = utils::standalone_type(&field.ty, self_type);
                 // Specific, field-named compile error when the target is not an inline object.
                 // Fires at const-eval alongside `object_fields`'s generic panic;
@@ -87,6 +84,8 @@ pub(super) fn fields_expr(
                         }
                     };
                 });
+                groups.push(quote! { &[#(#fields),*] });
+                fields.clear();
                 groups.push(quote! {
                     #crate_path::idl::flatten::object_fields(
                         <#field_type as #crate_path::introspect::Type>::TYPE
@@ -101,29 +100,28 @@ pub(super) fn fields_expr(
                 let comments =
                     comments_expr(&utils::extract_doc_comments(&field.attrs), crate_path);
 
-                let field = quote! {
+                fields.push(quote! {
                     &#crate_path::idl::Field::new(
                         #field_name_expr,
                         <#field_type as #crate_path::introspect::Type>::TYPE,
                         #comments
                     )
-                };
-                groups.push(quote! { &[#field] });
-                simple_fields.push(field);
+                });
             }
         }
     }
 
-    if !any_flatten {
+    if groups.is_empty() {
         return Ok(quote!({
-            static __FIELDS: &[&#crate_path::idl::Field<'static>] = &[#(#simple_fields),*];
+            static __FIELDS: &[&#crate_path::idl::Field<'static>] = &[#(#fields),*];
             __FIELDS
         }));
     }
 
     Ok(quote!({
         #(#checks)*
-        const __GROUPS: &[&[&#crate_path::idl::Field<'static>]] = &[#(#groups),*];
+        const __GROUPS: &[&[&#crate_path::idl::Field<'static>]] =
+            &[#(#groups,)* &[#(#fields),*]];
         const __N: usize = #crate_path::idl::flatten::total_field_count(__GROUPS);
         static __FIELDS: [&#crate_path::idl::Field<'static>; __N] =
             #crate_path::idl::flatten::concat_fields::<__N>(__GROUPS);
