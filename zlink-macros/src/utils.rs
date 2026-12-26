@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Attribute, Error, Type};
+use syn::{Attribute, Error, Type, TypeGroup, TypeParen};
 #[cfg(any(feature = "proxy", feature = "service"))]
 use syn::{Expr, ExprLit, Lit, LitStr, Meta, Token, punctuated::Punctuated};
 #[cfg(feature = "introspection")]
@@ -134,6 +134,18 @@ pub(crate) fn parse_rename_value(expr: &Expr) -> Result<Option<LitStr>, Error> {
             expr,
             "rename value must be a string literal",
         )),
+    }
+}
+
+/// `ty` out of the invisible group that a `macro_rules` macro puts around a type that it passes on,
+/// and out of parentheses.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn ungrouped(ty: &Type) -> &Type {
+    match ty {
+        Type::Group(TypeGroup { elem, .. }) | Type::Paren(TypeParen { elem, .. }) => {
+            ungrouped(elem)
+        }
+        _ => ty,
     }
 }
 
@@ -271,8 +283,9 @@ pub(crate) fn standalone_type(ty: &Type, self_type: &Type) -> Type {
 
 /// Check if a type is `Option<T>`.
 /// Handles `Option`, `std::option::Option`, and `core::option::Option`.
+#[cfg(feature = "proxy")]
 pub(crate) fn is_option_type(ty: &Type) -> bool {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = ungrouped(ty) else {
         return false;
     };
 
@@ -369,6 +382,23 @@ pub(crate) fn convert_type_lifetimes(ty: &Type, target_lifetime: &str) -> Type {
                 attrs: type_tuple.attrs.clone(),
                 paren_token: type_tuple.paren_token,
                 elems,
+            })
+        }
+        // A `macro_rules` macro passes a type on in an invisible group.
+        Type::Group(type_group) => {
+            let elem = convert_type_lifetimes(&type_group.elem, target_lifetime);
+            Type::Group(TypeGroup {
+                attrs: type_group.attrs.clone(),
+                group_token: type_group.group_token,
+                elem: Box::new(elem),
+            })
+        }
+        Type::Paren(type_paren) => {
+            let elem = convert_type_lifetimes(&type_paren.elem, target_lifetime);
+            Type::Paren(TypeParen {
+                attrs: type_paren.attrs.clone(),
+                paren_token: type_paren.paren_token,
+                elem: Box::new(elem),
             })
         }
         _ => ty.clone(),

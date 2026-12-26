@@ -2,6 +2,8 @@
 
 use syn::{FnArg, Ident, LitStr, Pat, Token, Type, TypeReference};
 
+use crate::utils::ungrouped;
+
 /// Information about a method parameter.
 #[derive(Clone)]
 pub(super) struct ParamInfo {
@@ -9,7 +11,7 @@ pub(super) struct ParamInfo {
     pub name: Ident,
     /// The `mut` of the parameter's binding, if it has one.
     pub mutability: Option<Token![mut]>,
-    /// The parameter type.
+    /// The parameter type, out of the invisible group that a `macro_rules` macro passes it on in.
     pub ty: Type,
     /// The serialized name (from `#[zlink(rename = "...")]`). The literal is kept, not just its
     /// value, so a bad wire name can be reported against the span the user wrote it at.
@@ -72,7 +74,7 @@ impl ParamInfo {
         Some(Self {
             name: pat_ident.ident.clone(),
             mutability: pat_ident.mutability,
-            ty: (*pat_type.ty).clone(),
+            ty: ungrouped(&pat_type.ty).clone(),
             serialized_name: None,
             is_peer_info: false,
             is_fds: false,

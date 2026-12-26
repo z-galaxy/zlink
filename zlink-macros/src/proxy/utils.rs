@@ -496,17 +496,6 @@ fn associated_type<'t>(
     })
 }
 
-/// `ty` out of the invisible group that a `macro_rules` macro puts around a type that it passes on,
-/// and out of parentheses.
-fn ungrouped(ty: &Type) -> &Type {
-    match ty {
-        Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) => {
-            ungrouped(elem)
-        }
-        _ => ty,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

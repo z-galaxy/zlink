@@ -5,9 +5,10 @@
 
 use std::borrow::Cow;
 
+use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use zlink::{
-    Call, Connection, Service,
+    Call, Connection, Reply, Service,
     connection::{PeerInfo, Socket},
     introspect,
     service::MethodReply,
@@ -221,6 +222,37 @@ async fn mutable_parameters() {
     }
 }
 
+// A `macro_rules` macro passes a type on in an invisible group, which mustn't hide what a parameter
+// is: a reference to the call or to the state of the service, or the `more` flag.
+#[test_log::test(tokio::test)]
+async fn parameter_types_from_a_macro() {
+    let mut service = GroupedService {
+        grouped: Grouped,
+        num_calls: 1,
+    };
+
+    let json = r#"{"method":"org.example.grouped.Echo","parameters":{"text":"a"}}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"a"}"#
+    );
+    let json = r#"{"method":"org.example.grouped.Join","parameters":{"texts":["a","b"]}}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"ab"}"#
+    );
+    let json = r#"{"method":"org.example.grouped.Own","parameters":{"text":"a"}}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"a"}"#
+    );
+    let json = r#"{"method":"org.example.grouped.Count"}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"2"}"#
+    );
+}
+
 /// The JSON of a call to `method` of the `Optionals` interface.
 fn optionals_call(method: &str, parameters: Option<&str>) -> String {
     match parameters {
@@ -417,3 +449,45 @@ where
         Received::new(text)
     }
 }
+
+// An interface with parameters of types that a macro passes on.
+#[derive(zlink::Service)]
+struct GroupedService {
+    grouped: Grouped,
+    #[zlink(state)]
+    num_calls: u32,
+}
+
+struct Grouped;
+
+macro_rules! grouped_interface {
+    ($text:ty, $owned_text:ty, $state:ty, $flag:ty) => {
+        #[zlink::interface("org.example.grouped")]
+        impl Grouped {
+            async fn echo(&self, text: $text) -> Received {
+                Received::new(text)
+            }
+
+            async fn join(&self, texts: Vec<$text>) -> Received {
+                Received::new(texts.concat())
+            }
+
+            async fn own(&self, text: $owned_text) -> Received {
+                Received::new(text)
+            }
+
+            async fn count(&self, #[zlink(state)] num_calls: $state) -> Received {
+                *num_calls += 1;
+
+                Received::new(num_calls.to_string())
+            }
+
+            #[zlink(more)]
+            async fn echoes(&self, more: $flag) -> impl Stream<Item = Reply<Received>> {
+                stream::iter(more.then(|| Reply::new(Some(Received::new("echo")))))
+            }
+        }
+    };
+}
+
+grouped_interface!(&str, Cow<'static, str>, &mut u32, bool);
