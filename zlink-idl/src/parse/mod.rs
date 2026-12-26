@@ -128,7 +128,7 @@ fn map_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u
 
 /// Parse any Varlink type.
 fn varlink_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    alt((optional_type, array_type, map_type, element_type)).parse_next(input)
+    alt((optional_type, non_optional_type)).parse_next(input)
 }
 
 /// Parse a method definition: method Name(inputs) -> (outputs).
