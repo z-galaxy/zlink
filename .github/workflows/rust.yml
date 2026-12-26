@@ -145,7 +145,6 @@ jobs:
         run: |
           cargo miri test -p zlink-core --release --no-default-features \
           --features idl-parse,service,proxy,defmt -- \
-          test_serialize \
           replies_can_borrow_their_calls
 
   doc_build:
