@@ -95,6 +95,7 @@ impl MockSocket {
                 #[cfg(feature = "std")]
                 reads_without_fds: Vec::new(),
                 waits: false,
+                stays_open: false,
             },
             write: MockWriteHalf::new(),
         }
@@ -104,6 +105,14 @@ impl MockSocket {
     /// peer takes its time to write.
     pub fn waiting_before_reads(mut self) -> Self {
         self.read.waits = true;
+
+        self
+    }
+
+    /// Have the reads after the last message wait forever, as those of a socket do whose peer sends
+    /// nothing more, rather than report that the peer closed it.
+    pub fn staying_open(mut self) -> Self {
+        self.read.stays_open = true;
 
         self
     }
@@ -152,12 +161,19 @@ pub struct MockReadHalf {
     reads_without_fds: Vec<usize>,
     /// Whether each read waits for data first.
     waits: bool,
+    /// Whether the reads after the last message wait forever.
+    stays_open: bool,
 }
 
 impl MockReadHalf {
     /// Get the number of messages (or reads, see [`MockSocket::with_reads`]) remaining.
     pub fn messages_remaining(&self) -> usize {
         self.messages.len().saturating_sub(self.msg_index)
+    }
+
+    /// The number of reads made so far, those that wait or were cut short included.
+    pub fn num_reads(&self) -> usize {
+        self.reads
     }
 
     /// Get the number of FD sets that have been consumed (std only).
@@ -182,6 +198,10 @@ impl ReadHalf for MockReadHalf {
         }
         // No more messages - EOF.
         if self.msg_index >= self.messages.len() {
+            if self.stays_open {
+                return core::future::pending().await;
+            }
+
             return Ok(ReadResult::new(0));
         }
 

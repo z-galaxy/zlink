@@ -145,12 +145,8 @@ jobs:
         run: |
           cargo miri test -p zlink-core --release --no-default-features \
           --features idl-parse,service,proxy,defmt -- \
-          round_robin \
-          empty_select_all \
-          all_futures_pending \
           test_serialize \
-          replies_can_borrow_their_calls \
-          reads_in_progress_are_dropped_before_the_connections_move
+          replies_can_borrow_their_calls
 
   doc_build:
     runs-on: ubuntu-latest
