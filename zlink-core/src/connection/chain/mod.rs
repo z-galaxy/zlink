@@ -4,14 +4,14 @@ mod reply_stream;
 
 use crate::{
     Call, Connection, Result,
-    connection::{Socket, write_connection::QueuedCalls},
+    connection::{RecvResult, Socket, write_connection::QueuedCalls},
+    reply,
 };
 #[cfg(feature = "std")]
 use crate::{Fd, connection::ExpectedFds};
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use futures_util::stream::Stream;
-use reply_stream::ChainResult;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// A chain of method calls that will be sent together.
@@ -169,7 +169,9 @@ where
     /// [`ReadConnection`]: super::ReadConnection
     pub async fn send<ReplyParams, ReplyError>(
         self,
-    ) -> Result<impl Stream<Item = Result<ChainResult<ReplyParams, ReplyError>>> + Debug + 'c>
+    ) -> Result<
+        impl Stream<Item = Result<RecvResult<reply::Result<ReplyParams, ReplyError>>>> + Debug + 'c,
+    >
     where
         ReplyParams: DeserializeOwned + Debug,
         ReplyError: DeserializeOwned + Debug,

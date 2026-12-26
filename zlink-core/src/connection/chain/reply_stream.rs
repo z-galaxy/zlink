@@ -10,23 +10,9 @@ use serde::de::DeserializeOwned;
 use super::Calls;
 use crate::{
     Error, Result,
-    connection::{Connection, Socket, write_connection::QueuedCalls},
+    connection::{Connection, RecvResult, Socket, write_connection::QueuedCalls},
     reply,
 };
-
-#[cfg(feature = "std")]
-use std::os::fd::OwnedFd;
-
-/// Type alias for chain reply results.
-///
-/// In std mode, includes file descriptors received with the reply.
-/// In no_std mode, just the reply result.
-#[cfg(feature = "std")]
-pub(crate) type ChainResult<Params, ReplyError> =
-    (reply::Result<Params, ReplyError>, alloc::vec::Vec<OwnedFd>);
-
-#[cfg(not(feature = "std"))]
-pub(crate) type ChainResult<Params, ReplyError> = reply::Result<Params, ReplyError>;
 
 /// The stream of the replies to `reply_count` method calls, which `connection` receives. Before the
 /// first of these, it discards the replies to the `earlier_calls`, made before them, that weren't
@@ -48,7 +34,7 @@ pub(super) fn new<'c, S, Params, ReplyError>(
     reply_count: usize,
     calls: Calls,
     sending: bool,
-) -> ReplyStream<impl Stream<Item = Result<ChainResult<Params, ReplyError>>> + 'c>
+) -> ReplyStream<impl Stream<Item = Result<RecvResult<reply::Result<Params, ReplyError>>>> + 'c>
 where
     S: Socket,
     Params: DeserializeOwned + Debug,

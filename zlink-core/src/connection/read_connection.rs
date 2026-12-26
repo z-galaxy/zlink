@@ -11,7 +11,7 @@ use crate::connection::PassedCredentials;
 use crate::{Result, varlink_service};
 
 use super::{
-    BUFFER_SIZE, Call, MAX_BUFFER_SIZE,
+    BUFFER_SIZE, Call, MAX_BUFFER_SIZE, RecvResult,
     reply::{self, Received, Reply},
     rewind::Rewind,
     socket::ReadHalf,
@@ -28,12 +28,6 @@ use serde_json::value::RawValue;
 
 #[cfg(feature = "std")]
 use std::os::fd::OwnedFd;
-
-// Type alias for receive methods - std returns FDs, no_std doesn't
-#[cfg(feature = "std")]
-type RecvResult<T> = (T, Vec<OwnedFd>);
-#[cfg(not(feature = "std"))]
-type RecvResult<T> = T;
 
 /// A connection that can only be used for reading.
 ///
