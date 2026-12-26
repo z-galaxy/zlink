@@ -517,7 +517,7 @@ where
 /// Handle `call`, which came over `conn`, with `service`, enqueuing its reply, if any, for the
 /// server to write.
 ///
-/// `call` may borrow the read buffer of `conn`, which the callers reach through a pointer, so this
+/// `call` may borrow the read buffer of `conn`, which the caller reaches through a pointer, so this
 /// must not read into the buffer, nor receive on `conn`, while `call` lives: it gives the service
 /// only `conn.peer_info()`, which reads nothing into it, and only enqueues the reply on `conn`.
 async fn handle_call<Sock, Service>(
