@@ -28,21 +28,14 @@ pub(crate) fn field_name_expr(name: &str, crate_path: &TokenStream2) -> TokenStr
     quote! { #crate_path::names::FieldName::from_static_str_unchecked(#name) }
 }
 
-/// Generate field definitions for struct fields.
-///
-/// `self_type` is the type that the fields belong to, for those that refer to it as `Self`.
-///
-/// If variant_prefix is provided, it's used to create unique static names for variant fields.
-///
-/// Returns the field `static` definitions and an expression of type
-/// `&'static [&idl::Field<'static>]` — the RHS of the `static FIELD_REFS` the caller declares.
-pub(super) fn generate_field_definitions(
+/// The slice, of type `&'static [&'static Field<'static>]`, that holds the `fields` of
+/// `self_type`, which they can refer to as `Self`.
+pub(super) fn fields_expr(
     fields: &Fields,
     self_type: &Type,
     crate_path: &TokenStream2,
-    variant_prefix: Option<&syn::Ident>,
     rename_all: Option<RenameAll>,
-) -> Result<(Vec<TokenStream2>, TokenStream2), Error> {
+) -> Result<TokenStream2, Error> {
     let named = match fields {
         Fields::Named(FieldsNamed { named, .. }) => named,
         Fields::Unnamed(FieldsUnnamed { unnamed, .. }) => {
@@ -52,12 +45,12 @@ pub(super) fn generate_field_definitions(
             ));
         }
         // Unit structs have no fields.
-        Fields::Unit => return Ok((Vec::new(), quote! { &[] })),
+        Fields::Unit => return Ok(quote! { &[] }),
     };
 
-    let mut field_statics = Vec::new();
-    // Simple `&STATIC` refs for the common (no-flatten) path, kept byte-identical to today.
-    let mut simple_refs = Vec::new();
+    let mut checks = Vec::new();
+    // The fields for the common (no-flatten) path.
+    let mut simple_fields = Vec::new();
     // Each group is an expression of type `&[&Field<'static>]`: a singleton for a normal field, or
     // the inner object's fields for a flattened one. Only used when at least one field is
     // flattened.
@@ -84,7 +77,7 @@ pub(super) fn generate_field_definitions(
                      are not supported",
                     naming::unraw(field_name),
                 );
-                field_statics.push(quote! {
+                checks.push(quote! {
                     const _: () = {
                         if <#field_type as #crate_path::introspect::Type>::TYPE
                             .as_object()
@@ -105,48 +98,37 @@ pub(super) fn generate_field_definitions(
                 let field_name_str = naming::field_name(&field.attrs, field_name, rename_all)?;
                 let field_name_expr = field_name_expr(&field_name_str, crate_path);
 
-                let static_name = if let Some(variant_ident) = variant_prefix {
-                    quote::format_ident!(
-                        "FIELD_{}_{}",
-                        naming::unraw(variant_ident).to_uppercase(),
-                        naming::unraw(field_name).to_uppercase()
-                    )
-                } else {
-                    quote::format_ident!("FIELD_{}", naming::unraw(field_name).to_uppercase())
-                };
-
                 let comments =
                     comments_expr(&utils::extract_doc_comments(&field.attrs), crate_path);
 
-                field_statics.push(quote! {
-                    static #static_name: #crate_path::idl::Field<'static> =
-                        #crate_path::idl::Field::new(
-                            #field_name_expr,
-                            <#field_type as #crate_path::introspect::Type>::TYPE,
-                            #comments
-                        );
-                });
-                simple_refs.push(quote! { &#static_name });
-                groups.push(quote! { &[&#static_name] });
+                let field = quote! {
+                    &#crate_path::idl::Field::new(
+                        #field_name_expr,
+                        <#field_type as #crate_path::introspect::Type>::TYPE,
+                        #comments
+                    )
+                };
+                groups.push(quote! { &[#field] });
+                simple_fields.push(field);
             }
         }
     }
 
-    // No flatten: emit the plain `&[&FIELD_A, &FIELD_B, …]` slice exactly as before.
     if !any_flatten {
-        return Ok((field_statics, quote! { &[ #(#simple_refs),* ] }));
+        return Ok(quote!({
+            static __FIELDS: &[&#crate_path::idl::Field<'static>] = &[#(#simple_fields),*];
+            __FIELDS
+        }));
     }
 
-    let init = quote! {
-        {
-            const GROUPS: &[&[&#crate_path::idl::Field<'static>]] = &[ #(#groups),* ];
-            const __N: usize = #crate_path::idl::flatten::total_field_count(GROUPS);
-            static __FIELD_REFS: [&#crate_path::idl::Field<'static>; __N] =
-                #crate_path::idl::flatten::concat_fields::<__N>(GROUPS);
-            &__FIELD_REFS
-        }
-    };
-    Ok((field_statics, init))
+    Ok(quote!({
+        #(#checks)*
+        const __GROUPS: &[&[&#crate_path::idl::Field<'static>]] = &[#(#groups),*];
+        const __N: usize = #crate_path::idl::flatten::total_field_count(__GROUPS);
+        static __FIELDS: [&#crate_path::idl::Field<'static>; __N] =
+            #crate_path::idl::flatten::concat_fields::<__N>(__GROUPS);
+        &__FIELDS
+    }))
 }
 
 /// The slice, of type `&'static [&'static EnumVariant<'static>]`, that holds the variants of an

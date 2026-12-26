@@ -123,22 +123,15 @@ fn generate_error_definitions(
                     }
                 }
 
-                let (field_statics, field_refs_init) = shared::generate_field_definitions(
+                let fields = shared::fields_expr(
                     &Fields::Named(fields.clone()),
                     self_type,
                     crate_path,
-                    Some(&variant.ident),
                     field_rename_all,
                 )?;
 
                 let error_variant = quote! {
-                    &{
-                        #(#field_statics)*
-
-                        static FIELD_REFS: &[&#crate_path::idl::Field<'static>] = #field_refs_init;
-
-                        #crate_path::idl::Error::new(#variant_name_expr, FIELD_REFS, #comments)
-                    }
+                    &#crate_path::idl::Error::new(#variant_name_expr, #fields, #comments)
                 };
                 error_variants.push(error_variant);
             }

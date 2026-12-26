@@ -192,6 +192,17 @@ fn nested_struct_type() {
     }
 }
 
+// What the macro generates for the fields has names of its own, which those of the fields don't
+// clash with, whatever they are.
+#[test]
+fn unusual_field_names() {
+    let idl::Type::Object(fields) = UnusualNames::TYPE else {
+        panic!("Expected struct type for UnusualNames");
+    };
+    let names: Vec<_> = fields.iter().map(|field| field.name().as_str()).collect();
+    assert_eq!(names, ["refs", "fields", "count", "COUNT"]);
+}
+
 // Test basic named struct
 #[derive(Type)]
 #[allow(unused)]
@@ -268,4 +279,14 @@ enum Color {
 #[allow(unused)]
 enum UnitEnum {
     Only,
+}
+
+// Test struct with fields named like constants, or like each other but for the case
+#[derive(Type)]
+#[allow(unused, non_snake_case)]
+struct UnusualNames {
+    refs: Vec<String>,
+    fields: Vec<String>,
+    count: u32,
+    COUNT: u32,
 }
