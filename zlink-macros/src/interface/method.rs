@@ -692,16 +692,7 @@ fn extract_result_types(ty: &Type) -> Option<(Option<Type>, Type)> {
         return None;
     };
 
-    // Check if the Ok type is `()`.
-    let ok_type = if let Type::Tuple(tuple) = ok_type {
-        if tuple.elems.is_empty() {
-            None
-        } else {
-            Some(ok_type.clone())
-        }
-    } else {
-        Some(ok_type.clone())
-    };
+    let ok_type = (!is_unit_type(ok_type)).then(|| ok_type.clone());
 
     Some((ok_type, err_type.clone()))
 }
