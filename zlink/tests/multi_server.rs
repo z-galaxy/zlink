@@ -3,7 +3,10 @@
 
 #![cfg(all(feature = "service", feature = "proxy"))]
 
-use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::Cell, future::poll_fn, io::Write, os::unix, path::Path, rc::Rc, task::Poll,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use tokio::{select, sync::Notify, time::timeout};
@@ -64,6 +67,52 @@ async fn calls_after_a_quiet_while_are_handled() -> Result<(), Box<dyn std::erro
             clients?
         })
         .await
+}
+
+#[test_log::test(tokio::test)]
+async fn clients_take_turns() -> Result<(), Box<dyn std::error::Error>> {
+    // Tokio lets a task do only so much I/O before it yields, so the server can't serve this many
+    // clients in one go.
+    const NUM_CLIENTS: usize = 70;
+
+    let dir = tempfile::tempdir()?;
+    let socket_path = dir.path().join("multi-server.sock");
+    let listener = bind(&socket_path)?;
+    let mut clients = (0..NUM_CLIENTS)
+        .map(|_| unix::net::UnixStream::connect(&socket_path))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let shared = Rc::new(Shared::default());
+    let mut make_service = make_service(shared.clone());
+    let mut num_made = 0;
+    let server = MultiServer::new(listener, |conn| {
+        num_made += 1;
+        if num_made == NUM_CLIENTS {
+            // The server accepted all clients, each of which now has two calls for it.
+            for client in &mut clients {
+                let call = b"{\"method\":\"org.example.counter.Count\"}\0";
+                client.write_all(&call.repeat(2)).unwrap();
+            }
+        }
+
+        make_service(conn)
+    });
+    let stop = poll_fn(|_| {
+        if shared.total.get() == NUM_CLIENTS as u64 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    let stopped = timeout(TIMEOUT, server.run_until(stop)).await??;
+
+    // None of them got a second turn before all of them had their first.
+    assert_eq!(stopped.connections.len(), NUM_CLIENTS);
+    for (_, service) in stopped.connections {
+        assert_eq!(service.counter.calls, 1);
+    }
+
+    Ok(())
 }
 
 const TIMEOUT: Duration = Duration::from_secs(5);

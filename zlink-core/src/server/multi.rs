@@ -199,6 +199,9 @@ where
             .collect();
         let mut stopped = false;
         let mut listener_closed = false;
+        // The connection that the next round starts with. Some runtimes let a task do only so much
+        // I/O before it yields, so a round may not get to all the connections.
+        let mut next_turn = 0;
         // The error of the listener, which the server returns once it has stopped.
         let mut listener_error = None;
 
@@ -255,19 +258,26 @@ where
                         accepted = Some(conn);
                     }
                     let mut turned = false;
-                    for (i, (_, turn)) in turns.iter_mut().enumerate() {
+                    let start = next_turn % turns.len().max(1);
+                    // Even if no turn completes, the first connections may use up the I/O that the
+                    // runtime allows for in this round, so the next round starts one connection
+                    // further.
+                    next_turn = start + 1;
+                    for i in (start..turns.len()).chain(0..start) {
+                        let (_, turn) = &mut turns[i];
                         let Some(serving) = turn else {
                             continue;
                         };
                         // A method call on the connection polled before this one may have
                         // completed `stop`, after which no call is to be handled.
-                        if i > 0 && !stopped && stop.as_mut().poll(cx).is_ready() {
+                        if i != start && !stopped && stop.as_mut().poll(cx).is_ready() {
                             return Poll::Ready(true);
                         }
                         let Poll::Ready(slot) = serving.as_mut().poll(cx) else {
                             continue;
                         };
                         turned = true;
+                        next_turn = i + 1;
                         if matches!(slot, Slot::Closed) || (stopped && !slot.is_busy()) {
                             *turn = None;
                             done = true;
@@ -829,26 +839,28 @@ mod tests {
 
     #[tokio::test]
     async fn make_service_is_called_with_each_accepted_connection() {
-        // Each connection makes a call, and the second call stops the server.
+        // Each connection makes a call and stays open, and the second call stops the server.
         let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Count\"}\0"];
+        let sockets = [(); 2].map(|()| socket(&reads).staying_open());
         let calls = Rc::new(Calls::stopping_after(2));
         let numbering = Numbering {
             ids: Vec::new(),
             calls: calls.clone(),
         };
-        let server: MultiServer<Sockets, Numbering> = MultiServer::from_make_service(
-            Sockets(Some([socket(&reads), socket(&reads)].into())),
-            numbering,
-        );
+        let server: MultiServer<Sockets, Numbering> =
+            MultiServer::from_make_service(Sockets(Some(sockets.into())), numbering);
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
 
-        // The stopped server gives back what made the services, which made one for each connection.
-        // The first connection was closed after its call, and the second one is given back.
-        let made = stopped.make_service.ids;
-        assert_eq!(made.len(), 2);
-        assert_ne!(made[0], made[1]);
-        let [(conn, _)] = <[_; 1]>::try_from(stopped.connections).unwrap();
-        assert_eq!(conn.id(), made[1]);
+        // The stopped server gives back both connections, and what made the services, which made
+        // one for each of them.
+        let ids: Vec<_> = stopped
+            .connections
+            .iter()
+            .map(|(conn, _)| conn.id())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(stopped.make_service.ids, ids);
     }
 
     #[test]
