@@ -793,11 +793,11 @@ where
         Err(Error::KeyMustBeAString)
     }
 
-    fn serialize_some<T>(self, _value: &T) -> Result<()>
+    fn serialize_some<T>(self, value: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
     {
-        Err(Error::KeyMustBeAString)
+        value.serialize(self)
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
@@ -1353,7 +1353,7 @@ fn first_escaped(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::String;
+    use alloc::{collections::BTreeMap, string::String};
     use serde::Serialize;
 
     #[test]
@@ -1419,6 +1419,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn serialize_optional_keys() {
+        let map = BTreeMap::from([(Some("a"), 1), (Some("b"), 2)]);
+        assert_eq!(to_json(&map), r#"{"a":1,"b":2}"#);
+        assert_eq!(to_json(&BTreeMap::from([(Some(1), 2)])), r#"{"1":2}"#);
     }
 
     #[test]
