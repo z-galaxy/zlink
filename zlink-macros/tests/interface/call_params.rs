@@ -7,7 +7,10 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use zlink::{
-    Call, Connection, Service, introspect, service::MethodReply,
+    Call, Connection, Service,
+    connection::{PeerInfo, Socket},
+    introspect,
+    service::MethodReply,
     test_utils::mock_socket::MockSocket,
 };
 
@@ -200,6 +203,20 @@ async fn parameters_named_like_markers() {
     );
 }
 
+#[test_log::test(tokio::test)]
+async fn mutable_parameters() {
+    let mut service = ShouterService(Shouter);
+
+    for method in ["Shout", "ShoutAtPeer"] {
+        let json =
+            format!(r#"{{"method":"org.example.shouter.{method}","parameters":{{"text":"a"}}}}"#);
+        assert_eq!(
+            dispatch(&mut service, &json).await.unwrap(),
+            r#"{"text":"a!"}"#
+        );
+    }
+}
+
 /// The JSON of a call to `method` of the `Optionals` interface.
 fn optionals_call(method: &str, parameters: Option<&str>) -> String {
     match parameters {
@@ -361,5 +378,33 @@ impl Names {
     // The first of them, spelled as a raw identifier.
     async fn raw_zlink_marker(&self, #[zlink(rename = "value")] r#__zlink_marker: u32) -> Received {
         Received::new(r#__zlink_marker.to_string())
+    }
+}
+
+// An interface whose methods change their parameters, with and without the peer info.
+#[derive(zlink::Service)]
+struct ShouterService(Shouter);
+
+struct Shouter;
+
+#[zlink::interface("org.example.shouter")]
+impl<Sock> Shouter
+where
+    Sock: Socket,
+{
+    async fn shout(&self, mut text: String) -> Received {
+        text.push('!');
+
+        Received::new(text)
+    }
+
+    async fn shout_at_peer(
+        &self,
+        mut text: String,
+        #[zlink(peer_info)] _peer_info: PeerInfo<'_, Sock>,
+    ) -> Received {
+        text.push('!');
+
+        Received::new(text)
     }
 }

@@ -1442,14 +1442,11 @@ fn generate_method_call(method: &MethodInfo) -> TokenStream {
     });
 
     if method.has_peer_info_param() {
-        let bindings = method.params.iter().zip(args).map(|(param, arg)| {
-            if param.is_peer_info || param.is_fds {
-                inlined_binding(param, arg)
-            } else {
-                let name = &param.name;
-                quote! { let #name = #arg; }
-            }
-        });
+        let bindings = method
+            .params
+            .iter()
+            .zip(args)
+            .map(|(param, arg)| inlined_binding(param, arg));
         let body = &method.body;
 
         quote! {
