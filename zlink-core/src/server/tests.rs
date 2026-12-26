@@ -177,34 +177,80 @@ async fn upgrade_answered_by_a_stream_closes_the_connection() {
 
 #[test]
 fn upgraded_connections_are_served_while_handling_calls() {
-    let start: &[&[u8]] = &[b"{\"method\":\"org.example.Start\",\"upgrade\":true}\0"];
-    let finish: &[&[u8]] = &[b"{\"method\":\"org.example.Finish\"}\0"];
-    let sockets = [start, finish].map(|reads| {
-        MockSocket::with_reads(
-            reads,
-            #[cfg(feature = "std")]
-            Vec::new(),
-        )
-    });
-    let transfer = Rc::new(Transfer::default());
-    let server = Server::new(
-        Sockets(Some(sockets.into())),
-        Transferring(transfer.clone()),
-    );
-
-    // The sockets never block, so the server only ever waits for the transfer over the
-    // upgraded connection and for the `Finish` call, which waits for the transfer in turn.
-    let mut run = pin!(server.run());
-    let mut cx = Context::from_waker(Waker::noop());
-    for _ in 0..100 {
-        if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
-            result.unwrap();
-            assert!(transfer.done.raised.get());
-
-            return;
+    // The server only ever waits for the transfer over the upgraded connection and for the
+    // `Finish` call, which waits for the transfer in turn. If the client that upgrades its
+    // connection reads the reply that confirms it a byte at a time, the server writes the rest of
+    // it, and hands the connection over, while it handles the `Finish` call.
+    for chunked in [false, true] {
+        let start: &[&[u8]] = &[b"{\"method\":\"org.example.Start\",\"upgrade\":true}\0"];
+        let finish: &[&[u8]] = &[b"{\"method\":\"org.example.Finish\"}\0"];
+        let [mut start, finish] = [start, finish].map(|reads| {
+            MockSocket::with_reads(
+                reads,
+                #[cfg(feature = "std")]
+                Vec::new(),
+            )
+        });
+        if chunked {
+            start = start.writing_in_chunks(1);
         }
+        let transfer = Rc::new(Transfer::default());
+        let server = Server::new(
+            Sockets(Some([start, finish].into())),
+            Transferring(transfer.clone()),
+        );
+
+        let mut run = pin!(server.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        let result = (0..100).find_map(|_| match run.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => Some(result),
+            Poll::Pending => None,
+        });
+        assert!(
+            matches!(result, Some(Ok(()))),
+            "the server stopped serving the upgraded connection, chunked: {chunked}: {result:?}"
+        );
+        assert!(transfer.done.raised.get(), "chunked: {chunked}");
     }
-    panic!("the server stopped serving the upgraded connection");
+}
+
+#[test]
+fn clients_that_never_read_hold_up_no_other() {
+    // One client reads a byte of the reply to its call, or of the first reply of a stream, and no
+    // more. Another one makes calls meanwhile, taking its time before each, and the last of them
+    // stops the server.
+    let count: &[u8] = b"{\"method\":\"org.example.Count\"}\0";
+    let stream: &[u8] = b"{\"method\":\"org.example.StreamEndlessly\",\"more\":true}\0";
+    for (call, num_streamed) in [(count, 0), (stream, 1)] {
+        let [stalling, reading] = [&[call, count][..], &[count; 3]].map(|calls| {
+            MockSocket::with_reads(
+                calls,
+                #[cfg(feature = "std")]
+                Vec::new(),
+            )
+        });
+        let sockets = [stalling.stalling_after(1), reading.waiting_before_reads()];
+        let calls = Rc::new(Calls::stopping_after(4));
+        let server = Server::new(Sockets(Some(sockets.into())), Stopping(calls.clone()));
+
+        let mut run = pin!(server.run_until(calls.stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let stopped = (0..100)
+            .find_map(|_| match run.as_mut().poll(&mut cx) {
+                Poll::Ready(stopped) => Some(stopped.unwrap()),
+                Poll::Pending => None,
+            })
+            .expect("the server waits for the client that doesn't read");
+        // The other client got the replies to all of its calls.
+        let replied = stopped
+            .connections
+            .iter()
+            .any(|conn| conn.write().write_half().written_data() == b"{}\0{}\0{}\0");
+        assert!(replied, "{:?}", stopped.connections);
+        // The server takes no other reply from the stream until the client makes room for the
+        // first.
+        assert_eq!(calls.streamed.get(), num_streamed);
+    }
 }
 
 // Each read starts with a system call on the sockets of some runtimes, so the server keeps
@@ -389,15 +435,12 @@ async fn stop_cuts_off_what_given_connections_have_left_to_write() {
         .with_connections(connections);
     let stopped = server.run_until(core::future::ready(())).await.unwrap();
 
-    // The server stopped as it waited to write the rest of the first reply, and gave the
-    // second connection back as it was.
+    // The server wrote as much of each reply as it could without waiting, and gave the
+    // connections back with the rest.
     let mut connections = stopped.connections;
-    let written: Vec<_> = connections
-        .iter()
-        .map(|conn| conn.write().write_half().written_data())
-        .collect();
-    assert_eq!(written, [&b"{\"co"[..], b""]);
+    assert_eq!(connections.len(), 2);
     for conn in &mut connections {
+        assert_eq!(conn.write().write_half().written_data(), b"{\"co");
         conn.flush().await.unwrap();
         assert_eq!(
             conn.write().write_half().written_data(),
@@ -408,17 +451,18 @@ async fn stop_cuts_off_what_given_connections_have_left_to_write() {
 
 #[tokio::test]
 async fn upgrade_is_taken_over_once_its_reply_went_in_full() {
-    // The reply that confirms the upgrade goes in full, and the server then stops, closing the
-    // upgraded connection, or the client reads 1 byte of it and makes room for more after a
-    // while, by which time the stop has completed, and the server closes the connection without
-    // handing it over.
+    // The reply that confirms the upgrade goes in full, with the only flush that doesn't have to
+    // wait, and the server then stops, closing the upgraded connection, or the client reads 1 byte
+    // of it and makes room for more after a while, by which time the stop has completed, and the
+    // server closes the connection without handing it over.
     for chunked in [false, true] {
         let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Upgrade\",\"upgrade\":true}\0"];
         let mut socket = MockSocket::with_reads(
             &reads,
             #[cfg(feature = "std")]
             Vec::new(),
-        );
+        )
+        .waiting_to_flush_again();
         if chunked {
             socket = socket.writing_in_chunks(1);
         }
@@ -660,11 +704,13 @@ impl TakeOver<MockSocket> for Transferred {
 }
 
 // How many calls `Stopping` handled, and the flag that it raises once it handled as many as it
-// was told to, and how many upgraded connections it took over.
+// was told to, how many replies its endless streams gave, and how many upgraded connections it
+// took over.
 #[derive(Debug)]
 pub(super) struct Calls {
     pub(super) handled: Cell<usize>,
     pub(super) counted: Cell<usize>,
+    streamed: Cell<usize>,
     pub(super) taken_over: Cell<usize>,
     stop_after: usize,
     pub(super) stop: Flag,
@@ -675,6 +721,7 @@ impl Calls {
         Self {
             handled: Cell::new(0),
             counted: Cell::new(0),
+            streamed: Cell::new(0),
             taken_over: Cell::new(0),
             stop_after,
             stop: Flag::default(),
@@ -682,8 +729,8 @@ impl Calls {
     }
 }
 
-// Counts the calls that it handles, streams replies that never come, or a single one that
-// raises the stop, and parks the upgraded connections.
+// Counts the calls that it handles, streams replies that never come, a single one that raises the
+// stop, or one after the other without end, and parks the upgraded connections.
 #[derive(Debug)]
 pub(super) struct Stopping(pub(super) Rc<Calls>);
 
@@ -696,6 +743,8 @@ pub(super) enum StoppingMethod {
     Stream,
     #[serde(rename = "org.example.StreamAndStop")]
     StreamAndStop,
+    #[serde(rename = "org.example.StreamEndlessly")]
+    StreamEndlessly,
     #[serde(rename = "org.example.Upgrade")]
     Upgrade,
 }
@@ -732,8 +781,9 @@ impl Service<MockSocket> for Stopping {
 
                 MethodReply::Single(None)
             }
-            StoppingMethod::Stream => MethodReply::Multi(Replies(None)),
-            StoppingMethod::StreamAndStop => MethodReply::Multi(Replies(Some(calls.clone()))),
+            StoppingMethod::Stream => MethodReply::Multi(Replies::None),
+            StoppingMethod::StreamAndStop => MethodReply::Multi(Replies::Stop(calls.clone())),
+            StoppingMethod::StreamEndlessly => MethodReply::Multi(Replies::Endless(calls.clone())),
             StoppingMethod::Upgrade => MethodReply::Upgrade(None, Parked(calls.clone())),
         };
 
@@ -744,19 +794,29 @@ impl Service<MockSocket> for Stopping {
     }
 }
 
-// The replies that a call of `Stopping` streams: a single one, which raises the stop of the
-// calls as it comes, and then none, ever.
+// The replies that a call of `Stopping` streams.
 #[derive(Debug)]
-pub(super) struct Replies(Option<Rc<Calls>>);
+pub(super) enum Replies {
+    // None, ever.
+    None,
+    // A single one, which raises the stop of the calls as it comes, and then none, ever.
+    Stop(Rc<Calls>),
+    // One whenever the stream is polled, which the calls count.
+    Endless(Rc<Calls>),
+}
 
 impl futures_util::Stream for Replies {
     type Item = ReplyStreamItem<(), Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(calls) = self.0.take() else {
-            return Poll::Pending;
-        };
-        calls.stop.raise();
+        match &*self {
+            Self::None => return Poll::Pending,
+            Self::Stop(calls) => {
+                calls.stop.raise();
+                *self = Self::None;
+            }
+            Self::Endless(calls) => calls.streamed.set(calls.streamed.get() + 1),
+        }
         let reply = Ok(Reply::new(None).set_continues(Some(true)));
 
         #[cfg(feature = "std")]

@@ -9,11 +9,11 @@ on with them from where they were.
 
 `Server::run_until` runs a server until a future of yours completes, such as one that waits for
 `SIGTERM`. It checks the future between method calls, so the calls in progress are handled first,
-and while it waits to write to a client, so a client that doesn't read its replies can't block the
-shutdown. The server then stops accepting connections and reading method calls, and returns its
-listener, its service and its connections, as `zlink::Stopped`. If it interrupted a reply that the
-socket couldn't take at once, the unwritten part stays in the connection, which writes it when it's
-flushed. A service that shuts down can give its clients a moment to read it:
+but waits for no client to make room for a reply, so a client that doesn't read its replies can't
+block the shutdown. The server then stops accepting connections and reading method calls, and
+returns its listener, its service and its connections, as `zlink::Stopped`. If it interrupted a
+reply that the socket couldn't take at once, the unwritten part stays in the connection, which
+writes it when it's flushed. A service that shuts down can give its clients a moment to read it:
 
 ```rust,noplayground
 # async fn example<Svc: zlink::Service<zlink::zruntime::unix::Stream>>(
@@ -22,25 +22,23 @@ flushed. A service that shuts down can give its clients a moment to read it:
 # ) -> Result<(), Box<dyn std::error::Error>> {
 use std::time::Duration;
 
-// What the server returns shuts it down when it's dropped, as it is here once the clients had a
-// second at most to read the rest of their replies.
+use futures_util::future::join_all;
+
+// Give all the clients a second to read the rest of their replies. The connections are flushed
+// concurrently, so that one slow client can't use up the time of the others. Dropping `stopped`
+// then shuts the server down.
 let mut stopped = server.run_until(sigterm).await?;
-let flushes = async {
-    for conn in &mut stopped.connections {
-        // A client that went away has nothing left to read.
-        let _ = conn.flush().await;
-    }
-};
+let flushes = join_all(stopped.connections.iter_mut().map(|conn| conn.flush()));
 let _ = zruntime::SharedRuntime::current()?.timeout(Duration::from_secs(1), flushes).await;
 # Ok(())
 # }
 ```
 
-This timeout uses the [zruntime] crate. Add it to your `Cargo.toml`, or use the timeout API of your
-runtime.
+`join_all` is from the [futures-util] crate, and this timeout from the [zruntime] crate. Add both to
+your `Cargo.toml`, or use the timeout API of your runtime instead of zruntime's.
 
-A server that is given connections (`Server::with_connections`) continues them from where they
-were: it first writes what they still have to write, and then handles the method calls that were
+A server that is given connections (`Server::with_connections`) continues each from where it was:
+it first writes what the connection still has to write, and then handles the method calls that were
 read but not handled.
 
 A [`MultiServer`](service.html#serving-each-connection-with-a-service-of-its-own) stops in the same
@@ -73,6 +71,7 @@ instance:
 ```rust,noplayground
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use zlink::{Server, service::Resume, zruntime::unix::Listener};
 use zoter::{Passed, Store};
 
@@ -145,11 +144,7 @@ async fn run(
     // Without a store, the service shuts down as it does without systemd, giving its clients a
     // second at most to read the rest of their replies.
     let Some(store) = store else {
-        let flushes = async {
-            for conn in &mut stopped.connections {
-                let _ = conn.flush().await;
-            }
-        };
+        let flushes = join_all(stopped.connections.iter_mut().map(|conn| conn.flush()));
         let _ = zruntime::SharedRuntime::current()?
             .timeout(Duration::from_secs(1), flushes)
             .await;
@@ -299,5 +294,6 @@ connections handed over if what makes its services can't read the state that the
 handed over. A type of your own that replaces `Unsaved` reads that `null` with an `Option` as its
 `State`, as `None`.
 
+[futures-util]: https://docs.rs/futures-util
 [zoter]: https://github.com/z-galaxy/zoter
 [zruntime]: https://github.com/z-galaxy/zruntime

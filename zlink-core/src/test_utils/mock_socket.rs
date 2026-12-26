@@ -132,6 +132,14 @@ impl MockSocket {
 
         self
     }
+
+    /// Have each flush but the first wait, waking its task at once, as one can over a transport
+    /// that checks whether it can write even if there is nothing to flush.
+    pub fn waiting_to_flush_again(mut self) -> Self {
+        self.write.waits_to_flush_again = true;
+
+        self
+    }
 }
 
 impl Socket for MockSocket {
@@ -277,6 +285,9 @@ pub struct MockWriteHalf {
     room: usize,
     /// Whether a write that waits for room waits forever.
     stalls: bool,
+    /// Whether a flush waits once `flushed` is set.
+    waits_to_flush_again: bool,
+    flushed: bool,
     #[cfg(feature = "std")]
     fds_written: RefCell<Vec<Vec<OwnedFd>>>,
     /// The numbers of the file descriptors of each list of `fds_written`, as they were written.
@@ -297,6 +308,8 @@ impl MockWriteHalf {
             chunk: None,
             room: 0,
             stalls: false,
+            waits_to_flush_again: false,
+            flushed: false,
             #[cfg(feature = "std")]
             fds_written: RefCell::new(Vec::new()),
             #[cfg(feature = "std")]
@@ -430,6 +443,15 @@ impl WriteHalf for MockWriteHalf {
         self.written.extend_from_slice(&buf[..len]);
 
         Ok(len)
+    }
+
+    async fn flush(&mut self) -> crate::Result<()> {
+        if self.waits_to_flush_again && self.flushed {
+            wait_once().await;
+        }
+        self.flushed = true;
+
+        Ok(())
     }
 }
 
