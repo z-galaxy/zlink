@@ -99,13 +99,8 @@ fn generate_error_definitions(
         let comments =
             shared::comments_expr(&utils::extract_doc_comments(&variant.attrs), crate_path);
 
-        match &variant.fields {
-            Fields::Unit => {
-                let error_variant = quote! {
-                    &#crate_path::idl::Error::new(#variant_name_expr, &[], #comments)
-                };
-                error_variants.push(error_variant);
-            }
+        let fields = match &variant.fields {
+            Fields::Unit => quote! { &[] },
             Fields::Named(fields) => {
                 // `#[zlink(skip)]` / `#[zlink(flatten)]` are only meaningful on the `Type` and
                 // `CustomType` derives, where they mirror a `#[serde(..)]` attribute. `ReplyError`
@@ -123,17 +118,12 @@ fn generate_error_definitions(
                     }
                 }
 
-                let fields = shared::fields_expr(
+                shared::fields_expr(
                     &Fields::Named(fields.clone()),
                     self_type,
                     crate_path,
                     field_rename_all,
-                )?;
-
-                let error_variant = quote! {
-                    &#crate_path::idl::Error::new(#variant_name_expr, #fields, #comments)
-                };
-                error_variants.push(error_variant);
+                )?
             }
             Fields::Unnamed(fields) => {
                 if fields.unnamed.len() != 1 {
@@ -145,22 +135,24 @@ fn generate_error_definitions(
 
                 let field_type =
                     utils::standalone_type(&fields.unnamed.first().unwrap().ty, self_type);
-                let error_variant = quote! {
-                    &{
-                        match <#field_type as #crate_path::introspect::Type>::TYPE {
-                            #crate_path::idl::Type::Object(fields) => {
-                                let #crate_path::idl::List::Borrowed(field_slice) = fields else {
-                                    panic!("Owned List not supported in const context")
-                                };
-                                #crate_path::idl::Error::new(#variant_name_expr, field_slice, #comments)
-                            }
-                            _ => panic!("Tuple variant field type must have Type::Object"),
+
+                quote! {
+                    match <#field_type as #crate_path::introspect::Type>::TYPE {
+                        #crate_path::idl::Type::Object(fields) => {
+                            let #crate_path::idl::List::Borrowed(field_slice) = fields else {
+                                panic!("Owned List not supported in const context")
+                            };
+                            field_slice
                         }
+                        _ => panic!("Tuple variant field type must have Type::Object"),
                     }
-                };
-                error_variants.push(error_variant);
+                }
             }
-        }
+        };
+
+        error_variants.push(quote! {
+            &#crate_path::idl::Error::new(#variant_name_expr, #fields, #comments)
+        });
     }
 
     Ok(error_variants)

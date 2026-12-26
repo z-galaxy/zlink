@@ -28,28 +28,18 @@ fn derive_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
     )?;
     let rename_all = naming::parse_rename_all(&input.attrs, naming::Grammar::Field)?;
 
-    let expanded = match &input.data {
+    let ty = match &input.data {
         Data::Struct(data_struct) => {
             let self_type = parse_quote! { #name #ty_generics };
             let fields =
                 shared::fields_expr(&data_struct.fields, &self_type, &crate_path, rename_all)?;
 
-            quote! {
-                impl #impl_generics #crate_path::introspect::Type for #name #ty_generics #where_clause {
-                    const TYPE: &'static #crate_path::idl::Type<'static> =
-                        &#crate_path::idl::Type::Object(#crate_path::idl::List::Borrowed(#fields));
-                }
-            }
+            quote! { #crate_path::idl::Type::Object(#crate_path::idl::List::Borrowed(#fields)) }
         }
         Data::Enum(data_enum) => {
             let variants = shared::enum_variants_expr(data_enum, &crate_path, rename_all)?;
 
-            quote! {
-                impl #impl_generics #crate_path::introspect::Type for #name #ty_generics #where_clause {
-                    const TYPE: &'static #crate_path::idl::Type<'static> =
-                        &#crate_path::idl::Type::Enum(#crate_path::idl::List::Borrowed(#variants));
-                }
-            }
+            quote! { #crate_path::idl::Type::Enum(#crate_path::idl::List::Borrowed(#variants)) }
         }
         Data::Union(_) => {
             return Err(Error::new_spanned(
@@ -59,5 +49,9 @@ fn derive_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
         }
     };
 
-    Ok(expanded)
+    Ok(quote! {
+        impl #impl_generics #crate_path::introspect::Type for #name #ty_generics #where_clause {
+            const TYPE: &'static #crate_path::idl::Type<'static> = &#ty;
+        }
+    })
 }
