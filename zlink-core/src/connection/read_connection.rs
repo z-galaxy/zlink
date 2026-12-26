@@ -209,14 +209,6 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         // A successful reply is deserialized right away, along with the `error` field that only
         // error replies have. Error replies, and replies that fail to deserialize, are then
         // deserialized again as the kind they are, so serde can tell what doesn't match in them.
-        #[derive(Debug, Deserialize)]
-        #[serde(untagged)]
-        enum KnownError<'m, ReplyError> {
-            #[serde(borrow)]
-            Varlink(varlink_service::Error<'m>),
-            Error(ReplyError),
-        }
-
         self.read_message(
             #[cfg(feature = "std")]
             fds,
@@ -247,12 +239,15 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                 };
                 *is_last_reply = true;
 
+                // Varlink service interface error need to be returned as the top-level error.
+                if error.starts_with(varlink_service::INTERFACE_NAME.as_str())
+                    && let Ok(e) = serde_json::from_str::<varlink_service::Error<'_>>(json)
+                {
+                    return Err(crate::Error::VarlinkService(e.into()).into());
+                }
+
                 match serde_json::from_str(json) {
-                    // Varlink service interface error need to be returned as the top-level error.
-                    Ok(KnownError::Varlink(e)) => {
-                        Err(crate::Error::VarlinkService(e.into()).into())
-                    }
-                    Ok(KnownError::Error(e)) => Ok(Err(e)),
+                    Ok(e) => Ok(Err(e)),
                     // So do the errors that the client doesn't know.
                     Err(_) => Err(crate::Error::UnknownErrorReply(error.into()).into()),
                 }
