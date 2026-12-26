@@ -1098,7 +1098,6 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
 
     for method in methods_info {
         let enum_variant_name = format_ident!("{}", method.varlink_name);
-        let method_name = &method.name;
 
         // Only include serialized params in the pattern (exclude peer info params).
         let serialized_params: Vec<_> = method.serialized_params().collect();
@@ -1112,95 +1111,7 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
             )
         };
 
-        // Build the method call expression.
-        // For methods with peer info params, inline the body (the method isn't in the output
-        // impl). For other methods, call the method normally.
-        let method_call = if method.has_peer_info_param() {
-            // Inline the method body with variable bindings.
-            let body = &method.body;
-
-            // Set up bindings for peer info params.
-            let peer_info_bindings: Vec<TokenStream> = method
-                .params
-                .iter()
-                .filter(|p| p.is_peer_info)
-                .map(|p| inlined_binding(p, quote! { __zlink_peer_info }))
-                .collect();
-
-            // Set up bindings for the `more` param (from call request).
-            let more_bindings: Vec<TokenStream> = method
-                .params
-                .iter()
-                .filter(|p| p.is_more)
-                .map(|p| {
-                    let name = &p.name;
-                    quote! { let #name = __zlink_call.more(); }
-                })
-                .collect();
-
-            // Set up bindings for FD params.
-            let fds_bindings: Vec<TokenStream> = method
-                .params
-                .iter()
-                .filter(|p| p.is_fds)
-                .map(|p| inlined_binding(p, quote! { __zlink_fds }))
-                .collect();
-
-            // Set up bindings for the state param (borrowed from the shared state).
-            let state_bindings: Vec<TokenStream> = method
-                .params
-                .iter()
-                .filter_map(|p| {
-                    let name = &p.name;
-                    let state = state_arg(p.state_reference()?);
-                    Some(quote! { let #name = #state; })
-                })
-                .collect();
-
-            // Set up bindings for regular params (clone from pattern match).
-            let param_bindings: Vec<TokenStream> = method
-                .serialized_params()
-                .map(|p| {
-                    let name = &p.name;
-                    quote! { let #name = ::core::clone::Clone::clone(#name); }
-                })
-                .collect();
-
-            quote! {
-                {
-                    #(#peer_info_bindings)*
-                    #(#more_bindings)*
-                    #(#fds_bindings)*
-                    #(#state_bindings)*
-                    #(#param_bindings)*
-                    async move #body
-                }.await
-            }
-        } else {
-            // Build the method call arguments.
-            let call_args: Vec<TokenStream> = method
-                .params
-                .iter()
-                .map(|p| {
-                    if let Some(state) = p.state_reference() {
-                        // State param borrows the shared state.
-                        state_arg(state)
-                    } else if p.is_more {
-                        // `more` param comes from the call request.
-                        quote! { __zlink_call.more() }
-                    } else if p.is_fds {
-                        // FD param gets the incoming FDs.
-                        quote! { __zlink_fds }
-                    } else {
-                        // Clone from the pattern match.
-                        let name = &p.name;
-                        quote! { ::core::clone::Clone::clone(#name) }
-                    }
-                })
-                .collect();
-
-            quote! { self.#method_name(#(#call_args),*).await }
-        };
+        let method_call = generate_method_call(method);
 
         // A single reply, which confirms the upgrade for an upgrade method. The method returns the
         // state that takes the upgraded connection over along with its reply, which goes with the
@@ -1508,6 +1419,52 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
     }
 }
 
+/// Generate the expression that calls `method` and waits for what it returns.
+///
+/// The type of a parameter for the peer info depends on that of the socket, which only the
+/// generated implementation is generic over, so the body of a method that has one is inlined there
+/// instead.
+fn generate_method_call(method: &MethodInfo) -> TokenStream {
+    let args = method.params.iter().map(|param| {
+        if param.is_peer_info {
+            quote! { __zlink_peer_info }
+        } else if param.is_more {
+            quote! { __zlink_call.more() }
+        } else if param.is_fds {
+            quote! { __zlink_fds }
+        } else if let Some(state) = param.state_reference() {
+            let mutability = &state.mutability;
+            quote! { &#mutability *__zlink_state }
+        } else {
+            let name = &param.name;
+            quote! { ::core::clone::Clone::clone(#name) }
+        }
+    });
+
+    if method.has_peer_info_param() {
+        let bindings = method.params.iter().zip(args).map(|(param, arg)| {
+            if param.is_peer_info || param.is_fds {
+                inlined_binding(param, arg)
+            } else {
+                let name = &param.name;
+                quote! { let #name = #arg; }
+            }
+        });
+        let body = &method.body;
+
+        quote! {
+            {
+                #(#bindings)*
+                async move #body
+            }.await
+        }
+    } else {
+        let name = &method.name;
+
+        quote! { self.#name(#(#args),*).await }
+    }
+}
+
 /// Build a mapping from the string representation of each of `types` to the index of its variant in
 /// a generated enum, so that the code that uses the enum names its variants as the enum does.
 fn build_type_variant_map<'a, Types>(types: Types) -> HashMap<String, usize>
@@ -1570,16 +1527,6 @@ fn refusal(ctx: &HandleBodyContext<'_>, error: TokenStream) -> TokenStream {
             #reply_error_name::#varlink_error_variant(#error)
         )
     })
-}
-
-/// The argument passing the shared state to a parameter of type `reference`: a reborrow of the
-/// state that `Interface::handle` gets, shared or mutable as the parameter is.
-fn state_arg(reference: &syn::TypeReference) -> TokenStream {
-    if reference.mutability.is_some() {
-        quote! { &mut *__zlink_state }
-    } else {
-        quote! { &*__zlink_state }
-    }
 }
 
 /// The name of the struct that the parameters of a call to `method` are deserialized into.
