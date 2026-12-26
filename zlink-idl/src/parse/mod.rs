@@ -7,7 +7,7 @@ use winnow::{
     ModalResult, Parser,
     ascii::{multispace0, multispace1},
     combinator::{alt, delimited, opt, preceded, repeat, separated},
-    error::{ErrMode, InputError, ParserError},
+    error::{ErrMode, InputError},
     token::{literal, take_while},
 };
 use zlink_names::parse::{field_name, interface_name, type_name};
@@ -74,13 +74,6 @@ fn field<'a>(input: &mut &'a [u8]) -> ModalResult<Field<'a>, InputError<&'a [u8]
     Ok(field)
 }
 
-/// Parse an inline struct type: (field1: type1, field2: type2).
-fn struct_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    list(field)
-        .map(|fields| Type::Object(List::from(fields)))
-        .parse_next(input)
-}
-
 /// Parse an enum variant: any preceding comments followed by the variant name.
 fn enum_variant<'a>(input: &mut &'a [u8]) -> ModalResult<EnumVariant<'a>, InputError<&'a [u8]>> {
     let comments = parse_preceding_comments(input)?;
@@ -90,22 +83,14 @@ fn enum_variant<'a>(input: &mut &'a [u8]) -> ModalResult<EnumVariant<'a>, InputE
     Ok(variant)
 }
 
-/// Parse an inline enum type: (variant1, variant2, variant3).
-fn enum_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    list(enum_variant)
-        .map(|variants| Type::Enum(List::from(variants)))
-        .parse_next(input)
-}
-
 /// Parse an inline type (struct or enum).
-///
-/// `struct_type` is tried first: it accepts `()` (and any whitespace- or
-/// comment-only body) as an empty struct, per the Varlink grammar
-/// (`struct = "(" struct_fields ")" | "(" ")"` — an empty enum cannot be
-/// instantiated). Content with `:` matches `struct_type`; bare-name
-/// content falls through to `enum_type` via `alt`'s backtracking.
 fn inline_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    alt((struct_type, enum_type)).parse_next(input)
+    members
+        .map(|members| match members {
+            Members::Fields(fields) => Type::Object(List::from(fields)),
+            Members::Variants(variants) => Type::Enum(List::from(variants)),
+        })
+        .parse_next(input)
 }
 
 /// Parse an element type (primitive, custom, or inline).
@@ -173,68 +158,23 @@ fn error_def<'a>(input: &mut &'a [u8]) -> ModalResult<super::Error<'a>, InputErr
     Ok(error)
 }
 
-/// A typed field or an untyped enum variant. Custom types may be either a
-/// struct (all items typed) or an enum (all items untyped); used inside
-/// `type_def` to parse both forms uniformly and decide afterwards.
-enum FieldOrVariant<'a> {
-    Field(Field<'a>),
-    Variant(EnumVariant<'a>),
-}
-
-/// Parse a single member of a `type Name (...)` body — either `name: type`
-/// (a struct field) or `name` (an enum variant).
-fn field_or_variant<'a>(
-    input: &mut &'a [u8],
-) -> ModalResult<FieldOrVariant<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
-    let name = field_name(input)?;
-    let ty = opt(preceded((ws, literal(":"), ws), varlink_type)).parse_next(input)?;
-    Ok(match ty {
-        Some(ty) => {
-            let Ok(field) = Field::new_owned(name, ty, comments);
-
-            FieldOrVariant::Field(field)
-        }
-        None => {
-            let Ok(variant) = EnumVariant::new_owned(name, comments);
-
-            FieldOrVariant::Variant(variant)
-        }
-    })
-}
-
 /// Parse a type definition: type Name <definition>.
 fn type_def<'a>(input: &mut &'a [u8]) -> ModalResult<CustomType<'a>, InputError<&'a [u8]>> {
     let (comments, name) = definition("type", type_name).parse_next(input)?;
     ws(input)?;
 
-    let items = list(field_or_variant).parse_next(input)?;
+    Ok(match members(input)? {
+        Members::Fields(fields) => {
+            let Ok(custom_object) = CustomObject::new_owned(name, fields, comments);
 
-    let mut fields = Vec::new();
-    let mut variants = Vec::new();
-    for item in items {
-        match item {
-            FieldOrVariant::Field(f) => fields.push(f),
-            FieldOrVariant::Variant(v) => variants.push(v),
+            CustomType::from(custom_object)
         }
-    }
+        Members::Variants(variants) => {
+            let Ok(custom_enum) = CustomEnum::new_owned(name, variants, comments);
 
-    // A custom type cannot mix typed fields and untyped variants.
-    if !fields.is_empty() && !variants.is_empty() {
-        return Err(ErrMode::Backtrack(ParserError::from_input(input)));
-    }
-
-    // An empty body is a struct per the Varlink grammar; otherwise, untyped
-    // members make an enum and typed members make a struct.
-    if !variants.is_empty() {
-        let Ok(custom_enum) = CustomEnum::new_owned(name, variants, comments);
-
-        Ok(CustomType::from(custom_enum))
-    } else {
-        let Ok(custom_object) = CustomObject::new_owned(name, fields, comments);
-
-        Ok(CustomType::from(custom_object))
-    }
+            CustomType::from(custom_enum)
+        }
+    })
 }
 
 /// Parse zero or more comments that precede a definition. Whitespace before,
@@ -323,6 +263,26 @@ where
     );
 
     (parse_preceding_comments, preceded(keyword, name))
+}
+
+/// What a struct or an enum consists of.
+enum Members<'a> {
+    Fields(Vec<Field<'a>>),
+    Variants(Vec<EnumVariant<'a>>),
+}
+
+/// Parse the members of a struct, `(field1: type1, field2: type2)`, or those of an enum,
+/// `(variant1, variant2, variant3)`.
+///
+/// The ones of a struct are tried first: `()` (and any whitespace- or comment-only body) is an
+/// empty struct, per the Varlink grammar (`struct = "(" struct_fields ")" | "(" ")"` — an empty
+/// enum cannot be instantiated). Bare names fall through to an enum via `alt`'s backtracking.
+fn members<'a>(input: &mut &'a [u8]) -> ModalResult<Members<'a>, InputError<&'a [u8]>> {
+    alt((
+        list(field).map(Members::Fields),
+        list(enum_variant).map(Members::Variants),
+    ))
+    .parse_next(input)
 }
 
 /// Parse a list in parentheses, whose items are separated by commas.

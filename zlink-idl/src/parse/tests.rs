@@ -444,7 +444,7 @@ fn ws_with_comments() {
 fn parse_simple_enum() {
     let input = "(one, two, three)";
     let mut input_bytes = input.as_bytes();
-    if let Err(e) = enum_type(&mut input_bytes) {
+    if let Err(e) = inline_type(&mut input_bytes) {
         panic!("Should be able to parse simple enum: {:?}", e);
     }
 }
@@ -461,7 +461,7 @@ fn parse_acquiremetadata_enum_directly() {
 )"#;
 
     let mut input_bytes = input.as_bytes();
-    if let Err(e) = enum_type(&mut input_bytes) {
+    if let Err(e) = inline_type(&mut input_bytes) {
         panic!(
             "Should be able to parse AcquireMetadata enum: {:?}. Remaining input: {:?}",
             e,
