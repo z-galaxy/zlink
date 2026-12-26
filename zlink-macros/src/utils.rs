@@ -1,10 +1,12 @@
+#[cfg(feature = "introspection")]
+use proc_macro2::Span;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Attribute, Error, Type, TypeGroup, TypeParen};
 #[cfg(any(feature = "proxy", feature = "service"))]
 use syn::{Expr, ExprLit, Lit, LitStr, Meta, Token, punctuated::Punctuated};
 #[cfg(feature = "introspection")]
-use syn::{GenericArgument, PathArguments};
+use syn::{GenericArgument, Lifetime, PathArguments, TypeArray, TypePtr, TypeSlice};
 
 /// Parse the crate path from attributes, defaulting to `::zlink`.
 ///
@@ -177,108 +179,18 @@ pub(crate) fn extract_doc_comments(attrs: &[Attribute]) -> Vec<String> {
 }
 
 /// The type of a field of `self_type`, in a form that's also valid outside of the declaration of
-/// `self_type`: with all lifetimes elided, and with `self_type` in place of `Self`.
+/// `self_type`: with its lifetimes elided, and with `self_type` in place of `Self`, as
+/// [`rewrite_type`] does it.
 #[cfg(feature = "introspection")]
 pub(crate) fn standalone_type(ty: &Type, self_type: &Type) -> Type {
-    match ty {
-        Type::Reference(type_ref) => Type::Reference(syn::TypeReference {
-            attrs: type_ref.attrs.clone(),
-            and_token: type_ref.and_token,
-            lifetime: None,
-            mutability: type_ref.mutability,
-            elem: Box::new(standalone_type(&type_ref.elem, self_type)),
-        }),
-        Type::Path(type_path) if type_path.path.is_ident("Self") => {
-            standalone_type(self_type, self_type)
-        }
-        Type::Path(type_path) => {
-            let mut new_type_path = type_path.clone();
-            if let Some(ref mut qself) = new_type_path.qself {
-                *qself.ty = standalone_type(&qself.ty, self_type);
-            }
-            for segment in &mut new_type_path.path.segments {
-                match &mut segment.arguments {
-                    PathArguments::AngleBracketed(args) => {
-                        // Filter out lifetime arguments and recursively process type arguments
-                        let mut new_args = syn::punctuated::Punctuated::new();
-                        for arg in args.args.iter() {
-                            match arg {
-                                GenericArgument::Type(ty) => {
-                                    new_args.push(GenericArgument::Type(standalone_type(
-                                        ty, self_type,
-                                    )));
-                                }
-                                GenericArgument::Lifetime(_) => {
-                                    // Replace with elided lifetime '_
-                                    new_args.push(GenericArgument::Lifetime(syn::Lifetime::new(
-                                        "'_",
-                                        proc_macro2::Span::call_site(),
-                                    )));
-                                }
-                                other => {
-                                    new_args.push(other.clone());
-                                }
-                            }
-                        }
-                        args.args = new_args;
-                    }
-                    PathArguments::Parenthesized(args) => {
-                        for input in &mut args.inputs {
-                            input.ty = standalone_type(&input.ty, self_type);
-                        }
-                        if let syn::ReturnType::Type(_, ref mut output) = args.output {
-                            **output = standalone_type(output, self_type);
-                        }
-                    }
-                    PathArguments::None => {}
-                }
-            }
-            Type::Path(new_type_path)
-        }
-        Type::Tuple(type_tuple) => {
-            let mut new_type_tuple = type_tuple.clone();
-            for elem in &mut new_type_tuple.elems {
-                *elem = standalone_type(elem, self_type);
-            }
-            Type::Tuple(new_type_tuple)
-        }
-        Type::Array(type_array) => {
-            let mut new_type_array = type_array.clone();
-            *new_type_array.elem = standalone_type(&type_array.elem, self_type);
-            Type::Array(new_type_array)
-        }
-        Type::Slice(type_slice) => {
-            let mut new_type_slice = type_slice.clone();
-            *new_type_slice.elem = standalone_type(&type_slice.elem, self_type);
-            Type::Slice(new_type_slice)
-        }
-        Type::Ptr(type_ptr) => {
-            let mut new_type_ptr = type_ptr.clone();
-            *new_type_ptr.elem = standalone_type(&type_ptr.elem, self_type);
-            Type::Ptr(new_type_ptr)
-        }
-        Type::Group(type_group) => {
-            let mut new_type_group = type_group.clone();
-            *new_type_group.elem = standalone_type(&type_group.elem, self_type);
-            Type::Group(new_type_group)
-        }
-        Type::Paren(type_paren) => {
-            let mut new_type_paren = type_paren.clone();
-            *new_type_paren.elem = standalone_type(&type_paren.elem, self_type);
-            Type::Paren(new_type_paren)
-        }
-        // For types that don't contain other types or lifetimes, return as-is
-        Type::FnPtr(_)
-        | Type::ImplTrait(_)
-        | Type::Infer(_)
-        | Type::Macro(_)
-        | Type::Never(_)
-        | Type::TraitObject(_)
-        | Type::Verbatim(_) => ty.clone(),
+    let mut ty = ty.clone();
+    rewrite_type(
+        &mut ty,
+        &Lifetime::new("'_", Span::call_site()),
+        Some(self_type),
+    );
 
-        // Handle any new types added to syn that we haven't covered
-        _ => ty.clone(),
-    }
+    ty
 }
 
 /// Check if a type is `Option<T>`.
@@ -310,99 +222,18 @@ pub(crate) fn is_option_type(ty: &Type) -> bool {
     false
 }
 
-/// Convert all lifetimes in a type to a specific target lifetime.
-/// This is useful for generating synthetic lifetimes in macro expansions.
-///
-/// A type keeps a `'static` argument: a method that takes a `Cow<'static, str>` needs one that owns
-/// its string, and that's what a call is deserialized into.
+/// `ty` with its lifetimes, elided ones included, turned into `target_lifetime`, as
+/// [`rewrite_type`] does it.
 #[cfg(feature = "service")]
 pub(crate) fn convert_type_lifetimes(ty: &Type, target_lifetime: &str) -> Type {
-    let target_lt: syn::Lifetime = syn::parse_str(target_lifetime).unwrap();
+    let mut ty = ty.clone();
+    rewrite_type(
+        &mut ty,
+        &Lifetime::new(target_lifetime, Span::call_site()),
+        None,
+    );
 
-    match ty {
-        Type::Reference(type_ref) => {
-            let elem = convert_type_lifetimes(&type_ref.elem, target_lifetime);
-            Type::Reference(syn::TypeReference {
-                attrs: type_ref.attrs.clone(),
-                and_token: type_ref.and_token,
-                lifetime: Some(target_lt),
-                mutability: type_ref.mutability,
-                elem: Box::new(elem),
-            })
-        }
-        Type::Path(type_path) => {
-            let mut new_path = type_path.clone();
-            for segment in &mut new_path.path.segments {
-                let syn::PathArguments::AngleBracketed(args) = &mut segment.arguments else {
-                    continue;
-                };
-                let mut new_args = args.clone();
-                new_args.args = args
-                    .args
-                    .iter()
-                    .map(|arg| match arg {
-                        syn::GenericArgument::Type(inner_ty) => syn::GenericArgument::Type(
-                            convert_type_lifetimes(inner_ty, target_lifetime),
-                        ),
-                        syn::GenericArgument::Lifetime(lifetime) if lifetime.ident != "static" => {
-                            syn::GenericArgument::Lifetime(target_lt.clone())
-                        }
-                        _ => arg.clone(),
-                    })
-                    .collect();
-                segment.arguments = syn::PathArguments::AngleBracketed(new_args);
-            }
-            Type::Path(new_path)
-        }
-        Type::Slice(type_slice) => {
-            let elem = convert_type_lifetimes(&type_slice.elem, target_lifetime);
-            Type::Slice(syn::TypeSlice {
-                attrs: type_slice.attrs.clone(),
-                bracket_token: type_slice.bracket_token,
-                elem: Box::new(elem),
-            })
-        }
-        Type::Array(type_array) => {
-            let elem = convert_type_lifetimes(&type_array.elem, target_lifetime);
-            Type::Array(syn::TypeArray {
-                attrs: type_array.attrs.clone(),
-                bracket_token: type_array.bracket_token,
-                elem: Box::new(elem),
-                semi_token: type_array.semi_token,
-                len: type_array.len.clone(),
-            })
-        }
-        Type::Tuple(type_tuple) => {
-            let elems = type_tuple
-                .elems
-                .iter()
-                .map(|elem| convert_type_lifetimes(elem, target_lifetime))
-                .collect();
-            Type::Tuple(syn::TypeTuple {
-                attrs: type_tuple.attrs.clone(),
-                paren_token: type_tuple.paren_token,
-                elems,
-            })
-        }
-        // A `macro_rules` macro passes a type on in an invisible group.
-        Type::Group(type_group) => {
-            let elem = convert_type_lifetimes(&type_group.elem, target_lifetime);
-            Type::Group(TypeGroup {
-                attrs: type_group.attrs.clone(),
-                group_token: type_group.group_token,
-                elem: Box::new(elem),
-            })
-        }
-        Type::Paren(type_paren) => {
-            let elem = convert_type_lifetimes(&type_paren.elem, target_lifetime);
-            Type::Paren(TypeParen {
-                attrs: type_paren.attrs.clone(),
-                paren_token: type_paren.paren_token,
-                elem: Box::new(elem),
-            })
-        }
-        _ => ty.clone(),
-    }
+    ty
 }
 
 /// Check if a boolean zlink attribute with a specific key is present.
@@ -437,6 +268,60 @@ pub(crate) fn has_zlink_bool_attr(attrs: &[Attribute], key: &str) -> bool {
 fn comment_lines(doc: &str) -> impl Iterator<Item = String> {
     doc.split('\n')
         .map(|line| line.strip_prefix(' ').unwrap_or(line).to_string())
+}
+
+/// Turn the lifetimes in `ty`, elided ones included, into `lifetime`, and `Self` into `self_type`,
+/// if given.
+///
+/// A type keeps a `'static` argument: a method that takes a `Cow<'static, str>` needs one that owns
+/// its string, and that's what a call is deserialized into.
+///
+/// A `macro_rules` macro passes a type on in an invisible group, which is a type of its own here.
+#[cfg(feature = "introspection")]
+fn rewrite_type(ty: &mut Type, lifetime: &Lifetime, self_type: Option<&Type>) {
+    if let Type::Path(path) = &*ty
+        && path.path.is_ident("Self")
+        && let Some(self_type) = self_type
+    {
+        *ty = self_type.clone();
+    }
+
+    match ty {
+        Type::Reference(reference) => {
+            reference.lifetime = Some(lifetime.clone());
+            rewrite_type(&mut reference.elem, lifetime, self_type);
+        }
+        Type::Path(path) => {
+            if let Some(qself) = &mut path.qself {
+                rewrite_type(&mut qself.ty, lifetime, self_type);
+            }
+            for segment in &mut path.path.segments {
+                let PathArguments::AngleBracketed(args) = &mut segment.arguments else {
+                    continue;
+                };
+                for arg in &mut args.args {
+                    match arg {
+                        GenericArgument::Type(ty) => rewrite_type(ty, lifetime, self_type),
+                        GenericArgument::Lifetime(arg) if arg.ident != "static" => {
+                            *arg = lifetime.clone()
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Type::Tuple(tuple) => {
+            for elem in &mut tuple.elems {
+                rewrite_type(elem, lifetime, self_type);
+            }
+        }
+        Type::Array(TypeArray { elem, .. })
+        | Type::Group(TypeGroup { elem, .. })
+        | Type::Paren(TypeParen { elem, .. })
+        | Type::Ptr(TypePtr { elem, .. })
+        | Type::Slice(TypeSlice { elem, .. }) => rewrite_type(elem, lifetime, self_type),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
