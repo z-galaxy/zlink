@@ -341,6 +341,17 @@ mod std {
     }
 
     #[test]
+    fn deserialize_malformed_call() {
+        // The error tells malformed JSON from JSON that the method type doesn't take.
+        let json = r#"{"method":"org.example.test.Method","parameters":{"name":"x","#;
+        let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(json).unwrap_err();
+        assert!(err.is_eof(), "{err}");
+        let json = r#"{"method":"org.example.test.Method","parameters":{"name":"x"}}"#;
+        let err = serde_json::from_str::<Call<TestServiceMethods<'_>>>(json).unwrap_err();
+        assert!(err.is_data(), "{err}");
+    }
+
+    #[test]
     fn deserialize_call_with_escaped_method_name() {
         // The name can't be borrowed from JSON that escapes any of its characters.
         let json = r#"{"method":"org.example.test.Simp\u006ce"}"#;

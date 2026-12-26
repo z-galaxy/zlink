@@ -114,8 +114,7 @@ where
                     method: &method_cell,
                     method_next: false,
                 };
-                let method = M::deserialize(MapAccessDeserializer::new(filter))
-                    .map_err(de::Error::custom)?;
+                let method = M::deserialize(MapAccessDeserializer::new(filter))?;
                 // Whatever the method type makes of the call, the specification has every call name
                 // its method.
                 if !method_cell.get() {
