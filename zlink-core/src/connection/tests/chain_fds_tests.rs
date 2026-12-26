@@ -473,6 +473,7 @@ async fn chain_reads_with_room_for_the_fds_after_an_upgrade() {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "method")]
 struct GetUser {
     id: u32,
 }

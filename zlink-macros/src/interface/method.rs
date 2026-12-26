@@ -1,49 +1,37 @@
-//! Method information extraction for the `interface` and `service` attribute macros.
+//! Method information extraction for the `interface` attribute macro.
 
 use proc_macro2::TokenStream;
 use syn::{
     Attribute, Error, GenericArgument, Ident, ImplItemFn, LitStr, Meta, PathArguments, ReturnType,
-    Type, parse::Parse,
+    Signature, Type, TypeParamBound, parse::Parse,
 };
 
 use crate::{
     naming::{self, Grammar, NameSource},
-    utils::{extract_zlink_attrs, parse_rename_value},
+    utils::{extract_zlink_attrs, parse_rename_value, ungrouped},
 };
 
 use super::types::ParamInfo;
 
-/// Information extracted from a service method.
+/// Information extracted from a method of an interface.
 pub(super) struct MethodInfo {
     /// The original method name (snake_case).
     pub name: Ident,
     /// The Varlink method name (PascalCase or renamed).
     pub varlink_name: String,
-    /// The interface name for this method.
-    pub interface: Option<String>,
-    /// Custom types scoped to this method's interface (from `#[zlink(types = [...])]`).
+    /// Custom types for the description of the interface (from `#[zlink(types = [...])]`).
     pub custom_types: Vec<Type>,
     /// Parameters for this method (excluding self).
     pub params: Vec<ParamInfo>,
-    /// The return type for serialization (the `T` in `Result<T, E>`, or the type itself).
+    /// The return type for serialization (the `T` in `Result<T, E>`, or the type itself), unless
+    /// it's `()`.
     pub return_type: Option<Type>,
-    /// Whether the method returns `Result<T, E>` (true) or just `T` (false).
-    pub returns_result: bool,
     /// The error type if the method returns `Result<T, E>` (the `E`).
     pub error_type: Option<Type>,
+    /// The stream of replies that this method returns, if it does (has `#[zlink(more)]`).
+    pub stream: Option<StreamInfo>,
     /// The method body tokens (for inlining methods with peer info params).
     pub body: TokenStream,
-    /// Whether this method returns a stream of replies (has `#[zlink(more)]`).
-    pub is_streaming: bool,
-    /// The item type of the stream (the `T` in `Stream<Item = Reply<T>>` or
-    /// `Stream<Item = Result<Reply<T>, E>>`).
-    pub stream_item_type: Option<Type>,
-    /// The error type for streams that yield `Result<Reply<T>, E>` (the `E`).
-    pub stream_error_type: Option<Type>,
-    /// The full return type for streaming methods (for generating enum variants).
-    pub stream_return_type: Option<Type>,
-    /// Whether the streaming method returns `impl Trait` (requires boxing).
-    pub stream_uses_impl_trait: bool,
     /// Whether this method returns file descriptors (`#[zlink(return_fds)]`).
     pub return_fds: bool,
     /// Whether this method upgrades its connection to another protocol (`#[zlink(upgrade)]`).
@@ -58,12 +46,8 @@ pub(super) struct MethodInfo {
 }
 
 impl MethodInfo {
-    /// Extract method information from an impl method, updating current_interface if a new
-    /// interface attribute is found.
-    pub(super) fn extract(
-        method: &mut ImplItemFn,
-        current_interface: &mut Option<String>,
-    ) -> Result<Self, Error> {
+    /// Extract method information from an impl method.
+    pub(super) fn extract(method: &mut ImplItemFn) -> Result<Self, Error> {
         let name = method.sig.ident.clone();
 
         // Extract doc comments before any attribute processing.
@@ -72,22 +56,7 @@ impl MethodInfo {
         // Extract method attributes.
         let method_attrs = MethodAttrs::extract(&mut method.attrs)?;
 
-        // Update current interface if this method specifies one.
-        if let Some(ref iface) = method_attrs.interface {
-            *current_interface = Some(iface.clone());
-        }
-
-        // Determine the Varlink method name. The ident is unraw'd first: `r#` is Rust syntax, not
-        // part of the name, and it would otherwise reach `format_ident!` as `R#type`.
-        let (varlink_name, name_source) = match &method_attrs.rename {
-            Some(lit) => (lit.value(), NameSource::Rename(lit)),
-            None => (
-                snake_case_to_pascal_case(&naming::unraw(&name)),
-                NameSource::Ident(&name),
-            ),
-        };
-        // A method is named like a type, so it must be expressible as one.
-        naming::validate(&varlink_name, Grammar::Type, "method name", name_source)?;
+        let varlink_name = naming::method_name(&name, method_attrs.rename.as_ref())?;
 
         // Check if this is a streaming method.
         let is_streaming = method_attrs.is_streaming;
@@ -215,156 +184,22 @@ impl MethodInfo {
         }
         validate_fd_index(&params)?;
 
-        // Extract return type and check if it's a Result or Stream.
-        let (
-            return_type,
-            returns_result,
-            error_type,
-            stream_item_type,
-            stream_error_type,
-            stream_return_type,
-            stream_uses_impl_trait,
-        ) = if is_streaming && return_fds {
-            // For streaming methods with FD passing, the stream yields:
-            //   `(Reply<T>, FDs)`              — no error path
-            //   `(Result<Reply<T>, E>, FDs)`   — with error path
-            match &method.sig.output {
-                ReturnType::Default => {
-                    return Err(Error::new_spanned(&method.sig, STREAMING_RETURN_FDS_TYPES));
-                }
-                ReturnType::Type(_, ty) => {
-                    let stream_item = extract_stream_item_type(ty).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            format!(
-                                "{STREAMING_RETURN_FDS_TYPES} (could not extract Stream's Item \
-                                 type)"
-                            ),
-                        )
-                    })?;
-                    // Extract first element from (X, FDs).
-                    let first = extract_first_tuple_element(&stream_item).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            format!("{STREAMING_RETURN_FDS_TYPES} (stream item must be a tuple)"),
-                        )
-                    })?;
-                    let (inner_type, err_type) =
-                        extract_reply_or_result_reply(&first).ok_or_else(|| {
-                            Error::new_spanned(
-                                ty,
-                                format!(
-                                    "{STREAMING_RETURN_FDS_TYPES} (first tuple element must be \
-                                     Reply<T> or Result<Reply<T>, E>)"
-                                ),
-                            )
-                        })?;
-                    // Check if return type uses `impl Trait`.
-                    let uses_impl_trait = matches!(**ty, Type::ImplTrait(_));
-                    (
-                        None,
-                        false,
-                        None,
-                        Some(inner_type),
-                        err_type,
-                        Some((**ty).clone()),
-                        uses_impl_trait,
-                    )
-                }
-            }
-        } else if is_streaming {
-            // For streaming methods, extract the Stream's Item type. Streaming methods can yield:
-            // - `Reply<T>`                — no error path
-            // - `Result<Reply<T>, E>`     — with error path
-            // The macro accepts both `impl Stream<Item = ...>` and concrete stream types.
-            match &method.sig.output {
-                ReturnType::Default => {
-                    return Err(Error::new_spanned(
-                        &method.sig,
-                        "streaming methods must return a Stream<Item = Reply<T>> or \
-                         Stream<Item = Result<Reply<T>, E>>",
-                    ));
-                }
-                ReturnType::Type(_, ty) => {
-                    let stream_item = extract_stream_item_type(ty).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "streaming methods must return a Stream<Item = Reply<T>> or \
-                             Stream<Item = Result<Reply<T>, E>> (could not extract Stream's Item \
-                             type)",
-                        )
-                    })?;
-                    let (inner_type, err_type) = extract_reply_or_result_reply(&stream_item)
-                        .ok_or_else(|| {
-                            Error::new_spanned(
-                                ty,
-                                "streaming methods must return a Stream<Item = Reply<T>> or \
-                                 Stream<Item = Result<Reply<T>, E>> (stream item must be \
-                                 Reply<T> or Result<Reply<T>, E>)",
-                            )
-                        })?;
-                    // Check if return type uses `impl Trait`.
-                    let uses_impl_trait = matches!(**ty, Type::ImplTrait(_));
-                    (
-                        None,
-                        false,
-                        None,
-                        Some(inner_type),
-                        err_type,
-                        Some((**ty).clone()),
-                        uses_impl_trait,
-                    )
-                }
-            }
-        } else if return_fds {
-            // For return_fds methods, the return type is a tuple whose second element
-            // is the FDs. The first element is either:
-            // - `Result<T, E>` → `(Result<T, E>, FDs)` — extract T and E
-            // - `T` → `(T, FDs)` — extract T, no error type
-            match &method.sig.output {
-                ReturnType::Default => {
-                    return Err(Error::new_spanned(
-                        &method.sig,
-                        "`return_fds` methods must have a return type",
-                    ));
-                }
-                ReturnType::Type(_, ty) => {
-                    // Extract the first element of the tuple.
-                    let first = extract_first_tuple_element(ty).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "`return_fds` methods must return `(T, FDs)` or \
-                             `(Result<T, E>, FDs)`, where `FDs` is a collection of file \
-                             descriptors, such as `Vec<OwnedFd>`",
-                        )
-                    })?;
-
-                    if let Some((inner_ty, err_ty)) = extract_result_types(&first) {
-                        // (Result<T, E>, FDs).
-                        (inner_ty, true, Some(err_ty), None, None, None, false)
-                    } else {
-                        // (T, FDs).
-                        let data_ty = if is_unit_type(&first) {
-                            None
-                        } else {
-                            Some(first)
-                        };
-                        (data_ty, false, None, None, None, None, false)
-                    }
-                }
-            }
-        } else {
-            // For non-streaming methods, extract Result types as before.
-            match &method.sig.output {
-                ReturnType::Default => (None, false, None, None, None, None, false),
-                ReturnType::Type(_, ty) => {
-                    if let Some((inner_ty, err_ty)) = extract_result_types(ty) {
-                        (inner_ty, true, Some(err_ty), None, None, None, false)
-                    } else {
-                        (Some((**ty).clone()), false, None, None, None, None, false)
-                    }
-                }
-            }
+        // Extract the types of the replies and errors from the return type.
+        let stream = is_streaming
+            .then(|| StreamInfo::extract(&method.sig, return_fds))
+            .transpose()?;
+        if let Some(stream) = &stream
+            && stream.is_impl_trait()
+        {
+            // The stream outlives the call to `handle` that gets it from the method, while an
+            // `impl Trait` captures the lifetimes of the parameters by default, such as that of
+            // `&self`, since edition 2024.
+            let ty = &stream.ty;
+            method.sig.output = syn::parse_quote!(-> #ty + 'static);
+        }
+        let (return_type, error_type) = match stream {
+            Some(_) => (None, None),
+            None => extract_return_types(&method.sig, return_fds)?,
         };
 
         // An upgrade method returns the state that takes the upgraded connection over along with
@@ -397,30 +232,17 @@ impl MethodInfo {
         Ok(Self {
             name,
             varlink_name,
-            interface: current_interface.clone(),
             custom_types: method_attrs.custom_types,
             params,
             return_type,
-            returns_result,
             error_type,
+            stream,
             body,
-            is_streaming,
-            stream_item_type,
-            stream_error_type,
-            stream_return_type,
-            stream_uses_impl_trait,
             return_fds,
             is_upgrade,
             upgrade_state,
             comments,
         })
-    }
-
-    /// Get the full Varlink method path (interface.MethodName).
-    pub(super) fn full_method_path(&self) -> Option<String> {
-        self.interface
-            .as_ref()
-            .map(|iface| format!("{}.{}", iface, self.varlink_name))
     }
 
     /// Whether this method has a `#[zlink(peer_info)]` parameter.
@@ -454,10 +276,9 @@ impl MethodInfo {
 
     /// The type whose fields are the parameters of the replies of this method, if any.
     pub(super) fn reply_type(&self) -> Option<&Type> {
-        if self.is_streaming {
-            self.stream_item_type.as_ref()
-        } else {
-            self.return_type.as_ref()
+        match &self.stream {
+            Some(stream) => Some(&stream.item_type),
+            None => self.return_type.as_ref(),
         }
     }
 
@@ -467,17 +288,72 @@ impl MethodInfo {
     }
 }
 
-/// The error message about the return type of a streaming method with `return_fds`.
-const STREAMING_RETURN_FDS_TYPES: &str = "streaming methods with return_fds must return a \
-    Stream<Item = (Reply<T>, FDs)> or Stream<Item = (Result<Reply<T>, E>, FDs)>, where FDs is a \
-    collection of file descriptors, such as Vec<OwnedFd>";
+/// The stream of replies that a method returns.
+pub(super) struct StreamInfo {
+    /// The type of the stream.
+    pub ty: Type,
+    /// The item type of the stream (the `T` in `Stream<Item = Reply<T>>` or
+    /// `Stream<Item = Result<Reply<T>, E>>`).
+    pub item_type: Type,
+    /// The error type for streams that yield `Result<Reply<T>, E>` (the `E`).
+    pub error_type: Option<Type>,
+}
+
+impl StreamInfo {
+    /// Whether the method returns `impl Trait`, a type without a name, which requires boxing.
+    pub(super) fn is_impl_trait(&self) -> bool {
+        matches!(self.ty, Type::ImplTrait(_))
+    }
+
+    /// Extract the stream from the return type of a method, which is a stream of:
+    /// - `Reply<T>`, if the method has no error path.
+    /// - `Result<Reply<T>, E>`, if it has one.
+    /// - The tuple of either of these and the FDs that go with the reply, with `return_fds`.
+    ///
+    /// Both `impl Stream<Item = ...>` and concrete stream types are accepted.
+    fn extract(sig: &Signature, return_fds: bool) -> Result<Self, Error> {
+        let expected = if return_fds {
+            "streaming methods with return_fds must return a Stream<Item = (Reply<T>, FDs)> or \
+             Stream<Item = (Result<Reply<T>, E>, FDs)>, where FDs is a collection of file \
+             descriptors, such as Vec<OwnedFd>"
+        } else {
+            "streaming methods must return a Stream<Item = Reply<T>> or \
+             Stream<Item = Result<Reply<T>, E>>"
+        };
+        let ReturnType::Type(_, ty) = &sig.output else {
+            return Err(Error::new_spanned(sig, expected));
+        };
+        let ty = ungrouped(ty);
+        let error = |reason: &str| Error::new_spanned(ty, format!("{expected} ({reason})"));
+
+        let item = extract_stream_item_type(ty)
+            .ok_or_else(|| error("could not extract Stream's Item type"))?;
+        let (reply, invalid_reply) = if return_fds {
+            let first = extract_first_tuple_element(&item)
+                .ok_or_else(|| error("stream item must be a tuple"))?;
+
+            (
+                first,
+                "first tuple element must be Reply<T> or Result<Reply<T>, E>",
+            )
+        } else {
+            (item, "stream item must be Reply<T> or Result<Reply<T>, E>")
+        };
+        let (item_type, error_type) =
+            extract_reply_or_result_reply(&reply).ok_or_else(|| error(invalid_reply))?;
+
+        Ok(Self {
+            ty: ty.clone(),
+            item_type,
+            error_type,
+        })
+    }
+}
 
 /// Attributes extracted from method-level `#[zlink(...)]`.
 #[derive(Default)]
 struct MethodAttrs {
-    /// The interface name for this method.
-    interface: Option<String>,
-    /// Custom types scoped to this method's interface.
+    /// Custom types for the description of the interface.
     custom_types: Vec<Type>,
     /// Custom method name.
     rename: Option<LitStr>,
@@ -493,17 +369,10 @@ impl MethodAttrs {
     /// Extract method attributes from a method's attribute list, removing processed attributes.
     fn extract(attrs: &mut Vec<Attribute>) -> Result<Self, Error> {
         let mut result = Self::default();
-        let mut indices_to_remove = Vec::new();
 
-        for (i, attr) in attrs.iter().enumerate() {
-            if !attr.path().is_ident("zlink") {
-                continue;
-            }
-
-            indices_to_remove.push(i);
-
+        for attr in attrs.extract_if(.., |attr| attr.path().is_ident("zlink")) {
             let Meta::List(list) = &attr.meta else {
-                return Err(Error::new_spanned(attr, "expected `#[zlink(...)]`"));
+                return Err(Error::new_spanned(&attr, "expected `#[zlink(...)]`"));
             };
 
             if list.tokens.is_empty() {
@@ -514,9 +383,12 @@ impl MethodAttrs {
             // `types = [...]` syntax.
             let parser = syn::meta::parser(|meta| {
                 if meta.path.is_ident("interface") {
-                    let value: syn::LitStr = meta.value()?.parse()?;
-                    naming::validate_interface(&value)?;
-                    result.interface = Some(value.value());
+                    return Err(meta.error(
+                        "the interface goes in the `#[interface(\"...\")]` attribute of the impl \
+                         block, which implements one interface: if there are more, give each a \
+                         type and an impl block of its own, and make them the fields of a struct \
+                         that derives `Service`",
+                    ));
                 } else if meta.path.is_ident("rename") {
                     let value: syn::LitStr = meta.value()?.parse()?;
                     result.rename = Some(value);
@@ -548,11 +420,6 @@ impl MethodAttrs {
             });
 
             syn::parse::Parser::parse2(parser, list.tokens.clone())?;
-        }
-
-        // Remove zlink attributes in reverse order to preserve indices.
-        for &index in indices_to_remove.iter().rev() {
-            attrs.remove(index);
         }
 
         Ok(result)
@@ -702,24 +569,50 @@ fn validate_fd_index(params: &[ParamInfo]) -> Result<(), Error> {
     }
 }
 
-/// Convert snake_case to PascalCase.
-fn snake_case_to_pascal_case(input: &str) -> String {
-    input
-        .split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            let Some(first) = chars.next() else {
-                return String::new();
-            };
-            first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
-        })
-        .collect()
+/// Extract the reply and error types from the return type of a method that doesn't return a stream:
+/// the `T`, unless it is `()`, and the `E` of `Result<T, E>`, or the type itself and no error type.
+/// With `return_fds`, the method returns either of these in a tuple with the FDs.
+///
+/// A `macro_rules` macro can pass on the whole of the return type or any part of it, in an
+/// invisible group, so each of the functions that parse a part of it takes the part out of its
+/// group first, through `ungrouped`.
+fn extract_return_types(
+    sig: &Signature,
+    return_fds: bool,
+) -> Result<(Option<Type>, Option<Type>), Error> {
+    let ReturnType::Type(_, ty) = &sig.output else {
+        if return_fds {
+            return Err(Error::new_spanned(
+                sig,
+                "`return_fds` methods must have a return type",
+            ));
+        }
+
+        return Ok((None, None));
+    };
+    let ty = if return_fds {
+        extract_first_tuple_element(ty).ok_or_else(|| {
+            Error::new_spanned(
+                ty,
+                "`return_fds` methods must return `(T, FDs)` or `(Result<T, E>, FDs)`, where \
+                 `FDs` is a collection of file descriptors, such as `Vec<OwnedFd>`",
+            )
+        })?
+    } else {
+        (**ty).clone()
+    };
+
+    Ok(match extract_result_types(&ty) {
+        Some((reply_type, error_type)) => (reply_type, Some(error_type)),
+        None if is_unit_type(&ty) => (None, None),
+        None => (Some(ungrouped(&ty).clone()), None),
+    })
 }
 
 /// Extract `T` and `E` types from `Result<T, E>`. Returns `None` if the type is not a `Result`.
 /// Returns `Some((None, E))` if the Result's Ok type is `()`.
 fn extract_result_types(ty: &Type) -> Option<(Option<Type>, Type)> {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = ungrouped(ty) else {
         return None;
     };
 
@@ -744,16 +637,7 @@ fn extract_result_types(ty: &Type) -> Option<(Option<Type>, Type)> {
         return None;
     };
 
-    // Check if the Ok type is `()`.
-    let ok_type = if let Type::Tuple(tuple) = ok_type {
-        if tuple.elems.is_empty() {
-            None
-        } else {
-            Some(ok_type.clone())
-        }
-    } else {
-        Some(ok_type.clone())
-    };
+    let ok_type = (!is_unit_type(ok_type)).then(|| ungrouped(ok_type).clone());
 
     Some((ok_type, err_type.clone()))
 }
@@ -766,27 +650,15 @@ fn extract_result_types(ty: &Type) -> Option<(Option<Type>, Type)> {
 pub(super) fn extract_stream_item_type(ty: &Type) -> Option<Type> {
     match ty {
         // Handle `impl Stream<Item = T> + ...` (impl trait syntax).
-        Type::ImplTrait(impl_trait) => {
-            for bound in &impl_trait.bounds {
-                if let syn::TypeParamBound::Trait(trait_bound) = bound
-                    && let Some(item_type) = extract_stream_item_from_trait_bound(trait_bound)
-                {
-                    return Some(item_type);
-                }
-            }
-            None
-        }
+        Type::ImplTrait(impl_trait) => impl_trait
+            .bounds
+            .iter()
+            .find_map(extract_stream_item_from_bound),
         // Handle dyn trait syntax (e.g., `Box<dyn Stream<Item = T>>`).
-        Type::TraitObject(trait_object) => {
-            for bound in &trait_object.bounds {
-                if let syn::TypeParamBound::Trait(trait_bound) = bound
-                    && let Some(item_type) = extract_stream_item_from_trait_bound(trait_bound)
-                {
-                    return Some(item_type);
-                }
-            }
-            None
-        }
+        Type::TraitObject(trait_object) => trait_object
+            .bounds
+            .iter()
+            .find_map(extract_stream_item_from_bound),
         // Handle concrete path types like `notified::Stream<T>` or `SomeStream<T>`.
         // For these, we assume the first generic parameter is the stream item type T,
         // and the stream yields `Reply<T>`.
@@ -808,7 +680,11 @@ pub(super) fn extract_stream_item_type(ty: &Type) -> Option<Type> {
 }
 
 /// Extract the `Item` type from a trait bound like `Stream<Item = T>`.
-fn extract_stream_item_from_trait_bound(trait_bound: &syn::TraitBound) -> Option<Type> {
+fn extract_stream_item_from_bound(bound: &TypeParamBound) -> Option<Type> {
+    let TypeParamBound::Trait(trait_bound) = bound else {
+        return None;
+    };
+
     // Check if this is a Stream trait.
     let last_segment = trait_bound.path.segments.last()?;
     if last_segment.ident != "Stream" {
@@ -849,7 +725,7 @@ pub(super) fn extract_reply_or_result_reply(ty: &Type) -> Option<(Type, Option<T
 /// Extract the inner type `T` from `Reply<T>`.
 /// Returns `None` if the type is not a `Reply<T>`.
 fn extract_reply_inner_type(ty: &Type) -> Option<Type> {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = ungrouped(ty) else {
         return None;
     };
 
@@ -881,7 +757,7 @@ fn is_bool_type(ty: &Type) -> bool {
 
 /// Check if a type is the unit type `()`.
 fn is_unit_type(ty: &Type) -> bool {
-    let Type::Tuple(tuple) = ty else {
+    let Type::Tuple(tuple) = ungrouped(ty) else {
         return false;
     };
     tuple.elems.is_empty()
@@ -890,7 +766,7 @@ fn is_unit_type(ty: &Type) -> bool {
 /// Extract the first element type from a tuple type `(T, ...)`.
 /// Returns `None` if the type is not a tuple with at least one element.
 pub(super) fn extract_first_tuple_element(ty: &Type) -> Option<Type> {
-    let Type::Tuple(tuple) = ty else {
+    let Type::Tuple(tuple) = ungrouped(ty) else {
         return None;
     };
     tuple.elems.first().cloned()
@@ -912,9 +788,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(
@@ -933,9 +808,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains("expected `,`"), "{err}");
@@ -970,9 +844,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains(message), "{err}");
@@ -987,9 +860,8 @@ mod tests {
         let mut method: ImplItemFn = parse_quote! {
             async fn probe(&self, #[zlink(rename = #name,)] file: u32) {}
         };
-        let mut interface = Some("org.example.probe".to_owned());
 
-        let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+        let method = MethodInfo::extract(&mut method).unwrap();
         assert_eq!(method.params[0].wire_name(), "fileIndex");
     }
 
@@ -1000,9 +872,8 @@ mod tests {
                 #attr
                 async fn probe(&self) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{attr}` must be rejected");
             };
             assert!(
@@ -1047,9 +918,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains(message), "{err}");
@@ -1094,9 +964,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+            let method = MethodInfo::extract(&mut method).unwrap();
             let (fds, wire_name) = method.fds_array_param().unwrap();
             assert_eq!(fds.name, "fds");
             assert_eq!(wire_name, name);
@@ -1129,9 +998,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #params) {}
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{params}` must be rejected");
             };
             assert!(err.to_string().contains(message), "{err}");
@@ -1143,9 +1011,8 @@ mod tests {
         let mut method: ImplItemFn = parse_quote! {
             async fn probe(&self, #[zlink(connection)] conn: &mut Connection<Sock>) {}
         };
-        let mut interface = Some("org.example.probe".to_owned());
 
-        let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+        let Err(err) = MethodInfo::extract(&mut method) else {
             panic!("`#[zlink(connection)]` must be rejected");
         };
         assert!(
@@ -1153,6 +1020,66 @@ mod tests {
                 .starts_with("`#[zlink(connection)]` was replaced by `#[zlink(peer_info)]`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn unit_is_no_reply_type() {
+        for output in [quote! {}, quote! { -> () }, quote! { -> Result<(), Error> }] {
+            let mut method: ImplItemFn = parse_quote! {
+                async fn probe(&self) #output { todo!() }
+            };
+
+            let method = MethodInfo::extract(&mut method).unwrap();
+            assert!(method.return_type.is_none(), "{output}");
+        }
+    }
+
+    #[test]
+    fn return_types_from_a_macro_are_taken() {
+        // A `macro_rules` macro passes a type on in an invisible group, and can pass on the whole
+        // of a return type or any part of it.
+        let grouped = |ty| Group::new(Delimiter::None, ty);
+        let unit = grouped(quote! { () });
+        let result = grouped(quote! { Result<Reply, Error> });
+        let reply_and_state = grouped(quote! { (#unit, State) });
+        let item = grouped(quote! { Result<Reply<Tick>, Error> });
+        let stream = grouped(quote! { impl Stream<Item = #item> });
+
+        for (attr, output) in [
+            (quote! {}, quote! { #unit }),
+            (quote! {}, quote! { Result<#unit, Error> }),
+            (quote! {}, quote! { #result }),
+            #[cfg(feature = "std")]
+            (quote! { return_fds }, quote! { (#result, Vec<OwnedFd>) }),
+            (quote! { upgrade }, quote! { #reply_and_state }),
+            (
+                quote! { upgrade },
+                quote! { Result<#reply_and_state, Error> },
+            ),
+            (quote! { more }, quote! { impl Stream<Item = #item> }),
+            (quote! { more }, quote! { #stream }),
+        ] {
+            // The groups have no delimiters, so they're gone from what's printed.
+            let ungrouped: TokenStream = output.to_string().parse().unwrap();
+            let [of_grouped, of_ungrouped] = [&output, &ungrouped].map(|output| {
+                let mut method: ImplItemFn = parse_quote! {
+                    #[zlink(#attr)]
+                    async fn probe(&self, more: bool) -> #output { todo!() }
+                };
+                let info = MethodInfo::extract(&mut method).unwrap();
+                let reply = compact(info.reply_type().cloned());
+                let error = info.error_type.or(info.stream.and_then(|s| s.error_type));
+                let output = method.sig.output.to_token_stream().to_string();
+
+                (
+                    reply,
+                    compact(error),
+                    compact(info.upgrade_state),
+                    output.replace(' ', ""),
+                )
+            });
+            assert_eq!(of_grouped, of_ungrouped);
+        }
     }
 
     #[test]
@@ -1172,9 +1099,8 @@ mod tests {
                 #[zlink(#attrs)]
                 async fn probe(&self) -> Result<Reply, Error> { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{attrs}` must be rejected");
             };
 
@@ -1200,9 +1126,8 @@ mod tests {
                 #[zlink(upgrade)]
                 async fn probe(&self) #output { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{output}` must be rejected");
             };
 
@@ -1235,15 +1160,14 @@ mod tests {
                 #[zlink(upgrade)]
                 async fn probe(&self) -> #output { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let method = MethodInfo::extract(&mut method, &mut interface).unwrap();
+            let method = MethodInfo::extract(&mut method).unwrap();
 
             // Only the reply is described and serialized.
             assert!(method.is_upgrade);
             assert_eq!(compact(method.return_type).as_deref(), reply);
             assert_eq!(compact(method.upgrade_state).as_deref(), Some(state));
-            assert_eq!(method.returns_result, returns_result);
+            assert_eq!(method.error_type.is_some(), returns_result);
         }
     }
 
@@ -1257,9 +1181,8 @@ mod tests {
             let mut method: ImplItemFn = parse_quote! {
                 async fn probe(&self, #param) -> Result<Reply, Error> { todo!() }
             };
-            let mut interface = Some("org.example.probe".to_owned());
 
-            let Err(err) = MethodInfo::extract(&mut method, &mut interface) else {
+            let Err(err) = MethodInfo::extract(&mut method) else {
                 panic!("`{src}` must be rejected: it reaches the IDL as `_foo`");
             };
 

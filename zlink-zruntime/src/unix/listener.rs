@@ -7,14 +7,11 @@ use std::{
     path::Path,
 };
 
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
-
 use zruntime::{Local, Mode, Runtime, Shared, SharedRuntime, net::unix};
 
 #[cfg(target_os = "linux")]
 use crate::unix_utils::{self, SocketRole};
-use crate::{Connection, Result};
+use crate::{Connection, Result, unix_utils::BoundListener};
 
 /// Create a new unix domain socket listener and bind it to `path`.
 ///
@@ -61,11 +58,7 @@ where
 {
     let listener = unix::UnixListener::bind(runtime, path)?;
 
-    Ok(Listener::new(
-        listener,
-        #[cfg(target_os = "linux")]
-        Some(path.to_owned()),
-    ))
+    Ok(Listener(BoundListener::new(listener, Some(path))))
 }
 
 /// A unix domain socket listener.
@@ -80,48 +73,16 @@ where
 /// (older than Linux 7.1) are silently tolerated. The timestamps of the entrypoint inode are
 /// updated after it's tagged, for the clients that wait for it to accept connections (see
 /// [`bind`]).
-pub struct Listener<M = Shared>
+pub struct Listener<M = Shared>(BoundListener<unix::UnixListener<M>>)
 where
-    M: Mode,
-{
-    listener: unix::UnixListener<M>,
-    /// The path [`bind`] was given, if this listener came from it.
-    #[cfg(target_os = "linux")]
-    path: Option<PathBuf>,
-}
+    M: Mode;
 
 impl<M> fmt::Debug for Listener<M>
 where
     M: Mode,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut debug = f.debug_struct("Listener");
-        debug.field("listener", &self.listener);
-        #[cfg(target_os = "linux")]
-        debug.field("path", &self.path);
-
-        debug.finish()
-    }
-}
-
-impl<M> Listener<M>
-where
-    M: Mode,
-{
-    /// Wrap a bound listener, tagging it and, when `path` is known, its entrypoint inode, whose
-    /// timestamps it then updates.
-    fn new(
-        listener: unix::UnixListener<M>,
-        #[cfg(target_os = "linux")] path: Option<PathBuf>,
-    ) -> Self {
-        #[cfg(target_os = "linux")]
-        unix_utils::announce_listener(&listener, path.as_deref());
-
-        Self {
-            listener,
-            #[cfg(target_os = "linux")]
-            path,
-        }
+        f.debug_tuple("Listener").field(&self.0).finish()
     }
 }
 
@@ -132,7 +93,7 @@ where
     type Socket = super::Stream<M>;
 
     async fn accept(&mut self) -> Result<Option<Connection<Self::Socket>>> {
-        let (stream, _) = self.listener.accept().await?;
+        let (stream, _) = self.0.listener().accept().await?;
         #[cfg(target_os = "linux")]
         unix_utils::tag_socket(&stream, SocketRole::Server);
 
@@ -141,20 +102,12 @@ where
 
     #[cfg(target_os = "linux")]
     fn set_xattr(&self, name: &str, value: impl AsRef<[u8]>) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the entrypoint inode of a listener adopted from a file descriptor is not known",
-            )
-            .into());
-        };
-
-        unix_utils::set_entrypoint_xattr(path, name, value.as_ref()).map_err(Into::into)
+        self.0.set_xattr(name, value.as_ref()).map_err(Into::into)
     }
 
     #[cfg(target_os = "linux")]
     fn set_pass_fds(&self, pass: bool) -> Result<()> {
-        unix_utils::set_pass_fds(&self.listener, pass).map_err(Into::into)
+        unix_utils::set_pass_fds(self, pass).map_err(Into::into)
     }
 }
 
@@ -164,11 +117,7 @@ where
     M: Mode,
 {
     fn from(listener: unix::UnixListener<M>) -> Self {
-        Listener::new(
-            listener,
-            #[cfg(target_os = "linux")]
-            None,
-        )
+        Self(BoundListener::new(listener, None))
     }
 }
 
@@ -188,7 +137,7 @@ where
     M: Mode,
 {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.listener.as_fd()
+        self.0.as_fd()
     }
 }
 

@@ -6,7 +6,10 @@ use alloc::vec::Vec;
 
 use zlink_names::TypeName;
 
-use super::{Comment, Field, List};
+use super::{
+    Comment, Field, List,
+    display::{Comments, Items},
+};
 
 /// An error definition in Varlink IDL.
 #[derive(Debug, Clone, Eq)]
@@ -89,20 +92,10 @@ impl<'a> Error<'a> {
 
 impl<'a> fmt::Display for Error<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Comments first
-        for comment in self.comments.iter() {
-            writeln!(f, "{comment}")?;
-        }
-        write!(f, "error {} (", self.name)?;
-        let mut first = true;
-        for field in self.fields.iter() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            first = false;
-            write!(f, "{field}")?;
-        }
-        write!(f, ")")
+        Comments(&self.comments).fmt(f)?;
+        write!(f, "error {} ", self.name)?;
+
+        Items(&self.fields).fmt(f)
     }
 }
 

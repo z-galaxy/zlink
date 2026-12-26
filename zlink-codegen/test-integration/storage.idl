@@ -10,3 +10,4 @@ type Document (
 method Store(doc: Document) -> (id: string)
 method Retrieve(id: string) -> (doc: Document)
 method Search(query: string, tags: []string) -> (docs: []Document)
+method GetTagGroups() -> (groups: [][]string)

@@ -11,6 +11,7 @@ use quote::{format_ident, quote};
 use syn::{Ident, Lifetime, Member};
 
 use super::attrs::{Definition, Field};
+use crate::utils::without_fds;
 
 pub(super) fn generate(definition: &Definition) -> TokenStream {
     let codegen = Codegen::new(definition);
@@ -426,24 +427,12 @@ impl<'a> Codegen<'a> {
     }
 
     /// The code that turns the result of an interface into that of the service.
-    #[cfg(feature = "std")]
     fn lift(&self, variant: &Ident) -> TokenStream {
-        let lifted = self.lift_reply(variant);
+        let result = with_fds(quote! { __reply });
+        let lifted = with_fds(self.lift_reply(variant));
 
         quote! {
-            let (__reply, __fds) = __result;
-
-            (#lifted, __fds)
-        }
-    }
-
-    /// The code that turns the result of an interface into that of the service.
-    #[cfg(not(feature = "std"))]
-    fn lift(&self, variant: &Ident) -> TokenStream {
-        let lifted = self.lift_reply(variant);
-
-        quote! {
-            let __reply = __result;
+            let #result = __result;
 
             #lifted
         }
@@ -496,12 +485,12 @@ impl<'a> Codegen<'a> {
         let url = metadata(&self.definition.url);
         // The names of the interfaces come from their descriptions.
         let descriptions = self.descriptions();
-        let info_reply = self.reply(quote! {
+        let info_reply = without_fds(quote! {
             #krate::service::MethodReply::Single(::core::option::Option::Some(
                 #reply_params::#varlink(#krate::varlink_service::Reply::Info(__info))
             ))
         });
-        let description_reply = self.reply(quote! {
+        let description_reply = without_fds(quote! {
             #krate::service::MethodReply::Single(::core::option::Option::Some(
                 #reply_params::#varlink(
                     #krate::varlink_service::Reply::InterfaceDescription(__description)
@@ -579,21 +568,9 @@ impl<'a> Codegen<'a> {
         let reply_error = &self.reply_error;
         let varlink = varlink_variant();
 
-        self.reply(quote! {
+        without_fds(quote! {
             #krate::service::MethodReply::Error(#reply_error::#varlink(#error))
         })
-    }
-
-    /// The result of `Service::handle` that replies with `reply` and no file descriptors.
-    #[cfg(feature = "std")]
-    fn reply(&self, reply: TokenStream) -> TokenStream {
-        quote! { (#reply, ::std::vec::Vec::new()) }
-    }
-
-    /// The result of `Service::handle` that replies with `reply`.
-    #[cfg(not(feature = "std"))]
-    fn reply(&self, reply: TokenStream) -> TokenStream {
-        reply
     }
 
     /// The variants for the fields: each holds `assoc`, an associated type of the interface of its
@@ -618,36 +595,15 @@ impl<'a> Codegen<'a> {
 
     /// An enum that is serialized as the value it holds.
     fn serialized_enum(&self, name: &Ident, lt: Option<&str>, variants: &[Variant]) -> TokenStream {
-        let predicates = &self.predicates;
-        let generics = self.generics(lt);
         let definition = self.enum_definition(name, lt, variants);
         let debug = self.debug_impl(name, lt, variants);
-        let arms = variants.iter().map(|(variant, _)| {
-            quote! {
-                Self::#variant(__value) => ::serde::Serialize::serialize(__value, __serializer)
-            }
-        });
 
+        // The bounds of the enum are all that the values need: the socket type isn't serialized.
         quote! {
+            #[derive(::serde::Serialize)]
+            #[serde(untagged, bound(serialize = ""))]
             #definition
             #debug
-
-            impl #generics ::serde::Serialize for #name #generics
-            where
-                #predicates
-            {
-                fn serialize<__S>(
-                    &self,
-                    __serializer: __S,
-                ) -> ::core::result::Result<__S::Ok, __S::Error>
-                where
-                    __S: ::serde::Serializer,
-                {
-                    match self {
-                        #(#arms,)*
-                    }
-                }
-            }
         }
     }
 
@@ -854,19 +810,20 @@ fn field_variant(index: usize) -> Ident {
 }
 
 /// The closure that maps an item of the stream of an interface to that of the service.
-#[cfg(feature = "std")]
 fn map_stream_item(params: TokenStream, error: TokenStream) -> TokenStream {
-    quote! {
-        |(__result, __fds)| {
-            (__result.map(|__reply| __reply.map(#params)).map_err(#error), __fds)
-        }
-    }
+    let item = with_fds(quote! { __result });
+    let mapped = with_fds(quote! {
+        __result.map(|__reply| __reply.map(#params)).map_err(#error)
+    });
+
+    quote! { |#item| #mapped }
 }
 
-/// The closure that maps an item of the stream of an interface to that of the service.
-#[cfg(not(feature = "std"))]
-fn map_stream_item(params: TokenStream, error: TokenStream) -> TokenStream {
-    quote! {
-        |__result| __result.map(|__reply| __reply.map(#params)).map_err(#error)
-    }
+/// The pattern or the expression of `reply` along with `__fds`, its file descriptors, as a
+/// `HandleResult` or a `ReplyStreamItem` holds them. Without std, that is `reply` alone.
+fn with_fds(reply: TokenStream) -> TokenStream {
+    #[cfg(feature = "std")]
+    let reply = quote! { (#reply, __fds) };
+
+    reply
 }

@@ -1,6 +1,6 @@
 [package]
 name = "zlink-tokio"
-version = "0.10.2"
+version = "0.11.0"
 description = "zlink library for the Tokio runtime"
 edition.workspace = true
 rust-version.workspace = true
@@ -20,16 +20,11 @@ tracing = ["zlink-core/tracing", "tokio/tracing"]
 defmt = ["zlink-core/defmt"]
 
 [dependencies]
-zlink-core = { path = "../zlink-core", version = "=0.10.2", default-features = false, features = ["std"] }
+zlink-core = { path = "../zlink-core", version = "=0.11.0", default-features = false, features = ["std"] }
 tokio = { version = "1.44.0", features = ["net", "io-util", "rt"] }
-futures-util = { version = "0.3.31", default-features = false, features = [
-    "async-await",
-    "alloc",
-] }
 tokio-stream = { version = "0.1.17", default-features = false, features = [
     "sync",
 ] }
-pin-project-lite = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1.44.0", features = [
@@ -40,11 +35,6 @@ tokio = { version = "1.44.0", features = [
     "fs",
 ] }
 serde = { version = "1.0.218", default-features = false, features = ["derive"] }
-serde_repr = "0.1.20"
-test-log = { version = "0.2.17", default-features = false, features = [
-    "trace",
-    "color",
-] }
 tempfile = "3.14"
 
 [package.metadata.docs.rs]

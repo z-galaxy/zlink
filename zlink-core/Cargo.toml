@@ -1,6 +1,6 @@
 [package]
 name = "zlink-core"
-version = "0.10.2"
+version = "0.11.0"
 description = "The core crate of the zlink project"
 edition.workspace = true
 rust-version.workspace = true
@@ -11,29 +11,30 @@ authors.workspace = true
 [features]
 default = ["std", "server", "proxy", "tracing"]
 std = ["dep:libc", "dep:zocket", "zlink-macros/std"]
-# The server reads the parameters of the method calls that don't fit their methods as raw JSON, to
-# tell which parameter doesn't.
-server = ["serde_json/raw_value"]
+server = []
 proxy = ["zlink-macros/proxy"]
-# The `Service` derive macro reads the parameters of some method calls as raw JSON.
-service = ["server", "zlink-macros/service", "introspection", "serde_json/raw_value"]
+service = ["server", "zlink-macros/service", "introspection"]
 # IDL and introspection support
 idl = ["dep:zlink-idl"]
 idl-parse = ["idl", "zlink-idl/parse", "zlink-macros/idl-parse"]
 introspection = ["idl", "zlink-macros/introspection"]
 # The hand-over of a connection to another process, through zoter, on Linux: elsewhere, it builds
-# nothing. Its record is JSON, which it writes through serde_json's `std` feature, and which keeps
-# what the service of the connection saved as raw JSON.
-handover = ["std", "dep:zoter", "dep:base64", "serde_json/std", "serde_json/raw_value"]
+# nothing. Its record is JSON, which it writes through serde_json's `std` feature.
+handover = ["std", "dep:zoter", "dep:base64", "serde_json/std"]
 
 [dependencies]
 serde = { version = "1.0.218", default-features = false, features = ["derive", "alloc"] }
-zlink-macros = { path = "../zlink-macros", version = "=0.10.2" }
-zlink-names = { path = "../zlink-names", version = "=0.10.0", features = ["serde"] }
-zlink-idl = { path = "../zlink-idl", version = "=0.10.0", optional = true }
-serde_json = { version = "1.0.139", default-features = false, features = ["alloc"] }
+zlink-macros = { path = "../zlink-macros", version = "=0.11.0" }
+zlink-names = { path = "../zlink-names", version = "=0.11.0", features = ["serde"] }
+zlink-idl = { path = "../zlink-idl", version = "=0.11.0", optional = true }
+serde_json = { version = "1.0.139", default-features = false, features = [
+    "alloc",
+    # For the values whose type isn't known yet as they are read, such as the parameters of a call
+    # that come before its method.
+    "raw_value",
+] }
 itoa = { version = "1.0", default-features = false }
-ryu = { version = "1.0", default-features = false }
+zmij = { version = "1.0", default-features = false }
 zcheapstr = { version = "1.4.0", default-features = false, features = ["serde"] }
 futures-util = { version = "0.3.31", default-features = false, features = [
     "async-await",
@@ -79,11 +80,6 @@ doc-comment = "0.3.3"
 serde = { version = "1.0.218", default-features = false, features = ["alloc"] }
 serde_json = { version = "1.0.139" }
 serde-prefix-all = "0.1.0"
-test-log = { version = "0.2.17", default-features = false, features = [
-    "trace",
-    "color",
-    "unstable",
-] }
 tokio = { version = "1.44.0", features = [
     "macros",
     "rt",

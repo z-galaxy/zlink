@@ -1,7 +1,7 @@
 //! File descriptors passed over Unix sockets, for the tests of zlink and of its runtime crates.
 
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
@@ -33,6 +33,17 @@ pub fn peer_closed(mut kept: &UnixStream) -> bool {
         Ok(_) => panic!("the peer of a socket that nothing writes to wrote to it"),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
         Err(e) => panic!("failed to read from a socket: {e}"),
+    }
+}
+
+/// Check that `ours` and `theirs`, the two ends of a connected pair, are both open both ways.
+pub fn check_open(ours: UnixStream, theirs: UnixStream) {
+    ours.set_nonblocking(false).unwrap();
+    for (mut from, mut to) in [(&ours, &theirs), (&theirs, &ours)] {
+        from.write_all(b"ping").unwrap();
+        let mut buf = [0; 4];
+        to.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
     }
 }
 

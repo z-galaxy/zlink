@@ -560,12 +560,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
-name = "diff"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
-
-[[package]]
 name = "dirs"
 version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1204,16 +1198,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
-name = "pretty_assertions"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
-dependencies = [
- "diff",
- "yansi",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1315,12 +1299,6 @@ name = "rustversion"
 version = "1.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
-
-[[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "same-file"
@@ -1990,12 +1968,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea2f10b9bb0928dfb1b42b65e1f9e36f7f54dbdf08457afefb38afcdec4fa2bb"
 
 [[package]]
-name = "yansi"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
-
-[[package]]
 name = "yoke"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2104,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "zlink"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "clap",
  "colored",
@@ -2130,20 +2102,17 @@ dependencies = [
 
 [[package]]
 name = "zlink-codegen"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "clap",
  "doc-comment",
  "heck",
- "pretty_assertions",
- "tempfile",
- "tokio",
  "zlink",
 ]
 
 [[package]]
 name = "zlink-core"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "base64",
  "bytes",
@@ -2156,12 +2125,10 @@ dependencies = [
  "itoa",
  "libc",
  "pin-project-lite",
- "ryu",
  "serde",
  "serde-prefix-all",
  "serde_json",
  "tempfile",
- "test-log",
  "time",
  "tokio",
  "tracing",
@@ -2171,13 +2138,14 @@ dependencies = [
  "zlink-idl",
  "zlink-macros",
  "zlink-names",
+ "zmij",
  "zocket 0.2.1 (git+https://github.com/z-galaxy/zocket?rev=f2995cc6c49b933ec2e4656cbb7cd0b80c83212f)",
  "zoter",
 ]
 
 [[package]]
 name = "zlink-idl"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "winnow",
  "zlink-names",
@@ -2185,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-macros"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "futures-util",
  "proc-macro2",
@@ -2203,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "zlink-names"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2213,30 +2181,23 @@ dependencies = [
 
 [[package]]
 name = "zlink-smol"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "async-broadcast",
  "async-io",
  "futures-util",
- "pin-project-lite",
  "serde",
- "serde_repr",
  "smol",
  "tempfile",
- "test-log",
  "zlink-core",
 ]
 
 [[package]]
 name = "zlink-tokio"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
- "futures-util",
- "pin-project-lite",
  "serde",
- "serde_repr",
  "tempfile",
- "test-log",
  "tokio",
  "tokio-stream",
  "zlink-core",
@@ -2244,11 +2205,9 @@ dependencies = [
 
 [[package]]
 name = "zlink-zruntime"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
- "futures-core",
  "futures-util",
- "pin-project-lite",
  "serde",
  "tempfile",
  "zlink-core",

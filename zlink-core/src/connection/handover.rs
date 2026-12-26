@@ -489,11 +489,11 @@ where
 
 /// Bytes of a record, which needn't be text, as a JSON string of their base64.
 mod in_base64 {
-    use alloc::{borrow::Cow, vec::Vec};
-    use core::fmt;
+    use alloc::borrow::Cow;
 
     use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
-    use serde::{Deserializer, Serializer, de};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use zcheapstr::CheapStr;
 
     pub(super) fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -506,25 +506,12 @@ mod in_base64 {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_str(Decoder).map(Cow::Owned)
-    }
+        let base64 = CheapStr::deserialize(deserializer)?;
 
-    /// What decodes the bytes out of their base64.
-    struct Decoder;
-
-    impl de::Visitor<'_> for Decoder {
-        type Value = Vec<u8>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a string of base64")
-        }
-
-        fn visit_str<E>(self, base64: &str) -> Result<Vec<u8>, E>
-        where
-            E: de::Error,
-        {
-            STANDARD.decode(base64).map_err(E::custom)
-        }
+        STANDARD
+            .decode(&*base64)
+            .map(Cow::Owned)
+            .map_err(D::Error::custom)
     }
 }
 

@@ -1,4 +1,4 @@
-use core::{cell::Cell, fmt, marker::PhantomData, mem};
+use core::{fmt, marker::PhantomData, mem};
 
 use serde::{
     Deserialize, Deserializer,
@@ -39,24 +39,18 @@ where
             where
                 A: MapAccess<'de>,
             {
-                // 1) Prepare interior-mutable storage for optionals
-                let oneway_cell = Cell::new(None);
-                let more_cell = Cell::new(None);
-                let upgrade_cell = Cell::new(None);
-                let method_cell = Cell::new(false);
-
-                // 2) Streaming adapter capturing booleans by Cell refs
-                struct FilterMap<'a, MAcc> {
+                // 1) Streaming adapter capturing booleans
+                struct FilterMap<MAcc> {
                     inner: MAcc,
-                    oneway: &'a Cell<Option<bool>>,
-                    more: &'a Cell<Option<bool>>,
-                    upgrade: &'a Cell<Option<bool>>,
+                    oneway: Option<bool>,
+                    more: Option<bool>,
+                    upgrade: Option<bool>,
                     // Whether the call has a `method`.
-                    method: &'a Cell<bool>,
+                    method: bool,
                     // Whether the value to read next is that of `method`.
                     method_next: bool,
                 }
-                impl<'de, 'a, MAcc> MapAccess<'de> for FilterMap<'a, MAcc>
+                impl<'de, MAcc> MapAccess<'de> for FilterMap<MAcc>
                 where
                     MAcc: MapAccess<'de>,
                 {
@@ -72,9 +66,9 @@ where
                                     self.method_next = name == "method";
                                     return seed.deserialize(name.into_deserializer()).map(Some);
                                 }
-                                Member::Oneway => self.oneway,
-                                Member::More => self.more,
-                                Member::Upgrade => self.upgrade,
+                                Member::Oneway => &mut self.oneway,
+                                Member::More => &mut self.more,
+                                Member::Upgrade => &mut self.upgrade,
                                 // The method type can borrow the name of an extension, unless it
                                 // has escapes.
                                 Member::Extension(name) => {
@@ -83,7 +77,7 @@ where
                             };
                             // The flags are nullable, and a `null` one is the same as an absent
                             // one.
-                            flag.set(self.inner.next_value()?);
+                            *flag = self.inner.next_value()?;
                         }
                         Ok(None)
                     }
@@ -95,7 +89,7 @@ where
                         if !mem::take(&mut self.method_next) {
                             return self.inner.next_value_seed(seed);
                         }
-                        self.method.set(true);
+                        self.method = true;
                         // This fails on a value that isn't a string, even where the method type
                         // takes any value, as the specification has servers close the connection
                         // on a call without a method name.
@@ -105,29 +99,28 @@ where
                     }
                 }
 
-                // 3) Deserialize method: M using our FilterMap
-                let filter = FilterMap {
+                // 2) Deserialize method: M using our FilterMap
+                let mut filter = FilterMap {
                     inner: map,
-                    oneway: &oneway_cell,
-                    more: &more_cell,
-                    upgrade: &upgrade_cell,
-                    method: &method_cell,
+                    oneway: None,
+                    more: None,
+                    upgrade: None,
+                    method: false,
                     method_next: false,
                 };
-                let method = M::deserialize(MapAccessDeserializer::new(filter))
-                    .map_err(de::Error::custom)?;
+                let method = M::deserialize(MapAccessDeserializer::new(&mut filter))?;
                 // Whatever the method type makes of the call, the specification has every call name
                 // its method.
-                if !method_cell.get() {
+                if !filter.method {
                     return Err(de::Error::missing_field("method"));
                 }
 
-                // 4) Extract boolean fields from Cells
+                // 3) Extract boolean fields from our FilterMap
                 let call = Call {
                     method,
-                    oneway: oneway_cell.get().unwrap_or_default(),
-                    more: more_cell.get().unwrap_or_default(),
-                    upgrade: upgrade_cell.get().unwrap_or_default(),
+                    oneway: filter.oneway.unwrap_or_default(),
+                    more: filter.more.unwrap_or_default(),
+                    upgrade: filter.upgrade.unwrap_or_default(),
                     #[cfg(feature = "std")]
                     return_fds: false,
                 };

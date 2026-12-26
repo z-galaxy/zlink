@@ -53,5 +53,7 @@ pub use comment::Comment;
 mod interface;
 pub use interface::Interface;
 
+mod display;
+
 #[cfg(feature = "parse")]
 pub mod parse;

@@ -7,7 +7,7 @@ use winnow::{
     ModalResult, Parser,
     ascii::{multispace0, multispace1},
     combinator::{alt, delimited, opt, preceded, repeat, separated},
-    error::{ErrMode, InputError, ParserError},
+    error::{ErrMode, InputError},
     token::{literal, take_while},
 };
 use zlink_names::parse::{field_name, interface_name, type_name};
@@ -17,7 +17,7 @@ pub use error::Error;
 
 use super::{
     Comment, CustomEnum, CustomObject, CustomType, EnumVariant, Field, Interface, List, Method,
-    Parameter, Type, TypeRef,
+    Type, TypeRef,
 };
 
 use alloc::{string::ToString, vec::Vec};
@@ -45,12 +45,6 @@ fn whitespace_only<'a>(input: &mut &'a [u8]) -> ModalResult<(), InputError<&'a [
     multispace0.void().parse_next(input)
 }
 
-/// Convert bytes to str with input lifetime.
-fn bytes_to_str(bytes: &[u8]) -> &str {
-    // SAFETY: We only accept ASCII characters in our parsers
-    core::str::from_utf8(bytes).unwrap()
-}
-
 /// Parse a primitive type.
 fn primitive_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
     alt((
@@ -66,74 +60,39 @@ fn primitive_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<
 
 /// Parse a field in a struct or parameter list.
 fn field<'a>(input: &mut &'a [u8]) -> ModalResult<Field<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
-
-    let name = field_name(input)?;
-    ws(input)?;
-    literal(":").parse_next(input)?;
-    ws(input)?;
-    let ty = varlink_type(input)?;
-
-    // The name is a `FieldName` already, so there is no conversion that can fail.
-    let Ok(field) = Field::new_owned(name, ty, comments);
-
-    Ok(field)
-}
-
-/// Separator between fields/variants of a comma-separated list.
-///
-/// `ws` before the comma consumes any whitespace and trailing comments
-/// that follow the previous item (e.g. `x: bool # trailing`). After the
-/// comma, `whitespace_only` consumes only whitespace, leaving any comments
-/// in the input for the next item's `parse_preceding_comments` to attach.
-fn field_separator<'a>(input: &mut &'a [u8]) -> ModalResult<(), InputError<&'a [u8]>> {
-    (ws, literal(","), whitespace_only).void().parse_next(input)
-}
-
-/// Parse an inline struct type: (field1: type1, field2: type2).
-fn struct_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    delimited(
-        // Leading whitespace is consumed here so empty/whitespace-only structs
-        // parse without being mistaken for a field.
-        (literal("("), whitespace_only),
-        separated(0.., field, field_separator),
-        // `ws` (not `whitespace_only`) so a final comment before `)` (e.g.
-        // `(# comment\n)`) is consumed.
-        (ws, literal(")")),
+    (
+        parse_preceding_comments,
+        field_name,
+        preceded((ws, literal(":"), ws), varlink_type),
     )
-    .map(|fields: Vec<Field<'a>>| Type::Object(List::from(fields)))
-    .parse_next(input)
+        .map(|(comments, name, ty)| {
+            // The name is a `FieldName` already, so there is no conversion that can fail.
+            let Ok(field) = Field::new_owned(name, ty, comments);
+
+            field
+        })
+        .parse_next(input)
 }
 
 /// Parse an enum variant: any preceding comments followed by the variant name.
 fn enum_variant<'a>(input: &mut &'a [u8]) -> ModalResult<EnumVariant<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
-    let name = field_name(input)?;
-    let Ok(variant) = EnumVariant::new_owned(name, comments);
+    (parse_preceding_comments, field_name)
+        .map(|(comments, name)| {
+            let Ok(variant) = EnumVariant::new_owned(name, comments);
 
-    Ok(variant)
-}
-
-/// Parse an inline enum type: (variant1, variant2, variant3).
-fn enum_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    delimited(
-        (literal("("), whitespace_only),
-        separated(0.., enum_variant, field_separator),
-        (ws, literal(")")),
-    )
-    .map(|variants: Vec<EnumVariant<'a>>| Type::Enum(List::from(variants)))
-    .parse_next(input)
+            variant
+        })
+        .parse_next(input)
 }
 
 /// Parse an inline type (struct or enum).
-///
-/// `struct_type` is tried first: it accepts `()` (and any whitespace- or
-/// comment-only body) as an empty struct, per the Varlink grammar
-/// (`struct = "(" struct_fields ")" | "(" ")"` — an empty enum cannot be
-/// instantiated). Content with `:` matches `struct_type`; bare-name
-/// content falls through to `enum_type` via `alt`'s backtracking.
 fn inline_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    alt((struct_type, enum_type)).parse_next(input)
+    members
+        .map(|members| match members {
+            Members::Fields(fields) => Type::Object(List::from(fields)),
+            Members::Variants(variants) => Type::Enum(List::from(variants)),
+        })
+        .parse_next(input)
 }
 
 /// Parse an element type (primitive, custom, or inline).
@@ -145,9 +104,9 @@ fn element_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'
 
 /// Parse an optional type: ?type.
 fn optional_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    literal("?").parse_next(input)?;
-    let inner = non_optional_type(input)?;
-    Ok(Type::Optional(TypeRef::new_owned(inner)))
+    preceded(literal("?"), non_optional_type)
+        .map(|inner| Type::Optional(TypeRef::new_owned(inner)))
+        .parse_next(input)
 }
 
 /// Parse any type except optional (to avoid recursion).
@@ -157,141 +116,66 @@ fn non_optional_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputErr
 
 /// Parse an array type: []type.
 fn array_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    literal("[]").parse_next(input)?;
-    let inner = varlink_type(input)?;
-    Ok(Type::Array(TypeRef::new_owned(inner)))
+    preceded(literal("[]"), varlink_type)
+        .map(|inner| Type::Array(TypeRef::new_owned(inner)))
+        .parse_next(input)
 }
 
 /// Parse a map type: [string]type.
 fn map_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    literal("[string]").parse_next(input)?;
-    let inner = varlink_type(input)?;
-    Ok(Type::Map(TypeRef::new_owned(inner)))
+    preceded(literal("[string]"), varlink_type)
+        .map(|inner| Type::Map(TypeRef::new_owned(inner)))
+        .parse_next(input)
 }
 
 /// Parse any Varlink type.
 fn varlink_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    alt((optional_type, array_type, map_type, element_type)).parse_next(input)
-}
-
-/// Parse a parameter list: (param1: type1, param2: type2).
-fn parameter_list<'a>(
-    input: &mut &'a [u8],
-) -> ModalResult<Vec<Parameter<'a>>, InputError<&'a [u8]>> {
-    delimited(
-        (literal("("), whitespace_only),
-        separated(0.., field, field_separator),
-        (ws, literal(")")),
-    )
-    .parse_next(input)
+    alt((optional_type, non_optional_type)).parse_next(input)
 }
 
 /// Parse a method definition: method Name(inputs) -> (outputs).
 fn method_def<'a>(input: &mut &'a [u8]) -> ModalResult<Method<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
+    (
+        definition("method", type_name),
+        preceded(ws, list(field)),
+        preceded((ws, literal("->"), ws), list(field)),
+    )
+        .map(|((comments, name), input_params, output_params)| {
+            // The name is a `TypeName` already, so there is no conversion that can fail.
+            let Ok(method) = Method::new_owned(name, input_params, output_params, comments);
 
-    literal("method").parse_next(input)?;
-    take_while(1.., |c: u8| c.is_ascii_whitespace()).parse_next(input)?;
-    let name = type_name(input)?;
-    ws(input)?;
-    let input_params = parameter_list(input)?;
-    ws(input)?;
-    literal("->").parse_next(input)?;
-    ws(input)?;
-    let output_params = parameter_list(input)?;
-
-    // The name is a `TypeName` already, so there is no conversion that can fail.
-    let Ok(method) = Method::new_owned(name, input_params, output_params, comments);
-
-    Ok(method)
+            method
+        })
+        .parse_next(input)
 }
 
 /// Parse an error definition: error Name (fields).
 fn error_def<'a>(input: &mut &'a [u8]) -> ModalResult<super::Error<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
+    (definition("error", type_name), preceded(ws, list(field)))
+        .map(|((comments, name), params)| {
+            let Ok(error) = super::Error::new_owned(name, params, comments);
 
-    literal("error").parse_next(input)?;
-    take_while(1.., |c: u8| c.is_ascii_whitespace()).parse_next(input)?;
-    let name = type_name(input)?;
-    ws(input)?;
-    let params = parameter_list(input)?;
-
-    let Ok(error) = super::Error::new_owned(name, params, comments);
-
-    Ok(error)
-}
-
-/// A typed field or an untyped enum variant. Custom types may be either a
-/// struct (all items typed) or an enum (all items untyped); used inside
-/// `type_def` to parse both forms uniformly and decide afterwards.
-enum FieldOrVariant<'a> {
-    Field(Field<'a>),
-    Variant(EnumVariant<'a>),
-}
-
-/// Parse a single member of a `type Name (...)` body — either `name: type`
-/// (a struct field) or `name` (an enum variant).
-fn field_or_variant<'a>(
-    input: &mut &'a [u8],
-) -> ModalResult<FieldOrVariant<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
-    let name = field_name(input)?;
-    let ty = opt(preceded((ws, literal(":"), ws), varlink_type)).parse_next(input)?;
-    Ok(match ty {
-        Some(ty) => {
-            let Ok(field) = Field::new_owned(name, ty, comments);
-
-            FieldOrVariant::Field(field)
-        }
-        None => {
-            let Ok(variant) = EnumVariant::new_owned(name, comments);
-
-            FieldOrVariant::Variant(variant)
-        }
-    })
+            error
+        })
+        .parse_next(input)
 }
 
 /// Parse a type definition: type Name <definition>.
 fn type_def<'a>(input: &mut &'a [u8]) -> ModalResult<CustomType<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
+    (definition("type", type_name), preceded(ws, members))
+        .map(|((comments, name), members)| match members {
+            Members::Fields(fields) => {
+                let Ok(custom_object) = CustomObject::new_owned(name, fields, comments);
 
-    literal("type").parse_next(input)?;
-    take_while(1.., |c: u8| c.is_ascii_whitespace()).parse_next(input)?;
-    let name = type_name(input)?;
-    ws(input)?;
+                CustomType::from(custom_object)
+            }
+            Members::Variants(variants) => {
+                let Ok(custom_enum) = CustomEnum::new_owned(name, variants, comments);
 
-    let items: Vec<FieldOrVariant<'a>> = delimited(
-        (literal("("), whitespace_only),
-        separated(0.., field_or_variant, field_separator),
-        (ws, literal(")")),
-    )
-    .parse_next(input)?;
-
-    let mut fields = Vec::new();
-    let mut variants = Vec::new();
-    for item in items {
-        match item {
-            FieldOrVariant::Field(f) => fields.push(f),
-            FieldOrVariant::Variant(v) => variants.push(v),
-        }
-    }
-
-    // A custom type cannot mix typed fields and untyped variants.
-    if !fields.is_empty() && !variants.is_empty() {
-        return Err(ErrMode::Backtrack(ParserError::from_input(input)));
-    }
-
-    // An empty body is a struct per the Varlink grammar; otherwise, untyped
-    // members make an enum and typed members make a struct.
-    if !variants.is_empty() {
-        let Ok(custom_enum) = CustomEnum::new_owned(name, variants, comments);
-
-        Ok(CustomType::from(custom_enum))
-    } else {
-        let Ok(custom_object) = CustomObject::new_owned(name, fields, comments);
-
-        Ok(CustomType::from(custom_object))
-    }
+                CustomType::from(custom_enum)
+            }
+        })
+        .parse_next(input)
 }
 
 /// Parse zero or more comments that precede a definition. Whitespace before,
@@ -317,7 +201,10 @@ fn comment_def<'a>(input: &mut &'a [u8]) -> ModalResult<Comment<'a>, InputError<
         ),
         take_while(0.., |c: u8| c != b'\n'),
     )
-    .map(|content| Comment::new(bytes_to_str(content)))
+    .map(|content| {
+        // The input is that of a string, and only cut at ASCII characters.
+        Comment::new(core::str::from_utf8(content).unwrap())
+    })
     .parse_next(input)
 }
 
@@ -331,40 +218,89 @@ enum InterfaceMember<'a> {
 
 /// Parse an interface definition.
 fn interface_def<'a>(input: &mut &'a [u8]) -> ModalResult<Interface<'a>, InputError<&'a [u8]>> {
-    let comments = parse_preceding_comments(input)?;
+    let member = alt((
+        type_def.map(InterfaceMember::Custom),
+        method_def.map(InterfaceMember::Method),
+        error_def.map(InterfaceMember::Error),
+    ));
 
-    literal("interface").parse_next(input)?;
-    take_while(1.., |c: u8| c.is_ascii_whitespace()).parse_next(input)?;
-    let name = interface_name(input)?;
-
-    let members: Vec<InterfaceMember<'a>> = repeat(
-        0..,
-        preceded(
-            whitespace_only,
-            alt((
-                type_def.map(InterfaceMember::Custom),
-                method_def.map(InterfaceMember::Method),
-                error_def.map(InterfaceMember::Error),
-            )),
-        ),
+    (
+        definition("interface", interface_name),
+        repeat(0.., preceded(whitespace_only, member)),
     )
-    .parse_next(input)?;
+        .map(|((comments, name), members): (_, Vec<_>)| {
+            let mut methods = Vec::new();
+            let mut custom_types = Vec::new();
+            let mut errors = Vec::new();
+            for m in members {
+                match m {
+                    InterfaceMember::Custom(c) => custom_types.push(c),
+                    InterfaceMember::Method(m) => methods.push(m),
+                    InterfaceMember::Error(e) => errors.push(e),
+                }
+            }
 
-    let mut methods = Vec::new();
-    let mut custom_types = Vec::new();
-    let mut errors = Vec::new();
-    for m in members {
-        match m {
-            InterfaceMember::Custom(c) => custom_types.push(c),
-            InterfaceMember::Method(m) => methods.push(m),
-            InterfaceMember::Error(e) => errors.push(e),
-        }
-    }
+            // The name is an `InterfaceName` already, so there is no conversion that can fail.
+            let Ok(interface) = Interface::new_owned(name, methods, custom_types, errors, comments);
 
-    // The name is an `InterfaceName` already, so there is no conversion that can fail.
-    let Ok(interface) = Interface::new_owned(name, methods, custom_types, errors, comments);
+            interface
+        })
+        .parse_next(input)
+}
 
-    Ok(interface)
+/// Parse the start of a definition: any preceding comments, its keyword and its name.
+fn definition<'a, P, N>(
+    keyword: &'static str,
+    name: P,
+) -> impl Parser<&'a [u8], (Vec<Comment<'a>>, N), ErrMode<InputError<&'a [u8]>>>
+where
+    P: Parser<&'a [u8], N, ErrMode<InputError<&'a [u8]>>>,
+{
+    let keyword = (
+        literal(keyword),
+        take_while(1.., |c: u8| c.is_ascii_whitespace()),
+    );
+
+    (parse_preceding_comments, preceded(keyword, name))
+}
+
+/// What a struct or an enum consists of.
+enum Members<'a> {
+    Fields(Vec<Field<'a>>),
+    Variants(Vec<EnumVariant<'a>>),
+}
+
+/// Parse the members of a struct, `(field1: type1, field2: type2)`, or those of an enum,
+/// `(variant1, variant2, variant3)`.
+///
+/// The ones of a struct are tried first: `()` (and any whitespace- or comment-only body) is an
+/// empty struct, per the Varlink grammar (`struct = "(" struct_fields ")" | "(" ")"` — an empty
+/// enum cannot be instantiated). Bare names fall through to an enum via `alt`'s backtracking.
+fn members<'a>(input: &mut &'a [u8]) -> ModalResult<Members<'a>, InputError<&'a [u8]>> {
+    alt((
+        list(field).map(Members::Fields),
+        list(enum_variant).map(Members::Variants),
+    ))
+    .parse_next(input)
+}
+
+/// Parse a list in parentheses, whose items are separated by commas.
+fn list<'a, P, T>(item: P) -> impl Parser<&'a [u8], Vec<T>, ErrMode<InputError<&'a [u8]>>>
+where
+    P: Parser<&'a [u8], T, ErrMode<InputError<&'a [u8]>>>,
+{
+    delimited(
+        // Leading whitespace is consumed here so that a list with nothing else in it isn't
+        // mistaken for one with an item.
+        (literal("("), whitespace_only),
+        // `ws` before the comma consumes any whitespace and trailing comments that follow the
+        // previous item (e.g. `x: bool # trailing`). After the comma, `whitespace_only` leaves any
+        // comments in the input for the next item's `parse_preceding_comments` to attach.
+        separated(0.., item, (ws, literal(","), whitespace_only)),
+        // `ws` (not `whitespace_only`) so a final comment before `)` (e.g. `(# comment\n)`) is
+        // consumed.
+        (ws, literal(")")),
+    )
 }
 
 /// Parse an interface from a string.
@@ -391,7 +327,7 @@ fn parse_from_str<'a, T>(
             } else {
                 Err(Error::TrailingInput(
                     core::str::from_utf8(input_mut)
-                        .map_or("<invalid UTF-8>", |s| s)
+                        .unwrap_or("<invalid UTF-8>")
                         .to_string(),
                 ))
             }

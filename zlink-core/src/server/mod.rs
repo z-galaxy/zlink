@@ -1,9 +1,9 @@
 #[cfg(all(feature = "handover", target_os = "linux"))]
 mod handover;
+mod in_turn;
 pub(crate) mod listener;
 mod multi;
 mod replies;
-mod select_all;
 pub mod service;
 
 #[cfg(feature = "service")]
@@ -15,15 +15,18 @@ mod upgrade;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
+    fmt::Debug,
     future::{Future, poll_fn},
     pin::{Pin, pin},
-    task::Poll,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll},
 };
 use futures_util::{FutureExt, StreamExt};
+use in_turn::poll_in_turn;
 pub use multi::{MakeService, MultiServer, MultiStopped, Unsaved};
 use replies::{Replies, Unfinished};
-use select_all::SelectAll;
-use service::{MethodReply, TakeOver, Upgraded};
+use serde::Serialize;
+use service::{MethodReply, ReplyStreamItem, TakeOver, Upgraded};
 
 use crate::{Connection, Reply, call::Incoming, connection::Socket, varlink_service};
 
@@ -39,7 +42,7 @@ pub struct Server<Listener, Service>
 where
     Listener: listener::Listener,
 {
-    listener: Option<Listener>,
+    listener: Listener,
     service: Service,
     /// The connections to serve along with those that the listener accepts.
     connections: Vec<Connection<Listener::Socket>>,
@@ -56,7 +59,7 @@ where
     /// descriptors only if the service receives them (see `Service::RECEIVES_FDS`, `std` only).
     pub fn new(listener: Listener, service: Service) -> Self {
         Self {
-            listener: Some(listener),
+            listener,
             service,
             connections: Vec::new(),
         }
@@ -139,17 +142,50 @@ where
     /// # Caveats
     ///
     /// As for [`Server::run`], the returned future can't be treated as `Send`.
-    pub async fn run_until<Stop>(mut self, stop: Stop) -> crate::Result<Stopped<Listener, Service>>
+    pub async fn run_until<Stop>(self, stop: Stop) -> crate::Result<Stopped<Listener, Service>>
+    where
+        Stop: Future<Output = ()>,
+    {
+        let Self {
+            mut listener,
+            mut service,
+            connections,
+        } = self;
+        Service::set_up_listener(&listener);
+        let connections = Self::serve(&mut listener, &mut service, connections, stop).await?;
+
+        Ok(Stopped {
+            listener,
+            service,
+            connections,
+        })
+    }
+
+    /// Serve `connections`, along with those that `listener` accepts, with `service` until `stop`
+    /// completes or the listener and all of the connections are closed, and give back the
+    /// connections that are between two method calls by then.
+    async fn serve<Stop>(
+        listener: &mut Listener,
+        service: &mut Service,
+        connections: Vec<Connection<Listener::Socket>>,
+        stop: Stop,
+    ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
         Stop: Future<Output = ()>,
     {
         let stop = pin!(stop);
         let mut stop = stop.fuse();
         let mut stopped = false;
-        let mut listener = self.listener.take().unwrap();
-        Service::set_up_listener(&listener);
-        let mut connections = Vec::with_capacity(self.connections.len());
-        for mut conn in core::mem::take(&mut self.connections) {
+        // Whether the reads below are to give their connections back. They borrow it, so a `Cell`
+        // would rule out that the future of the server is `Send`, which only a bug of the compiler
+        // does as it is (see `Server::run`).
+        let give_back = AtomicBool::new(false);
+        // The futures that read the next method call on each connection, and hold it meanwhile.
+        // Like the one that accepts the next connection, they're kept while the server handles the
+        // calls on other connections, as a new one starts with a system call on the sockets of some
+        // runtimes.
+        let mut reads = Vec::with_capacity(connections.len());
+        for mut conn in connections {
             Service::take_in(&mut conn);
             // Once stopped, the server returns the remaining connections as they are.
             if !stopped {
@@ -162,203 +198,118 @@ where
                     None => stopped = true,
                 }
             }
-            connections.push(conn);
+            reads.push(Box::pin(read_call(Box::new(conn), &give_back)));
         }
-        let mut reply_streams = Vec::<ReplyStream<Service::ReplyStream, Listener::Socket>>::new();
-        let mut reply_stream_futures = Vec::new();
-        // Vec for futures from `Connection::receive_incoming`. Reused across iterations to avoid
-        // per-iteration allocations.
-        let mut read_futures = Vec::new();
-        // The futures serving the upgraded connections, along with the IDs of the connections.
-        let mut upgrades = Vec::new();
-        let mut last_reply_stream_winner = None;
-        let mut last_method_call_winner = None;
+        let mut accepting = pin!(accept(listener).fuse());
         let mut listener_closed = false;
+        let mut reply_streams = Vec::<ReplyStream<Service::ReplyStream, Listener::Socket>>::new();
+        // The futures serving the upgraded connections.
+        let mut upgrades = Vec::new();
+        // The read and the reply stream to poll first, so that they take turns.
+        let mut next_read = 0;
+        let mut next_reply_stream = 0;
 
         while !stopped {
             if listener_closed
-                && connections.is_empty()
+                && reads.is_empty()
                 && reply_streams.is_empty()
                 && upgrades.is_empty()
             {
                 break;
             }
 
-            // We re-populate the `reply_stream_futures` in each iteration so we must clear it
-            // first.
-            reply_stream_futures.clear();
-            {
-                // SAFETY: Rust has no way to know that we don't re-use the mutable references in
-                // each iteration (since we clear the `reply_stream_futures` vector), and that the
-                // futures holding them are dropped before `reply_streams` changes, so we need to go
-                // through a pointer to work around this.
-                let reply_streams: &mut Vec<ReplyStream<Service::ReplyStream, Listener::Socket>> =
-                    unsafe { &mut *(&mut reply_streams as *mut Vec<_>) };
-                reply_stream_futures.extend(reply_streams.iter_mut().map(|s| s.stream.next()));
-            }
-            let start_index = last_reply_stream_winner.map(|idx| idx + 1);
-            let mut reply_stream_select_all = SelectAll::new(start_index);
-            for future in reply_stream_futures.iter_mut() {
-                reply_stream_select_all.push(future);
-            }
+            let reading =
+                poll_fn(|cx| poll_in_turn(&mut reads, next_read, |read| read.as_mut().poll(cx)));
+            let replying = poll_fn(|cx| {
+                poll_in_turn(&mut reply_streams, next_reply_stream, |replies| {
+                    replies.stream.poll_next_unpin(cx)
+                })
+            });
 
-            // Prepare futures for reading method calls from connections.
-            read_futures.clear();
-            {
-                // SAFETY: Same as above - mutable references are not reused across iterations, and
-                // the futures holding them are dropped before `connections` changes.
-                let connections: &mut Vec<Connection<Listener::Socket>> =
-                    unsafe { &mut *(&mut connections as *mut Vec<_>) };
-                read_futures.extend(connections.iter_mut().map(|c| c.receive_incoming()));
-            }
-            let mut read_select_all = SelectAll::new(last_method_call_winner.map(|idx| idx + 1));
-            for future in &mut read_futures {
-                // SAFETY: Futures in `read_futures` are dropped in place via `clear()`, before the
-                // connections change or at the start of the next iteration, never moved while
-                // pinned.
-                unsafe {
-                    read_select_all.push_unchecked(future);
-                }
-            }
-
-            // Prepare the futures serving the upgraded connections. They only complete once, after
-            // which they're removed, so there's no need to take turns to be polled first.
-            let mut upgrade_select_all = SelectAll::new(None);
-            for (_, future) in &mut upgrades {
-                upgrade_select_all.push(future);
-            }
-
-            // The branches that change `connections` or `reply_streams` first drop the futures that
-            // borrow them, as a push can move them all and a removal moves the last one, and the
-            // futures of some sockets, such as zruntime's, use what they borrow when they're
-            // dropped.
             futures_util::select_biased! {
                 // 0. Stop, which comes first so that nothing more is taken once it's time to.
                 () = stop => stopped = true,
                 // 1. Accept a new connection.
-                conn = listener.accept().fuse() => {
-                    read_futures.clear();
+                (listener, conn) = accepting => {
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            connections.push(conn);
+                            reads.push(Box::pin(read_call(Box::new(conn), &give_back)));
                         }
                         None => listener_closed = true,
                     }
-                },
+                    accepting.set(accept(listener).fuse());
+                }
                 // 2. Serve the upgraded connections. They come before the method calls so that
                 // they're polled even if there's always a method call to handle.
-                (idx, ()) = upgrade_select_all.fuse() => {
-                    let (id, _) = upgrades.swap_remove(idx);
-                    trace!("Done serving upgraded client {}", id);
-                },
-                // 3. Read method calls from the existing connections and handle them.
-                (idx, result) = read_select_all.fuse() => {
-                        read_futures.clear();
-                        reply_stream_futures.clear();
-                        #[cfg(feature = "std")]
-                        let (call, fds) = match result {
-                            Ok((call, fds)) => (Ok(call), fds),
-                            Err(e) => (Err(e), alloc::vec![]),
-                        };
-                        #[cfg(not(feature = "std"))]
-                        let call = result;
-                        last_method_call_winner = Some(idx);
-
-                        let next = match call {
-                            Ok(call) => {
-                                let conn = &mut connections[idx];
-                                #[cfg(feature = "std")]
-                                let handling = handle_call(&mut self.service, call, conn, fds);
-                                #[cfg(not(feature = "std"))]
-                                let handling = handle_call(&mut self.service, call, conn);
-                                match while_serving_upgrades(handling, &mut upgrades).await {
-                                    Ok(next) => {
-                                        // Write the reply, unless the server stops first, so that
-                                        // a client that doesn't read it can't block the shutdown.
-                                        let writing = unless_stopped(conn.flush(), &mut stop);
-                                        match while_serving_upgrades(writing, &mut upgrades).await {
-                                            Some(Ok(())) => Some(next),
-                                            Some(Err(e)) => {
-                                                warn!(
-                                                    "Error writing to client {}: {:?}",
-                                                    conn.id(),
-                                                    e
-                                                );
-                                                None
-                                            }
-                                            None => {
-                                                stopped = true;
-                                                Some(next)
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        warn!("Error writing to connection: {:?}", e);
-                                        None
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                debug!("Error reading from socket: {:?}", e);
-                                None
-                            }
-                        };
-
-                        match next {
-                            Some(NextStep::Receive) => (),
-                            Some(NextStep::Stream(stream)) => {
-                                let conn = connections.swap_remove(idx);
-                                reply_streams.push(ReplyStream::new(stream, conn));
-                            }
-                            // The socket is handed over only once the reply that confirms the
-                            // upgrade was written in full.
-                            Some(NextStep::Upgrade(state)) if !stopped => {
-                                let conn = connections.swap_remove(idx);
-                                let id = conn.id();
-                                trace!("Client {} upgraded, handing over its socket", id);
-                                let socket = Upgraded::new(conn);
-                                upgrades.push((id, Box::pin(state.take_over(socket))));
-                            }
-                            Some(NextStep::Upgrade(_)) => {
-                                let conn = connections.swap_remove(idx);
-                                debug!(
-                                    "Stopped before confirming the upgrade of client {}, closing \
-                                     it",
-                                    conn.id()
-                                );
-                            }
-                            Some(NextStep::Close) | None => {
-                                connections.swap_remove(idx);
-                            }
+                () = poll_fn(|cx| poll_upgrades(&mut upgrades, cx)).fuse() => (),
+                // 3. Handle the method calls read from the connections.
+                (idx, (mut conn, read)) = reading.fuse() => {
+                    next_read = idx + 1;
+                    let mut next = match read {
+                        Ok(()) => {
+                            let handling = handle_next(&mut conn, service);
+                            while_serving_upgrades(handling, &mut upgrades).await
                         }
+                        Err(e) => {
+                            debug!("Error reading from client {}: {:?}", conn.id(), e);
+                            None
+                        }
+                    };
+                    if next.is_some() {
+                        // Write the reply, unless the server stops first, so that a client that
+                        // doesn't read it can't block the shutdown.
+                        let writing = unless_stopped(conn.flush(), &mut stop);
+                        match while_serving_upgrades(writing, &mut upgrades).await {
+                            Some(Ok(())) => (),
+                            Some(Err(e)) => {
+                                warn!("Error writing to client {}: {:?}", conn.id(), e);
+                                next = None;
+                            }
+                            None => stopped = true,
+                        }
+                    }
+
+                    match next {
+                        Some(NextStep::Receive) => {
+                            reads[idx].set(read_call(conn, &give_back));
+                            continue;
+                        }
+                        Some(NextStep::Stream(stream)) => {
+                            reply_streams.push(ReplyStream::new(stream, conn));
+                        }
+                        // The socket is handed over only once the reply that confirms the upgrade
+                        // was written in full.
+                        Some(NextStep::Upgrade(state)) if !stopped => {
+                            let id = conn.id();
+                            trace!("Client {} upgraded, handing over its socket", id);
+                            let serving = state.take_over(Upgraded::new(*conn));
+                            upgrades.push(Box::pin(async move {
+                                serving.await;
+                                trace!("Done serving upgraded client {}", id);
+                            }));
+                        }
+                        Some(NextStep::Upgrade(_)) => debug!(
+                            "Stopped before confirming the upgrade of client {}, closing it",
+                            conn.id()
+                        ),
+                        Some(NextStep::Close) | None => (),
+                    }
+                    // The server reads no more calls from the connection, for now or for good.
+                    let _read = reads.swap_remove(idx);
                 }
                 // 4. Read replies from the reply streams and send them off.
-                reply = reply_stream_select_all.fuse() => {
-                    read_futures.clear();
-                    reply_stream_futures.clear();
-                    let (idx, item) = reply;
-                    last_reply_stream_winner = Some(idx);
-                    let id = reply_streams[idx].conn.id();
+                (idx, item) = replying.fuse() => {
+                    next_reply_stream = idx + 1;
+                    let conn = &mut reply_streams[idx].conn;
+                    let id = conn.id();
 
                     match item {
                         Some(Ok(item)) => {
-                            #[cfg(feature = "std")]
-                            let (item, fds) = item;
-                            let conn = &mut reply_streams[idx].conn;
-                            #[cfg(feature = "std")]
                             let sending = async {
-                                match item {
-                                    Ok(reply) => conn.send_reply(&reply, fds).await,
-                                    Err(error) => conn.send_error(&error, fds).await,
-                                }
-                            };
-                            #[cfg(not(feature = "std"))]
-                            let sending = async {
-                                match item {
-                                    Ok(reply) => conn.send_reply(&reply).await,
-                                    Err(error) => conn.send_error(&error).await,
-                                }
+                                enqueue_item(conn, item)?;
+
+                                conn.flush().await
                             };
                             // Write the reply, unless the server stops first, which closes the
                             // connection anyway.
@@ -381,30 +332,29 @@ where
                         }
                         None => {
                             trace!("Stream closed for client {}", id);
-                            let stream = reply_streams.swap_remove(idx);
-                            connections.push(stream.conn);
+                            let ReplyStream { conn, .. } = reply_streams.swap_remove(idx);
+                            reads.push(Box::pin(read_call(conn, &give_back)));
                         }
                     }
                 }
             }
         }
-        // The futures borrow the connections and the reply streams.
-        read_futures.clear();
-        reply_stream_futures.clear();
         if stopped {
             debug!(
                 "Stopping the server, giving back {} connections and closing {} that stream \
                  replies or were upgraded",
-                connections.len(),
+                reads.len(),
                 reply_streams.len() + upgrades.len(),
             );
         }
+        give_back.store(true, Ordering::Relaxed);
+        let mut connections = Vec::with_capacity(reads.len());
+        for read in reads {
+            let (conn, _) = read.await;
+            connections.push(*conn);
+        }
 
-        Ok(Stopped {
-            listener,
-            service: self.service,
-            connections,
-        })
+        Ok(connections)
     }
 }
 
@@ -483,10 +433,91 @@ where
 {
 }
 
+/// Accept the next connection from `listener`, which comes back along with it.
+async fn accept<Listener>(
+    listener: &mut Listener,
+) -> (
+    &mut Listener,
+    crate::Result<Option<Connection<Listener::Socket>>>,
+)
+where
+    Listener: listener::Listener,
+{
+    let conn = listener.accept().await;
+
+    (listener, conn)
+}
+
+/// Read the next method call on `conn` into its buffer, and give `conn` back along with whether
+/// that failed.
+///
+/// Once `give_back` is set, the future gives `conn` back as soon as it's polled, whether there is a
+/// call or not. The connection is in a box, as it moves into such a future and back out of it for
+/// each call.
+async fn read_call<Sock>(
+    mut conn: Box<Connection<Sock>>,
+    give_back: &AtomicBool,
+) -> (Box<Connection<Sock>>, crate::Result<()>)
+where
+    Sock: Socket,
+{
+    let read = {
+        let mut reading = pin!(conn.read_mut().fill());
+
+        poll_fn(|cx| {
+            if give_back.load(Ordering::Relaxed) {
+                return Poll::Ready(Ok(()));
+            }
+
+            reading.as_mut().poll(cx)
+        })
+        .await
+    };
+
+    (conn, read)
+}
+
+/// Handle the method call that `conn` has read with `service`, enqueuing its reply, if any, for the
+/// server to write.
+///
+/// The output is `None` if that fails, which this logs: the server then has nothing to write, and
+/// closes the connection.
+async fn handle_next<Sock, Service>(
+    conn: &mut Connection<Sock>,
+    service: &mut Service,
+) -> Option<NextStep<Service::ReplyStream, Service::Upgrade>>
+where
+    Sock: Socket,
+    Service: service::Service<Sock>,
+{
+    let id = conn.id();
+    let conn_ptr: *mut Connection<Sock> = conn;
+    // SAFETY: The call borrows only the read buffer of `conn`, but its lifetime is that of a borrow
+    // of all of `conn`, so it borrows through a pointer for `conn` to stay usable while the call
+    // lives. The call points into the heap allocation of the buffer, which a borrow of `conn`
+    // doesn't cover, and nothing writes to that allocation while the call lives: `handle_call`
+    // reads nothing into the buffer (see its documentation).
+    let handled = match unsafe { &mut *conn_ptr }.receive_incoming().await {
+        #[cfg(feature = "std")]
+        Ok((call, fds)) => handle_call(service, call, conn, fds).await,
+        #[cfg(not(feature = "std"))]
+        Ok(call) => handle_call(service, call, conn).await,
+        Err(e) => {
+            debug!("Error reading from client {}: {:?}", id, e);
+
+            return None;
+        }
+    };
+
+    handled
+        .inspect_err(|e| warn!("Error writing to client {}: {:?}", id, e))
+        .ok()
+}
+
 /// Handle `call`, which came over `conn`, with `service`, enqueuing its reply, if any, for the
 /// server to write.
 ///
-/// `call` may borrow the read buffer of `conn`, which the callers reach through a pointer, so this
+/// `call` may borrow the read buffer of `conn`, which the caller reaches through a pointer, so this
 /// must not read into the buffer, nor receive on `conn`, while `call` lives: it gives the service
 /// only `conn.peer_info()`, which reads nothing into it, and only enqueues the reply on `conn`.
 async fn handle_call<Sock, Service>(
@@ -507,10 +538,11 @@ where
             let error = varlink_service::Error::InvalidParameter {
                 parameter: parameter.into(),
             };
-            #[cfg(feature = "std")]
-            conn.enqueue(&error, alloc::vec![])?;
-            #[cfg(not(feature = "std"))]
-            conn.enqueue(&error)?;
+            conn.enqueue(
+                &error,
+                #[cfg(feature = "std")]
+                alloc::vec![],
+            )?;
 
             return Ok(NextStep::Receive);
         }
@@ -526,10 +558,11 @@ where
         MethodReply::Single(params) => (params, None),
         MethodReply::Upgrade(params, state) => (params, Some(state)),
         MethodReply::Error(err) => {
-            #[cfg(feature = "std")]
-            conn.enqueue(&err, reply_fds)?;
-            #[cfg(not(feature = "std"))]
-            conn.enqueue(&err)?;
+            conn.enqueue(
+                &err,
+                #[cfg(feature = "std")]
+                reply_fds,
+            )?;
 
             return Ok(NextStep::Receive);
         }
@@ -551,10 +584,11 @@ where
 
     // Only the replies to calls that set `more` can say whether more follow.
     let reply = Reply::new(params);
-    #[cfg(feature = "std")]
-    conn.enqueue(&reply, reply_fds)?;
-    #[cfg(not(feature = "std"))]
-    conn.enqueue(&reply)?;
+    conn.enqueue(
+        &reply,
+        #[cfg(feature = "std")]
+        reply_fds,
+    )?;
 
     // A successful reply confirms an upgrade, whether or not it comes with the state to take
     // the connection over with.
@@ -581,6 +615,33 @@ where
     Ok(next)
 }
 
+/// Enqueue `item`, which a stream of replies gave, on `conn`, for the server to write.
+fn enqueue_item<Sock, Params, Error>(
+    conn: &mut Connection<Sock>,
+    item: ReplyStreamItem<Params, Error>,
+) -> crate::Result<()>
+where
+    Sock: Socket,
+    Params: Serialize + Debug,
+    Error: Serialize + Debug,
+{
+    #[cfg(feature = "std")]
+    let (item, fds) = item;
+
+    match item {
+        Ok(reply) => conn.enqueue(
+            &reply,
+            #[cfg(feature = "std")]
+            fds,
+        ),
+        Err(error) => conn.enqueue(
+            &error,
+            #[cfg(feature = "std")]
+            fds,
+        ),
+    }
+}
+
 /// Drive `future` to completion while serving the upgraded connections.
 ///
 /// The server serves all its connections from a single task, so it would otherwise stop serving
@@ -588,7 +649,7 @@ where
 /// turn, e.g. a method call waiting for a transfer over an upgraded connection to complete.
 async fn while_serving_upgrades<Fut, Upgrade>(
     future: Fut,
-    upgrades: &mut Vec<(usize, Pin<Box<Upgrade>>)>,
+    upgrades: &mut Vec<Pin<Box<Upgrade>>>,
 ) -> Fut::Output
 where
     Fut: Future,
@@ -601,19 +662,27 @@ where
             return Poll::Ready(output);
         }
 
-        let mut idx = 0;
-        while idx < upgrades.len() {
-            if upgrades[idx].1.as_mut().poll(cx).is_pending() {
-                idx += 1;
-                continue;
-            }
-            let (id, _) = upgrades.swap_remove(idx);
-            trace!("Done serving upgraded client {}", id);
-        }
+        let _ = poll_upgrades(upgrades, cx);
 
         Poll::Pending
     })
     .await
+}
+
+/// Poll all the futures that serve the upgraded connections, and drop those that are done.
+///
+/// The output is [`Poll::Ready`] if any of them was.
+fn poll_upgrades<Upgrade>(upgrades: &mut Vec<Pin<Box<Upgrade>>>, cx: &mut Context<'_>) -> Poll<()>
+where
+    Upgrade: Future<Output = ()>,
+{
+    let num_upgrades = upgrades.len();
+    upgrades.retain_mut(|upgrade| upgrade.as_mut().poll(cx).is_pending());
+    if upgrades.len() == num_upgrades {
+        return Poll::Pending;
+    }
+
+    Poll::Ready(())
 }
 
 /// The output of `future`, unless `stop` completes first.
@@ -640,14 +709,14 @@ where
 #[derive(Debug)]
 struct ReplyStream<St, Sock: Socket> {
     stream: Replies<St>,
-    conn: Connection<Sock>,
+    conn: Box<Connection<Sock>>,
 }
 
 impl<St, Sock> ReplyStream<St, Sock>
 where
     Sock: Socket,
 {
-    fn new(stream: Replies<St>, conn: Connection<Sock>) -> Self {
+    fn new(stream: Replies<St>, conn: Box<Connection<Sock>>) -> Self {
         Self { stream, conn }
     }
 }
@@ -681,7 +750,7 @@ mod tests {
     use crate::{
         Call, ReadyListener, Service,
         connection::{PeerInfo, socket::ReadHalf},
-        service::{HandleResult, Infallible, ReplyStreamItem},
+        service::{HandleResult, Infallible},
         test_utils::mock_socket::MockSocket,
     };
 
@@ -876,26 +945,29 @@ mod tests {
         panic!("the server stopped serving the upgraded connection");
     }
 
-    // The reads in progress on the connections borrow them, and those of some sockets, such as
-    // zruntime's, use what they borrow when they're dropped. So the server drops them before it
-    // changes its connections, which a connection that it accepts can move. The `miri_core` CI job
-    // runs this under Miri, which catches a read of a connection that moved.
-    #[test]
-    fn reads_in_progress_are_dropped_before_the_connections_move() {
-        let ready = Rc::new(Cell::new(4));
-        let server = Server::new(Gated(ready.clone()), Silent);
-        let mut run = pin!(server.run());
-        let mut cx = Context::from_waker(Waker::noop());
+    // Each read starts with a system call on the sockets of some runtimes, so the server keeps
+    // those that wait for a call while it accepts other connections and handles the calls on them.
+    #[tokio::test]
+    async fn waiting_connections_are_read_from_once() {
+        let call: &[u8] = b"{\"method\":\"org.example.Count\"}\0";
+        let sockets = [&[][..], &[call; 3], &[]].map(|calls| {
+            MockSocket::with_reads(
+                calls,
+                #[cfg(feature = "std")]
+                Vec::new(),
+            )
+            .staying_open()
+        });
+        let calls = Rc::new(Calls::stopping_after(3));
+        let server = Server::new(Sockets(Some(sockets.into())), Stopping(calls.clone()));
+        let stopped = server.run_until(calls.stop.raised()).await.unwrap();
 
-        // The server accepts four connections and waits for calls on them, then a fifth one, which
-        // the server's list of connections has to grow for.
-        for accepted in [4, 5] {
-            for _ in 0..10 {
-                assert!(run.as_mut().poll(&mut cx).is_pending());
-            }
-            assert_eq!(ready.get(), 0, "{accepted} connections");
-            ready.set(1);
-        }
+        let num_reads: Vec<_> = stopped
+            .connections
+            .iter()
+            .map(|conn| conn.read().read_half().num_reads())
+            .collect();
+        assert_eq!(num_reads, [1, 3, 1]);
     }
 
     // A reply can borrow its call, which borrows the read buffer of the connection, so the server
@@ -1547,107 +1619,6 @@ mod tests {
             return reply;
         }
     }
-
-    // Hands out a connection, which never sends anything, each time it's polled while `ready` is
-    // above zero, and waits otherwise.
-    #[derive(Debug)]
-    struct Gated(Rc<Cell<usize>>);
-
-    impl listener::Listener for Gated {
-        type Socket = Idle;
-
-        async fn accept(&mut self) -> crate::Result<Option<Connection<Idle>>> {
-            poll_fn(|_| match self.0.get() {
-                0 => Poll::Pending,
-                ready => {
-                    self.0.set(ready - 1);
-
-                    Poll::Ready(())
-                }
-            })
-            .await;
-
-            Ok(Some(Connection::new(Idle(Canary::default()))))
-        }
-    }
-
-    // A service for connections that never send a call.
-    struct Silent;
-
-    impl Service<Idle> for Silent {
-        type MethodCall<'de> = Method;
-        type ReplyParams<'ser>
-            = ()
-        where
-            Self: 'ser;
-        type ReplyStreamParams = ();
-        type ReplyStreamError = Infallible;
-        type ReplyStream = futures_util::stream::Empty<ReplyStreamItem<(), Infallible>>;
-        type ReplyError<'ser>
-            = varlink_service::Error<'ser>
-        where
-            Self: 'ser;
-        type Upgrade = ();
-
-        async fn handle<'ser>(
-            &'ser mut self,
-            _method: &'ser Call<Self::MethodCall<'_>>,
-            _peer_info: PeerInfo<'_, Idle>,
-            #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-        ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, ()> {
-            unreachable!("no connection sends a call");
-        }
-    }
-
-    // A socket that never sends anything, whose reads look at the socket when they're dropped, as
-    // those of zruntime's sockets do.
-    #[derive(Debug)]
-    struct Idle(Canary);
-
-    impl Socket for Idle {
-        type ReadHalf = Idle;
-        type WriteHalf = crate::test_utils::mock_socket::MockWriteHalf;
-
-        fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
-            (self, Self::WriteHalf::new())
-        }
-
-        fn join(read: Self::ReadHalf, _write: Self::WriteHalf) -> crate::Result<Self> {
-            Ok(read)
-        }
-    }
-
-    impl ReadHalf for Idle {
-        async fn read(
-            &mut self,
-            _buf: &mut [u8],
-        ) -> crate::Result<crate::connection::socket::ReadResult> {
-            let _looking = Looking(&self.0);
-
-            core::future::pending().await
-        }
-    }
-
-    // Looks at the canary of its socket as it's dropped.
-    struct Looking<'a>(&'a Canary);
-
-    impl Drop for Looking<'_> {
-        fn drop(&mut self) {
-            assert_eq!(self.0.0, CANARY);
-        }
-    }
-
-    // A value that a read looks at as it's dropped, which it finds intact while the socket is.
-    #[derive(Debug)]
-    struct Canary(u64);
-
-    impl Default for Canary {
-        fn default() -> Self {
-            Self(CANARY)
-        }
-    }
-
-    const CANARY: u64 = 0x5afe_5afe_5afe_5afe;
 
     // Hands out its sockets, one connection after the other, and then reports its closure.
     #[derive(Debug)]

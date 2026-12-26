@@ -404,6 +404,8 @@ async fn receive_reply_with_large_payload() {
     let result = conn.receive_reply::<TestReply, TestReply>().await;
     // Should succeed and return the large payload.
     assert!(result.is_ok());
+    // The first read has room for 256 bytes, and each one after it doubles the buffer.
+    assert_eq!(conn.read_half().num_reads(), 14);
 }
 
 #[tokio::test]
@@ -1007,6 +1009,102 @@ async fn receive_reply_known_errors() {
         error.inner(),
         crate::varlink_service::Error::MethodNotFound { .. }
     ));
+}
+
+/// An error of the `org.varlink.service` interface is told by its name, wherever the name is in the
+/// reply and however it's written.
+#[tokio::test]
+async fn receive_reply_varlink_service_error_in_any_form() {
+    for reply in [
+        r#"{"parameters":{"method":"Foo"},"error":"org.varlink.service.MethodNotFound"}"#,
+        r#"{"error":"org.varlink.service.\u004dethodNotFound","parameters":{"method":"Foo"}}"#,
+        r#"{"com.example.a":1,"error":"org.varlink.service.MethodNotFound","parameters":{"method":"F\u006fo"}}"#,
+    ] {
+        let socket = MockSocket::with_responses(&[reply]);
+        let (read, _write) = socket.split();
+        let mut conn = ReadConnection::new(read, 0);
+
+        // The parameters don't fit the type of those of a successful reply.
+        let result = conn.receive_reply::<TestReply, TestError>().await;
+        let Err(crate::Error::VarlinkService(error)) = result else {
+            panic!("Expected Error::VarlinkService, got {result:?}");
+        };
+        assert_eq!(
+            error.inner(),
+            &crate::varlink_service::Error::MethodNotFound {
+                method: "Foo".into()
+            }
+        );
+    }
+}
+
+/// An error that has the name of one of the `org.varlink.service` interface, but parameters that
+/// don't fit it, is one of the given error type if it fits that, and unknown otherwise.
+#[tokio::test]
+async fn receive_reply_misfit_varlink_service_error() {
+    #[derive(Debug, PartialEq, ReplyError)]
+    #[zlink(interface = "org.varlink.service", crate = "crate")]
+    enum Misfit {
+        MethodNotFound { method: u32 },
+    }
+
+    let reply = r#"{"error":"org.varlink.service.MethodNotFound","parameters":{"method":1}}"#;
+    let socket = MockSocket::with_responses(&[reply, reply]);
+    let (read, _write) = socket.split();
+    let mut conn = ReadConnection::new(read, 0);
+
+    let result = conn.receive_reply::<(), Misfit>().await.unwrap();
+    #[cfg(feature = "std")]
+    let (reply, _fds) = result;
+    #[cfg(not(feature = "std"))]
+    let reply = result;
+    assert_eq!(reply.unwrap_err(), Misfit::MethodNotFound { method: 1 });
+
+    let result = conn.receive_reply::<(), TestError>().await;
+    let Err(crate::Error::UnknownErrorReply(name)) = result else {
+        panic!("Expected Error::UnknownErrorReply, got {result:?}");
+    };
+    assert_eq!(name, "org.varlink.service.MethodNotFound");
+}
+
+/// The parameters of an error are deserialized as those of a successful reply are, so they can be
+/// of any type that can be deserialized from JSON, wherever the error's name is in the reply.
+#[tokio::test]
+async fn receive_reply_error_with_parameters_of_any_type() {
+    use alloc::collections::BTreeMap;
+
+    #[derive(Debug, PartialEq, ReplyError)]
+    #[zlink(interface = "org.example", crate = "crate")]
+    enum Error<'a> {
+        Quota {
+            used: u128,
+            by_uid: BTreeMap<u32, u64>,
+            path: &'a str,
+        },
+    }
+
+    for reply in [
+        r#"{"error":"org.example.Quota","parameters":{"used":18446744073709551616,"by_uid":{"1000":1},"path":"/a"}}"#,
+        r#"{"parameters":{"used":18446744073709551616,"by_uid":{"1000":1},"path":"/a"},"com.example.b":1,"error":"org.example.Quota"}"#,
+    ] {
+        let socket = MockSocket::with_responses(&[reply]);
+        let (read, _write) = socket.split();
+        let mut conn = ReadConnection::new(read, 0);
+
+        let result = conn.receive_reply::<(), Error<'_>>().await.unwrap();
+        #[cfg(feature = "std")]
+        let (reply, _fds) = result;
+        #[cfg(not(feature = "std"))]
+        let reply = result;
+        assert_eq!(
+            reply.unwrap_err(),
+            Error::Quota {
+                used: 1 << 64,
+                by_uid: [(1000, 1)].into(),
+                path: "/a",
+            }
+        );
+    }
 }
 
 #[tokio::test]

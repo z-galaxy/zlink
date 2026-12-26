@@ -4,7 +4,7 @@ use core::fmt;
 
 use zlink_names::FieldName;
 
-use super::{Comment, List};
+use super::{Comment, List, display::Comments};
 
 /// A single variant in an enum type definition.
 #[derive(Debug, Clone, Eq)]
@@ -64,12 +64,9 @@ impl<'a> EnumVariant<'a> {
 
 impl<'a> fmt::Display for EnumVariant<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Comments first, each on its own line
-        for comment in self.comments.iter() {
-            writeln!(f, "{comment}")?;
-        }
-        // Then the variant name
-        write!(f, "{}", self.name)
+        Comments(&self.comments).fmt(f)?;
+
+        self.name.fmt(f)
     }
 }
 

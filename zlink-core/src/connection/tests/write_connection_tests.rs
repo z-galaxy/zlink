@@ -7,7 +7,7 @@ use core::{
 };
 
 use crate::{
-    connection::{BUFFER_SIZE, write_connection::WriteConnection},
+    connection::{BUFFER_SIZE, MAX_BUFFER_SIZE, write_connection::WriteConnection},
     test_utils::mock_socket::{MockWriteHalf, TestWriteHalf},
 };
 
@@ -29,13 +29,11 @@ async fn write() {
     write_conn.write(&item, vec![]).await.unwrap();
     #[cfg(not(feature = "std"))]
     write_conn.write(&item).await.unwrap();
-    // Doubled from `BUFFER_SIZE` until the message fits.
-    assert_eq!(write_conn.buffer.len(), BUFFER_SIZE * 4);
-    assert_eq!(write_conn.pos, 0); // Reset after flush.
+    assert!(write_conn.buffer.is_empty()); // Reset after flush.
 }
 
 #[tokio::test]
-async fn enqueue_large_item_serializes_few_times() {
+async fn enqueue_serializes_large_item_once() {
     use core::cell::Cell;
     use serde::{Serialize, Serializer};
 
@@ -56,7 +54,7 @@ async fn enqueue_large_item_serializes_few_times() {
     }
 
     let count = Cell::new(0);
-    // About 1 MiB of JSON: 4096 times the initial buffer.
+    // About 1 MiB of JSON: 4096 times the initial capacity of the buffer.
     let item = Counted {
         item: vec![0u8; 512 * 1024],
         count: &count,
@@ -67,9 +65,9 @@ async fn enqueue_large_item_serializes_few_times() {
     #[cfg(not(feature = "std"))]
     write_conn.enqueue(&item).unwrap();
 
-    // The JSON is a byte over 1 MiB, which is 256 B doubled 12 times, so it fits after 13
-    // doublings: 14 attempts, not the 4097 of growing by 256 B.
-    assert!(count.get() <= 14, "serialized {} times", count.get());
+    assert_eq!(count.get(), 1);
+    // Every `0u8` with the `,` after it, or the `]`, then the `[` and the null terminator.
+    assert_eq!(write_conn.buffer.len(), 1024 * 1024 + 2);
 }
 
 #[tokio::test]
@@ -87,10 +85,10 @@ async fn enqueue_and_flush() {
         write_conn.enqueue(&42u32).unwrap();
         write_conn.enqueue(&3u32).unwrap();
     }
-    assert_eq!(write_conn.pos, 5); // "42\03\0"
+    assert_eq!(write_conn.buffer.len(), 5); // "42\03\0"
 
     write_conn.flush().await.unwrap();
-    assert_eq!(write_conn.pos, 0); // Reset after flush.
+    assert!(write_conn.buffer.is_empty()); // Reset after flush.
 }
 
 #[tokio::test]
@@ -101,37 +99,37 @@ async fn enqueue_null_terminators() {
     #[cfg(feature = "std")]
     {
         write_conn.enqueue(&1u32, vec![]).unwrap();
-        assert_eq!(write_conn.buffer[write_conn.pos - 1], b'\0');
+        assert_eq!(write_conn.buffer.last(), Some(&b'\0'));
 
         write_conn.enqueue(&2u32, vec![]).unwrap();
-        assert_eq!(write_conn.buffer[write_conn.pos - 1], b'\0');
+        assert_eq!(write_conn.buffer.last(), Some(&b'\0'));
     }
     #[cfg(not(feature = "std"))]
     {
         write_conn.enqueue(&1u32).unwrap();
-        assert_eq!(write_conn.buffer[write_conn.pos - 1], b'\0');
+        assert_eq!(write_conn.buffer.last(), Some(&b'\0'));
 
         write_conn.enqueue(&2u32).unwrap();
-        assert_eq!(write_conn.buffer[write_conn.pos - 1], b'\0');
+        assert_eq!(write_conn.buffer.last(), Some(&b'\0'));
     }
 
     write_conn.flush().await.unwrap();
 }
 
 #[tokio::test]
-async fn enqueue_buffer_extension() {
-    // Test buffer extension when enqueuing large items.
-    let mut write_conn = WriteConnection::new(TestWriteHalf::new(0), 1);
-    let initial_len = write_conn.buffer.len();
+async fn enqueue_up_to_the_maximum_size() {
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 1);
+    write_conn.buffer = vec![0; MAX_BUFFER_SIZE - 3];
 
-    // Fill up the buffer.
-    let large_item: Vec<u8> = vec![0u8; BUFFER_SIZE];
-    #[cfg(feature = "std")]
-    write_conn.enqueue(&large_item, vec![]).unwrap();
-    #[cfg(not(feature = "std"))]
-    write_conn.enqueue(&large_item).unwrap();
-
-    assert!(write_conn.buffer.len() > initial_len);
+    // "42\0" fits, and nothing after it does.
+    enqueue(&mut write_conn, &42u32).unwrap();
+    assert_eq!(write_conn.buffer.len(), MAX_BUFFER_SIZE);
+    let result = enqueue(&mut write_conn, &"");
+    assert!(
+        matches!(result, Err(crate::Error::BufferOverflow)),
+        "{result:?}"
+    );
+    assert_eq!(write_conn.buffer.len(), MAX_BUFFER_SIZE);
 }
 
 #[tokio::test]
@@ -141,7 +139,7 @@ async fn flush_empty_buffer() {
 
     // Should not call write since buffer is empty.
     write_conn.flush().await.unwrap();
-    assert_eq!(write_conn.pos, 0);
+    assert!(write_conn.buffer.is_empty());
 }
 
 #[tokio::test]
@@ -154,11 +152,11 @@ async fn multiple_flushes() {
     #[cfg(not(feature = "std"))]
     write_conn.enqueue(&1u32).unwrap();
     write_conn.flush().await.unwrap();
-    assert_eq!(write_conn.pos, 0);
+    assert!(write_conn.buffer.is_empty());
 
     // Second flush should be a no-op.
     write_conn.flush().await.unwrap();
-    assert_eq!(write_conn.pos, 0);
+    assert!(write_conn.buffer.is_empty());
 }
 
 #[tokio::test]
@@ -177,10 +175,10 @@ async fn enqueue_after_flush() {
     write_conn.enqueue(&2u32, vec![]).unwrap();
     #[cfg(not(feature = "std"))]
     write_conn.enqueue(&2u32).unwrap();
-    assert_eq!(write_conn.pos, 2); // "2\0"
+    assert_eq!(write_conn.buffer.len(), 2); // "2\0"
 
     write_conn.flush().await.unwrap();
-    assert_eq!(write_conn.pos, 0);
+    assert!(write_conn.buffer.is_empty());
 }
 
 #[tokio::test]
@@ -189,6 +187,7 @@ async fn call_pipelining() {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
+    #[serde(tag = "method")]
     struct TestMethod {
         name: &'static str,
         value: u32,
@@ -224,10 +223,10 @@ async fn call_pipelining() {
     #[cfg(not(feature = "std"))]
     write_conn.enqueue_call(&call3).unwrap();
 
-    assert!(write_conn.pos > 0);
+    assert!(!write_conn.buffer.is_empty());
 
     // Verify that all calls are properly queued with null terminators.
-    let buffer = &write_conn.buffer[..write_conn.pos];
+    let buffer = &write_conn.buffer;
     let mut null_positions = [0usize; 3];
     let mut null_count = 0;
 
@@ -256,7 +255,7 @@ async fn call_pipelining() {
     }
 
     // Verify the last null terminator is at the very end.
-    assert_eq!(null_positions[2], write_conn.pos - 1);
+    assert_eq!(null_positions[2], write_conn.buffer.len() - 1);
 }
 
 #[tokio::test]
@@ -265,6 +264,7 @@ async fn pipelining_vs_individual_sends() {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
+    #[serde(tag = "method")]
     struct TestMethod {
         operation: &'static str,
         id: u32,
@@ -346,7 +346,7 @@ async fn flush_writes_what_the_socket_takes_bit_by_bit() {
         write_conn.socket.written_data(),
         [&b"1234\0"[..], b"56\0", b"789\0"].concat()
     );
-    assert_eq!(write_conn.pos, 0);
+    assert!(write_conn.buffer.is_empty());
 }
 
 #[tokio::test]
@@ -478,6 +478,49 @@ fn errors_of_a_value_keep_their_message() {
     assert_eq!(error.to_string(), "the value isn't fit to be sent");
 }
 
+#[tokio::test]
+async fn call_without_a_method_is_refused() {
+    use serde::Serialize;
+    use serde_json::json;
+
+    // Without the `tag` and `content` attributes, the variant is the only member of the object.
+    #[derive(Debug, Serialize)]
+    enum Untagged {
+        #[serde(rename = "org.example.Test")]
+        Test { value: u32 },
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ExtensionFirst {
+        #[serde(rename = "com.example.trace")]
+        trace: u32,
+        method: &'static str,
+    }
+
+    let mut write_conn = WriteConnection::new(MockWriteHalf::new(), 1);
+    for result in [
+        enqueue_call(&mut write_conn, Untagged::Test { value: 42 }),
+        enqueue_call(&mut write_conn, json!({"value": 42})),
+        enqueue_call(&mut write_conn, json!({"parameters": {"value": 42}})),
+        enqueue_call(&mut write_conn, json!({"method": null})),
+        enqueue_call(&mut write_conn, ()),
+    ] {
+        assert!(matches!(result, Err(crate::Error::Json(_))), "{result:?}");
+    }
+
+    // Nothing of these is sent along with the next call, whose method can come after other members.
+    let method = ExtensionFirst {
+        trace: 1,
+        method: "org.example.Test",
+    };
+    enqueue_call(&mut write_conn, method).unwrap();
+    write_conn.flush().await.unwrap();
+    assert_eq!(
+        write_conn.write_half().written_data(),
+        b"{\"com.example.trace\":1,\"method\":\"org.example.Test\"}\0"
+    );
+}
+
 /// A write half that holds on to what is written to it until it's flushed, as a TLS stream does.
 #[derive(Debug, Default)]
 struct BufferingWriteHalf {
@@ -516,4 +559,18 @@ where
     return write_conn.enqueue(value, vec![]);
     #[cfg(not(feature = "std"))]
     return write_conn.enqueue(value);
+}
+
+fn enqueue_call<Method>(
+    write_conn: &mut WriteConnection<MockWriteHalf>,
+    method: Method,
+) -> crate::Result<()>
+where
+    Method: serde::Serialize + core::fmt::Debug,
+{
+    write_conn.enqueue_call(
+        &crate::Call::new(method),
+        #[cfg(feature = "std")]
+        vec![],
+    )
 }

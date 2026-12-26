@@ -1,9 +1,6 @@
 //! Deserialization of the name types.
 
-use alloc::string::String;
-use core::fmt;
-
-use serde::de::{self, Deserializer, Unexpected, Visitor};
+use serde::de::{self, Deserialize, Deserializer, Unexpected};
 use zcheapstr::CheapStr;
 
 /// Deserialize a name from a string, borrowing it from the input where the deserializer allows.
@@ -17,66 +14,12 @@ pub(crate) fn deserialize<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_str(NameVisitor {
-        is_valid,
-        expecting,
-    })
-}
-
-struct NameVisitor {
-    is_valid: fn(&str) -> bool,
-    expecting: &'static str,
-}
-
-impl<'de> Visitor<'de> for NameVisitor {
-    type Value = CheapStr<'de>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.expecting)
+    let name = CheapStr::deserialize(deserializer)?;
+    if !is_valid(&name) {
+        return Err(de::Error::invalid_value(Unexpected::Str(&name), &expecting));
     }
 
-    // The input can be lent out as it is: no copy.
-    fn visit_borrowed_str<E>(self, name: &'de str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        self.check(name)?;
-
-        Ok(CheapStr::from(name))
-    }
-
-    // The input is only lent for the call, e.g. because it had to be unescaped: the name needs
-    // its own copy.
-    fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        self.check(name)?;
-
-        Ok(CheapStr::from(String::from(name)))
-    }
-
-    fn visit_string<E>(self, name: String) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        self.check(&name)?;
-
-        Ok(CheapStr::from(name))
-    }
-}
-
-impl NameVisitor {
-    fn check<E>(&self, name: &str) -> Result<(), E>
-    where
-        E: de::Error,
-    {
-        if (self.is_valid)(name) {
-            return Ok(());
-        }
-
-        Err(E::invalid_value(Unexpected::Str(name), self))
-    }
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -166,7 +109,7 @@ mod tests {
 
         // And what isn't a string is no name either.
         let err = serde_json::from_str::<FieldName<'_>>("42").unwrap_err();
-        assert!(err.to_string().contains("expected a Varlink field name"));
+        assert!(err.to_string().contains("expected a string"));
     }
 
     #[test]

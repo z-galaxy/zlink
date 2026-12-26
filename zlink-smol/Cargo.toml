@@ -1,6 +1,6 @@
 [package]
 name = "zlink-smol"
-version = "0.10.2"
+version = "0.11.0"
 description = "zlink library for the smol runtime"
 edition.workspace = true
 rust-version.workspace = true
@@ -20,24 +20,14 @@ tracing = ["zlink-core/tracing"]
 defmt = ["zlink-core/defmt"]
 
 [dependencies]
-zlink-core = { path = "../zlink-core", version = "=0.10.2", default-features = false, features = ["std"] }
-futures-util = { version = "0.3.31", default-features = false, features = [
-    "async-await",
-    "alloc",
-    "io",
-] }
+zlink-core = { path = "../zlink-core", version = "=0.11.0", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["io"] }
 async-io = "2.3"
 async-broadcast = "0.7"
-pin-project-lite = "0.2"
 
 [dev-dependencies]
 smol = { version = "2.0" }
 serde = { version = "1.0.218", default-features = false, features = ["derive"] }
-serde_repr = "0.1.20"
-test-log = { version = "0.2.17", default-features = false, features = [
-    "trace",
-    "color",
-] }
 tempfile = "3.14"
 
 [package.metadata.docs.rs]

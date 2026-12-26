@@ -262,6 +262,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn output_of_nested_strings() {
+        let groups = [vec!["important", "urgent"], vec![]];
+        let mut conn = connection(&[json!({ "parameters": { "groups": groups } })]);
+
+        let output = conn.get_tag_groups().await.unwrap();
+        assert_eq!(output.groups, groups);
+    }
+
+    #[tokio::test]
     async fn test_error_handling() {
         // Test connection-level errors separately since they each need their own connection.
         // Test connection-level error (invalid JSON response).

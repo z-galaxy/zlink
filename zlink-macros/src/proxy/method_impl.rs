@@ -1,79 +1,18 @@
 use proc_macro2::TokenStream;
-use quote::quote;
-use std::collections::HashSet;
-use syn::{Error, Type, punctuated::Punctuated};
+use quote::{quote, quote_spanned};
+use syn::{Error, Type};
 
 use super::{
-    types::{ArgInfo, MethodAttrs},
-    utils::{
-        collect_used_type_params, parse_return_type, predicate_without_removed_lifetimes,
-        removed_lifetimes, type_contains_lifetime, without_removed_lifetimes,
-    },
+    types::MethodAttrs,
+    utils::{error_span, parse_return_type, type_contains_lifetime},
 };
-use crate::utils::convert_fds;
 
 pub(super) fn generate_method_impl(
     method: &syn::TraitItemFn,
-    arg_infos: &[ArgInfo<'_>],
-    method_path: &str,
-    trait_generics: &syn::Generics,
+    call_args: &TokenStream,
     method_attrs: &MethodAttrs,
     crate_path: &TokenStream,
 ) -> Result<TokenStream, Error> {
-    let has_explicit_lifetimes = method.sig.generics.lifetimes().next().is_some();
-
-    // Whether the regular parameters have lifetimes: the struct that holds them, which the FD
-    // parameter isn't part of, needs those alone.
-    let has_any_lifetime = arg_infos
-        .iter()
-        .any(|info| !info.is_fds && info.has_lifetime);
-
-    // Check for incompatible attributes
-    if method_attrs.is_streaming && method_attrs.is_oneway {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "method cannot be both streaming (`more`) and oneway (`oneway`)",
-        ));
-    }
-    if method_attrs.is_oneway && method_attrs.return_fds {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "method cannot be both oneway (`oneway`) and return file descriptors (`return_fds`)",
-        ));
-    }
-    if method_attrs.is_upgrade && method_attrs.is_streaming {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "method cannot be both upgrade (`upgrade`) and streaming (`more`)",
-        ));
-    }
-    if method_attrs.is_upgrade && method_attrs.is_oneway {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "method cannot be both upgrade (`upgrade`) and oneway (`oneway`)",
-        ));
-    }
-
-    // Validate FD parameters
-    let fds_params: Vec<_> = arg_infos.iter().filter(|info| info.is_fds).collect();
-    if fds_params.len() > 1 {
-        return Err(Error::new_spanned(
-            &method.sig,
-            "method can have at most one parameter marked with #[zlink(fds)]",
-        ));
-    }
-
-    // Validate that FD attributes require the `std` feature
-    #[cfg(not(feature = "std"))]
-    {
-        if !fds_params.is_empty() || method_attrs.return_fds {
-            return Err(Error::new_spanned(
-                &method.sig,
-                "FD-related attributes (`#[zlink(fds)]` and `#[zlink(return_fds)]`) require the `std` feature to be enabled.",
-            ));
-        }
-    }
-
     // Parse return type
     let (reply_type, error_type) = if method_attrs.is_oneway {
         // For oneway methods, we don't parse the return type - just use dummy values
@@ -100,44 +39,6 @@ pub(super) fn generate_method_impl(
         ));
     }
 
-    // Generate the method parameters as an Option
-    #[cfg(feature = "std")]
-    let (params_struct_def, params_init, fds_init) = generate_method_params(
-        arg_infos,
-        &method.sig.generics,
-        trait_generics,
-        has_any_lifetime,
-        has_explicit_lifetimes,
-        crate_path,
-    );
-    #[cfg(not(feature = "std"))]
-    let (params_struct_def, params_init, _fds_init) = generate_method_params(
-        arg_infos,
-        &method.sig.generics,
-        trait_generics,
-        has_any_lifetime,
-        has_explicit_lifetimes,
-        crate_path,
-    );
-
-    // Common method call setup
-    let method_call_setup = quote! {
-        #params_struct_def
-        #params_init
-
-        #[derive(::serde::Serialize, ::core::fmt::Debug)]
-        struct MethodCall<T> {
-            method: &'static str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            parameters: Option<T>,
-        }
-
-        let method_call = MethodCall {
-            method: #method_path,
-            parameters: params,
-        };
-    };
-
     // The parameters of the reply, in an inner `Result` for a method that can fail.
     let method_ok = |params| match error_type {
         Some(_) => quote!(Ok(#params)),
@@ -160,33 +61,24 @@ pub(super) fn generate_method_impl(
 
     // Generate return type and implementation based on method attributes
     let (return_type, implementation) = if method_attrs.is_oneway {
-        generate_oneway_method(
-            method_call_setup,
-            #[cfg(feature = "std")]
-            fds_init,
-            crate_path,
-        )
+        generate_oneway_method(method, call_args, crate_path)
     } else if method_attrs.is_streaming {
         generate_streaming_method(
-            method_call_setup,
+            call_args,
             &reply_type,
             error_type.as_ref(),
             out_params_extract,
             method_attrs.return_fds,
-            #[cfg(feature = "std")]
-            fds_init,
             crate_path,
         )
     } else {
         generate_regular_method(
-            method_call_setup,
+            method,
+            call_args,
             &reply_type,
             error_type.as_ref(),
             out_params_extract,
             method_attrs.return_fds,
-            method_attrs.is_upgrade,
-            #[cfg(feature = "std")]
-            fds_init,
             crate_path,
         )
     };
@@ -210,211 +102,29 @@ pub(super) fn generate_method_impl(
     })
 }
 
-fn generate_method_params(
-    arg_infos: &[ArgInfo<'_>],
-    method_generics: &syn::Generics,
-    trait_generics: &syn::Generics,
-    has_any_lifetime: bool,
-    has_explicit_lifetimes: bool,
-    crate_path: &TokenStream,
-) -> (TokenStream, TokenStream, TokenStream) {
-    // Find FD parameters
-    let fds_params: Vec<_> = arg_infos.iter().filter(|info| info.is_fds).collect();
-
-    // Generate FD initialization
-    let fds_init = if let Some(fd_param) = fds_params.first() {
-        let fd_name = fd_param.name;
-        convert_fds(quote! { #fd_name }, crate_path)
-    } else {
-        quote! { ::std::vec::Vec::new() }
-    };
-
-    // Check if we have any regular (non-FD) parameters
-    let has_regular_params = arg_infos.iter().any(|info| !info.is_fds);
-
-    if has_regular_params {
-        // Collect which type parameters are actually used in regular (non-FD) method arguments
-        let mut used_type_params = HashSet::new();
-        for info in arg_infos.iter().filter(|info| !info.is_fds) {
-            collect_used_type_params(&info.ty_for_params, &mut used_type_params);
-        }
-        // And which lifetimes of the trait and the method they don't use, which the struct can't
-        // have.
-        let removed_lifetimes = removed_lifetimes(
-            trait_generics.params.iter().chain(&method_generics.params),
-            arg_infos,
-        );
-
-        // Include only used trait generics and method generics for Params struct (without bounds)
-        let mut combined_generics: Punctuated<syn::GenericParam, syn::Token![,]> =
-            Punctuated::new();
-
-        // Add trait generics that are actually used (without bounds)
-        for param in &without_removed_lifetimes(&trait_generics.params, &removed_lifetimes) {
-            match param {
-                syn::GenericParam::Type(type_param) => {
-                    if used_type_params.contains(&type_param.ident.to_string()) {
-                        let mut clean_param = type_param.clone();
-                        clean_param.bounds.clear();
-                        combined_generics.push(syn::GenericParam::Type(clean_param));
-                    }
-                }
-                other => combined_generics.push(other.clone()),
-            }
-        }
-
-        // Add method generics that are actually used (without bounds)
-        for param in &without_removed_lifetimes(&method_generics.params, &removed_lifetimes) {
-            match param {
-                syn::GenericParam::Type(type_param) => {
-                    if used_type_params.contains(&type_param.ident.to_string()) {
-                        let mut clean_param = type_param.clone();
-                        clean_param.bounds.clear();
-                        combined_generics.push(syn::GenericParam::Type(clean_param));
-                    }
-                }
-                other => combined_generics.push(other.clone()),
-            }
-        }
-
-        // Add lifetime if needed
-        let generics_decl = if !combined_generics.is_empty() {
-            quote! { <#combined_generics> }
-        } else if has_any_lifetime && !has_explicit_lifetimes {
-            quote! { <'__proxy_params> }
-        } else {
-            quote! {}
-        };
-
-        // Generate struct fields with optional serde attributes (excluding FD parameters)
-        let struct_fields: Vec<_> = arg_infos
-            .iter()
-            .filter(|info| !info.is_fds) // Filter out FD parameters
-            .map(|info| {
-                let name = info.name;
-                let ty = &info.ty_for_params;
-
-                let serde_attrs = info.serde_attrs();
-
-                quote! {
-                    #serde_attrs
-                    #name: #ty
-                }
-            })
-            .collect();
-
-        // Add where clause with bounds from method's where clause for used type parameters
-        let params_where_clause =
-            build_params_where_clause(method_generics, &used_type_params, &removed_lifetimes);
-
-        let struct_def = quote! {
-            #[derive(::serde::Serialize, ::core::fmt::Debug)]
-            struct Params #generics_decl
-            #params_where_clause
-            {
-                #(#struct_fields,)*
-            }
-        };
-
-        // Get names from regular params for struct initialization
-        let regular_arg_names: Vec<_> = arg_infos
-            .iter()
-            .filter(|info| !info.is_fds)
-            .map(|info| info.name)
-            .collect();
-
-        let init = quote! {
-            let params = Some(Params {
-                #(#regular_arg_names,)*
-            });
-        };
-
-        (struct_def, init, fds_init)
-    } else {
-        (
-            quote! {},
-            quote! {
-                // No parameters for methods without arguments
-                let params: Option<()> = None;
-            },
-            fds_init,
-        )
-    }
-}
-
-fn build_params_where_clause(
-    method_generics: &syn::Generics,
-    used_type_params: &HashSet<String>,
-    removed_lifetimes: &HashSet<String>,
-) -> Option<syn::WhereClause> {
-    match &method_generics.where_clause {
-        None => None,
-        Some(method_where_clause) => {
-            let mut where_predicates = syn::punctuated::Punctuated::new();
-
-            for predicate in &method_where_clause.predicates {
-                let syn::WherePredicate::Type(type_predicate) = predicate else {
-                    continue;
-                };
-                let syn::Type::Path(type_path) = &type_predicate.bounded_ty else {
-                    continue;
-                };
-                if type_path.path.segments.len() != 1 {
-                    continue;
-                }
-                let type_name = &type_path.path.segments[0].ident;
-                if used_type_params.contains(&type_name.to_string())
-                    && let Some(predicate) =
-                        predicate_without_removed_lifetimes(predicate, removed_lifetimes)
-                {
-                    where_predicates.push(predicate);
-                }
-            }
-
-            if !where_predicates.is_empty() {
-                Some(syn::WhereClause {
-                    where_token: syn::token::Where::default(),
-                    predicates: where_predicates,
-                })
-            } else {
-                None
-            }
-        }
-    }
-}
-
 fn generate_oneway_method(
-    method_call_setup: TokenStream,
-    #[cfg(feature = "std")] fds_init: TokenStream,
+    method: &syn::TraitItemFn,
+    call_args: &TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
     let return_type = quote! {
         #crate_path::Result<()>
     };
-
-    #[cfg(feature = "std")]
-    let send_call_args = quote! { &call, #fds_init };
-    #[cfg(not(feature = "std"))]
-    let send_call_args = quote! { &call };
-
-    let implementation = quote! {
-        #method_call_setup
-        let call = #crate_path::Call::new(method_call).set_oneway(true);
-        self.send_call(#send_call_args).await?;
+    let span = error_span(method);
+    let implementation = quote_spanned! {span=>
+        self.send_call(#call_args).await?;
         Ok(())
     };
 
     (return_type, implementation)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn generate_streaming_method(
-    method_call_setup: TokenStream,
+    call_args: &TokenStream,
     reply_type: &Type,
     error_type: Option<&Type>,
     out_params_extract: TokenStream,
     return_fds: bool,
-    #[cfg(feature = "std")] fds_init: TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
     let (method_result, reply_error) = result_types(reply_type, error_type, crate_path);
@@ -440,17 +150,9 @@ fn generate_streaming_method(
         }
     };
 
-    #[cfg(feature = "std")]
-    let call_args = quote! { &call, #fds_init };
-    #[cfg(not(feature = "std"))]
-    let call_args = quote! { &call };
-    let set_return_fds = set_return_fds(return_fds);
-
     // The call is sent as a chain of one, so that its replies come in the stream that
     // `Chain::send` returns.
     let send_and_receive = quote! {
-        #method_call_setup
-        let call = #crate_path::Call::new(method_call).set_more(true)#set_return_fds;
         let stream = self
             .chain_call(#call_args)?
             .send::<#reply_params, #reply_error>()
@@ -516,15 +218,13 @@ fn generate_streaming_method(
     (return_type, implementation)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn generate_regular_method(
-    method_call_setup: TokenStream,
+    method: &syn::TraitItemFn,
+    call_args: &TokenStream,
     reply_type: &Type,
     error_type: Option<&Type>,
     out_params_extract: TokenStream,
     return_fds: bool,
-    upgrade: bool,
-    #[cfg(feature = "std")] fds_init: TokenStream,
     crate_path: &TokenStream,
 ) -> (TokenStream, TokenStream) {
     let (method_result, reply_error) = result_types(reply_type, error_type, crate_path);
@@ -539,11 +239,6 @@ fn generate_regular_method(
             #crate_path::Result<#method_result>
         }
     };
-
-    #[cfg(feature = "std")]
-    let call_method_args = quote! { &call, #fds_init };
-    #[cfg(not(feature = "std"))]
-    let call_method_args = quote! { &call };
 
     #[cfg(feature = "std")]
     let (receive_result, ok_arm, err_result) = if return_fds {
@@ -573,19 +268,13 @@ fn generate_regular_method(
     // `Infallible` as the error type, which is uninhabited.
     let err_arm = error_type.map(|_| quote! { Err(error) => #err_result, });
 
-    let set_upgrade = if upgrade {
-        quote! { .set_upgrade(true) }
-    } else {
-        quote! {}
+    let span = error_span(method);
+    let call_method = quote_spanned! {span=>
+        self.call_method::<_, #reply_params, #reply_error>(#call_args)
     };
-    let set_return_fds = set_return_fds(return_fds);
 
     let implementation = quote! {
-        #method_call_setup
-        let call = #crate_path::Call::new(method_call) #set_upgrade #set_return_fds;
-        #receive_result self
-            .call_method::<_, #reply_params, #reply_error>(#call_method_args)
-            .await?;
+        #receive_result #call_method.await?;
         match result {
             Ok(reply) => #ok_arm,
             #err_arm
@@ -593,19 +282,6 @@ fn generate_regular_method(
     };
 
     (return_type, implementation)
-}
-
-/// The setter of the call of a method that returns file descriptors, which has the connection
-/// receive those of its replies (see `Call::return_fds`). Without `std`, no method returns any.
-fn set_return_fds(return_fds: bool) -> TokenStream {
-    #[cfg(feature = "std")]
-    if return_fds {
-        return quote! { .set_return_fds(true) };
-    }
-    #[cfg(not(feature = "std"))]
-    let _ = return_fds;
-
-    quote! {}
 }
 
 /// The type of the result of a call as the method returns it, and the error type to receive the

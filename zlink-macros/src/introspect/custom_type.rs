@@ -1,11 +1,8 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Data, DataEnum, DeriveInput, Error, Fields, Type, parse_quote};
+use syn::{Data, DeriveInput, Error, parse_quote};
 
-use crate::{
-    naming::{self, RenameAll},
-    utils,
-};
+use crate::{naming, utils};
 
 use super::shared;
 
@@ -21,71 +18,35 @@ pub(crate) fn derive_custom_type(input: proc_macro::TokenStream) -> proc_macro::
 
 fn derive_custom_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
     let name = &input.ident;
-    // Not `naming::resolve`: a container has no `rename_all` of its own to apply to itself, only
-    // one it hands down to its fields. The name still has to be one Varlink can say.
-    let name_str = match naming::parse_rename(&input.attrs)? {
-        Some(lit) => {
-            let name_str = lit.value();
-            naming::validate(
-                &name_str,
-                naming::Grammar::Type,
-                "type name",
-                naming::NameSource::Rename(&lit),
-            )?;
-
-            name_str
-        }
-        None => {
-            let name_str = naming::unraw(name);
-            naming::validate(
-                &name_str,
-                naming::Grammar::Type,
-                "type name",
-                naming::NameSource::Ident(name),
-            )?;
-
-            name_str
-        }
-    };
+    let name_str = naming::type_name(&input.attrs, name)?;
     let rename_all = naming::parse_rename_all(&input.attrs, naming::Grammar::Field)?;
     let generics = &input.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let crate_path = utils::parse_crate_path(&input.attrs)?;
 
-    let type_comments = utils::extract_doc_comments(&input.attrs);
-    let type_comment_objects = shared::generate_comment_objects(&type_comments, &crate_path);
+    let comments = shared::comments_expr(&utils::extract_doc_comments(&input.attrs), &crate_path);
     let type_name_expr = shared::type_name_expr(&name_str, &crate_path);
 
     let custom_type = match &input.data {
         Data::Struct(data_struct) => {
-            let fields = &data_struct.fields;
             let self_type = parse_quote! { #name #ty_generics };
-            let (field_statics, field_refs_init) =
-                generate_field_definitions(fields, &self_type, &crate_path, rename_all)?;
+            let fields =
+                shared::fields_expr(&data_struct.fields, &self_type, &crate_path, rename_all)?;
 
-            quote!({
-                #(#field_statics)*
-
-                static FIELD_REFS: &[&#crate_path::idl::Field<'static>] = #field_refs_init;
-
+            quote! {
                 #crate_path::idl::CustomType::Object(
-                    #crate_path::idl::CustomObject::new(#type_name_expr, FIELD_REFS, &[#(#type_comment_objects),*])
+                    #crate_path::idl::CustomObject::new(#type_name_expr, #fields, #comments)
                 )
-            })
+            }
         }
         Data::Enum(data_enum) => {
-            let variant_refs =
-                generate_enum_variant_definitions(data_enum, &crate_path, rename_all)?;
+            let variants = shared::enum_variants_expr(data_enum, &crate_path, rename_all)?;
 
-            quote!({
-                static VARIANT_REFS: &[&#crate_path::idl::EnumVariant<'static>] = &[
-                    #(#variant_refs),*
-                ];
-
+            quote! {
                 #crate_path::idl::CustomType::Enum(
-                   #crate_path::idl::CustomEnum::new(#type_name_expr, VARIANT_REFS, &[#(#type_comment_objects),*])
+                    #crate_path::idl::CustomEnum::new(#type_name_expr, #variants, #comments)
                 )
-            })
+            }
         }
         Data::Union(_) => {
             return Err(Error::new_spanned(
@@ -116,21 +77,4 @@ fn derive_custom_type_impl(input: DeriveInput) -> Result<TokenStream2, Error> {
             }
         };
     })
-}
-
-fn generate_field_definitions(
-    fields: &Fields,
-    self_type: &Type,
-    crate_path: &TokenStream2,
-    rename_all: Option<RenameAll>,
-) -> Result<(Vec<TokenStream2>, TokenStream2), Error> {
-    shared::generate_field_definitions(fields, self_type, crate_path, None, rename_all)
-}
-
-fn generate_enum_variant_definitions(
-    data_enum: &DataEnum,
-    crate_path: &TokenStream2,
-    rename_all: Option<RenameAll>,
-) -> Result<Vec<TokenStream2>, Error> {
-    shared::generate_enum_variant_definitions(data_enum, crate_path, rename_all)
 }

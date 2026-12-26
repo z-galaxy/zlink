@@ -4,14 +4,14 @@ mod reply_stream;
 
 use crate::{
     Call, Connection, Result,
-    connection::{Socket, write_connection::QueuedCalls},
+    connection::{RecvResult, Socket, write_connection::QueuedCalls},
+    reply,
 };
 #[cfg(feature = "std")]
 use crate::{Fd, connection::ExpectedFds};
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use futures_util::stream::Stream;
-use reply_stream::ChainResult;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// A chain of method calls that will be sent together.
@@ -51,10 +51,11 @@ where
     {
         connection.read.fail_if_broken()?;
         let earlier_calls = connection.write.calls;
-        #[cfg(feature = "std")]
-        connection.write.enqueue_call(call, fds)?;
-        #[cfg(not(feature = "std"))]
-        connection.write.enqueue_call(call)?;
+        connection.write.enqueue_call(
+            call,
+            #[cfg(feature = "std")]
+            fds,
+        )?;
 
         let mut chain = Chain {
             connection,
@@ -102,10 +103,11 @@ where
     where
         Method: Serialize + Debug,
     {
-        #[cfg(feature = "std")]
-        self.connection.write.enqueue_call(call, fds)?;
-        #[cfg(not(feature = "std"))]
-        self.connection.write.enqueue_call(call)?;
+        self.connection.write.enqueue_call(
+            call,
+            #[cfg(feature = "std")]
+            fds,
+        )?;
         self.count(call);
 
         Ok(self)
@@ -167,7 +169,9 @@ where
     /// [`ReadConnection`]: super::ReadConnection
     pub async fn send<ReplyParams, ReplyError>(
         self,
-    ) -> Result<impl Stream<Item = Result<ChainResult<ReplyParams, ReplyError>>> + Debug + 'c>
+    ) -> Result<
+        impl Stream<Item = Result<RecvResult<reply::Result<ReplyParams, ReplyError>>>> + Debug + 'c,
+    >
     where
         ReplyParams: DeserializeOwned + Debug,
         ReplyError: DeserializeOwned + Debug,
@@ -302,6 +306,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
+    #[serde(tag = "method")]
     struct GetUser {
         id: u32,
     }

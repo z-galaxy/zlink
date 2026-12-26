@@ -2,7 +2,7 @@
 
 #[cfg(feature = "std")]
 use core::ops::RangeInclusive;
-use core::{fmt::Debug, str::from_utf8};
+use core::{ffi::CStr, fmt::Debug, str::from_utf8};
 
 #[cfg(feature = "server")]
 use crate::call::Incoming;
@@ -11,7 +11,7 @@ use crate::connection::PassedCredentials;
 use crate::{Result, varlink_service};
 
 use super::{
-    BUFFER_SIZE, Call, MAX_BUFFER_SIZE,
+    BUFFER_SIZE, Call, MAX_BUFFER_SIZE, RecvResult,
     reply::{self, Received, Reply},
     rewind::Rewind,
     socket::ReadHalf,
@@ -19,17 +19,15 @@ use super::{
 };
 #[cfg(feature = "std")]
 use alloc::collections::VecDeque;
-use alloc::vec::Vec;
-use serde::{Deserialize, de::IgnoredAny};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use serde::{
+    Deserialize,
+    de::{IgnoredAny, value::MapDeserializer},
+};
+use serde_json::value::RawValue;
 
 #[cfg(feature = "std")]
 use std::os::fd::OwnedFd;
-
-// Type alias for receive methods - std returns FDs, no_std doesn't
-#[cfg(feature = "std")]
-type RecvResult<T> = (T, Vec<OwnedFd>);
-#[cfg(not(feature = "std"))]
-type RecvResult<T> = T;
 
 /// A connection that can only be used for reading.
 ///
@@ -209,18 +207,10 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         // A successful reply is deserialized right away, along with the `error` field that only
         // error replies have. Error replies, and replies that fail to deserialize, are then
         // deserialized again as the kind they are, so serde can tell what doesn't match in them.
-        #[derive(Debug, Deserialize)]
-        #[serde(untagged)]
-        enum KnownError<'m, ReplyError> {
-            #[serde(borrow)]
-            Varlink(varlink_service::Error<'m>),
-            Error(ReplyError),
-        }
-
         self.read_message(
             #[cfg(feature = "std")]
             fds,
-            |reply: serde_json::Result<Received<ReplyParams>>, json, is_last_reply| {
+            |reply: serde_json::Result<Received<'_, ReplyParams>>, json, is_last_reply| {
                 let error = match reply {
                     Ok(reply) => match reply.error {
                         Some(error) => error,
@@ -231,7 +221,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                             return Ok(Ok(reply));
                         }
                     },
-                    Err(e) => match serde_json::from_str::<Received<IgnoredAny>>(json) {
+                    Err(e) => match serde_json::from_str::<Received<'_, IgnoredAny>>(json) {
                         Ok(Received {
                             error: Some(error), ..
                         }) => error,
@@ -247,14 +237,17 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                 };
                 *is_last_reply = true;
 
-                match serde_json::from_str(json) {
-                    // Varlink service interface error need to be returned as the top-level error.
-                    Ok(KnownError::Varlink(e)) => {
-                        Err(crate::Error::VarlinkService(e.into()).into())
-                    }
-                    Ok(KnownError::Error(e)) => Ok(Err(e)),
+                // Varlink service interface error need to be returned as the top-level error.
+                if error.starts_with(varlink_service::INTERFACE_NAME.as_str())
+                    && let Ok(e) = serde_json::from_str::<varlink_service::Error<'_>>(json)
+                {
+                    return Err(crate::Error::VarlinkService(e.into()).into());
+                }
+
+                match serde_json::from_str(json).or_else(|_| deserialize_error_first(json)) {
+                    Ok(e) => Ok(Err(e)),
                     // So do the errors that the client doesn't know.
-                    Err(_) => Err(crate::Error::UnknownErrorReply(error).into()),
+                    Err(_) => Err(crate::Error::UnknownErrorReply(error.into()).into()),
                 }
             },
         )
@@ -346,7 +339,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             self.read_message(
                 #[cfg(feature = "std")]
                 fds,
-                |reply: serde_json::Result<Received<IgnoredAny>>, _, is_last_reply| {
+                |reply: serde_json::Result<Received<'_, IgnoredAny>>, _, is_last_reply| {
                     let reply = reply.map_err(|e| Fault::Protocol(e.into()))?;
                     *is_last_reply = reply.error.is_some() || ends_call(reply.continues, more)?;
 
@@ -470,10 +463,8 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     // The index of the NUL byte terminating the message that `pos` is in.
     fn null_index_from(&self, pos: usize) -> usize {
         // The complete messages end with a NUL byte.
-        self.buffer[pos..self.msgs_end]
-            .iter()
-            .position(|b| *b == b'\0')
-            .map_or(self.msgs_end - 1, |i| pos + i)
+        CStr::from_bytes_until_nul(&self.buffer[pos..self.msgs_end])
+            .map_or(self.msgs_end - 1, |msg| pos + msg.count_bytes())
     }
 
     // Reads from the socket until at least one complete message is buffered, with room for file
@@ -499,7 +490,9 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     return Err(crate::Error::BufferOverflow);
                 }
 
-                self.buffer.extend(core::iter::repeat_n(0, BUFFER_SIZE));
+                // Doubled, so that a large message takes few reads.
+                let len = (self.buffer.len() * 2).min(MAX_BUFFER_SIZE);
+                self.buffer.resize(len, 0);
             }
 
             let read_start = self.read_pos;
@@ -557,10 +550,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             }
 
             // The last NUL byte read terminates the last message read completely, if any.
-            if let Some(i) = self.buffer[read_start..self.read_pos]
-                .iter()
-                .rposition(|b| *b == b'\0')
-            {
+            if let Some(i) = last_null_index(&self.buffer[read_start..self.read_pos]) {
                 self.msgs_end = read_start + i + 1;
 
                 return Ok(());
@@ -596,19 +586,15 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// first, exactly as it was read, along with the file descriptors that came with it (`std`
     /// only). It's where the data of another protocol starts when switching the socket over to
     /// one, e.g. after a method call that asked for an upgrade (see [`Call::upgrade`]).
-    pub fn into_read_half(self) -> Rewind<Read> {
-        #[cfg(feature = "std")]
-        {
-            let (socket, data, fds) = self.into_unreceived();
+    pub fn into_read_half(mut self) -> Rewind<Read> {
+        self.unreceived_to_start();
 
-            Rewind::new(socket, data, fds)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let (socket, data) = self.into_unreceived();
-
-            Rewind::new(socket, data)
-        }
+        Rewind::new(
+            self.socket,
+            self.buffer,
+            #[cfg(feature = "std")]
+            self.pending_fds,
+        )
     }
 
     /// The credentials passed through over the socket with the latest message (if any).
@@ -639,7 +625,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     ) -> Self {
         let read_pos = data.len();
         // The complete messages end with the last NUL byte.
-        let msgs_end = data.iter().rposition(|b| *b == b'\0').map_or(0, |i| i + 1);
+        let msgs_end = last_null_index(&data).map_or(0, |i| i + 1);
         data.resize(read_pos.max(BUFFER_SIZE), 0);
         let mut conn = Self::new(socket, id);
         conn.buffer = data;
@@ -662,21 +648,12 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     }
 
     /// Consume the connection into the read half of the socket, what was read from it but not
-    /// received, and the file descriptors that came with that (`std` only), positioned in it.
-    #[cfg(feature = "std")]
+    /// received, and the file descriptors that came with that, positioned in it.
+    #[cfg(all(feature = "handover", target_os = "linux"))]
     pub(super) fn into_unreceived(mut self) -> (Read, Vec<u8>, VecDeque<PendingFds>) {
         self.unreceived_to_start();
 
         (self.socket, self.buffer, self.pending_fds)
-    }
-
-    /// Consume the connection into the read half of the socket and what was read from it but not
-    /// received.
-    #[cfg(not(feature = "std"))]
-    pub(super) fn into_unreceived(mut self) -> (Read, Vec<u8>) {
-        self.unreceived_to_start();
-
-        (self.socket, self.buffer)
     }
 
     // Moves what wasn't received to the start of the buffer, which holds nothing else then.
@@ -719,6 +696,33 @@ fn ends_call(continues: Option<bool>, more: bool) -> core::result::Result<bool, 
         Some(true) if !more => Err(Fault::Protocol(crate::Error::ProtocolViolation)),
         _ => Ok(continues != Some(true)),
     }
+}
+
+/// Deserializes an error reply as `T`, which gets the `error` before the `parameters`, whichever
+/// comes first in `json`.
+///
+/// Only the error tells the type of its parameters, so an enum that derives `Deserialize` buffers
+/// the ones that come first. That makes it fail for some types that can be deserialized from JSON,
+/// such as `u128` and maps whose keys are numbers.
+fn deserialize_error_first<'de, T>(json: &'de str) -> serde_json::Result<T>
+where
+    T: Deserialize<'de>,
+{
+    // The map gives its members in the order of the alphabet.
+    let members: BTreeMap<String, &RawValue> = serde_json::from_str(json)?;
+
+    T::deserialize(MapDeserializer::new(members.into_iter()))
+}
+
+/// The index of the last NUL byte of `data`, if there is one.
+fn last_null_index(data: &[u8]) -> Option<usize> {
+    // Most reads end with one. Most of those of a large message have none, which `contains` finds
+    // out several times faster than `rposition`.
+    if !data.ends_with(b"\0") && !data.contains(&b'\0') {
+        return None;
+    }
+
+    data.iter().rposition(|b| *b == b'\0')
 }
 
 /// The file descriptors that a receive expects, beyond those of a connection that receives them

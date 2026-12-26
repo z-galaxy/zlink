@@ -101,13 +101,11 @@ impl<'de> Visitor<'de> for NoParametersVisitor {
         f.write_str("the parameters of a reply, as an object")
     }
 
-    fn visit_map<A>(self, mut map: A) -> core::result::Result<Self::Value, A::Error>
+    fn visit_map<A>(self, map: A) -> core::result::Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-
-        Ok(NoParameters)
+        IgnoredAny.visit_map(map).map(|_| NoParameters)
     }
 }
 

@@ -3,7 +3,7 @@
 )]
 //! Code generation for Varlink interfaces.
 
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, slice};
 use zlink::idl::Interface;
 
 #[cfg(doctest)]
@@ -158,66 +158,43 @@ pub fn generate_files(config: &CodegenOptions) -> Result<(), Error> {
     }
 
     // Read and parse all interface files
-    let mut file_contents = Vec::new();
-    for interface_file in &config.files {
-        let content = fs::read_to_string(interface_file)?;
-        file_contents.push(content);
-    }
+    let file_contents = config
+        .files
+        .iter()
+        .map(fs::read_to_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    let interfaces = file_contents
+        .iter()
+        .map(|content| Interface::try_from(content.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(zlink::Error::from)?;
 
-    let mut interfaces = Vec::new();
-    for content in &file_contents {
-        let interface = Interface::try_from(content.as_str()).map_err(zlink::Error::from)?;
-        interfaces.push(interface);
-    }
+    let generate = |interfaces: &[Interface<'_>]| {
+        let code = generate_interfaces(interfaces)?;
+
+        if config.rustfmt {
+            format_code(&code)
+        } else {
+            Ok(code)
+        }
+    };
 
     // Determine output mode
     if let Some(output_path) = &config.output {
         // Single output file mode
-        let code = if interfaces.len() == 1 {
-            generate_interface(&interfaces[0])?
-        } else {
-            generate_interfaces(&interfaces)?
-        };
-
-        let output = if config.rustfmt {
-            format_code(&code)?
-        } else {
-            code
-        };
-
-        fs::write(output_path, output)?;
+        fs::write(output_path, generate(&interfaces)?)?;
     } else if config.multiple_files {
         // Multiple output files mode - generate separate file for each interface
         for interface in &interfaces {
-            let code = generate_interface(interface)?;
-
-            let output = if config.rustfmt {
-                format_code(&code)?
-            } else {
-                code
-            };
-
             // Generate output filename from interface name
             let filename = interface_to_filename(interface.name());
             let output_path = PathBuf::from(filename);
 
-            fs::write(&output_path, output)?;
+            fs::write(&output_path, generate(slice::from_ref(interface))?)?;
         }
     } else {
         // Stdout mode
-        let code = if interfaces.len() == 1 {
-            generate_interface(&interfaces[0])?
-        } else {
-            generate_interfaces(&interfaces)?
-        };
-
-        let output = if config.rustfmt {
-            format_code(&code)?
-        } else {
-            code
-        };
-
-        std::io::stdout().write_all(output.as_bytes())?;
+        std::io::stdout().write_all(generate(&interfaces)?.as_bytes())?;
     }
 
     Ok(())

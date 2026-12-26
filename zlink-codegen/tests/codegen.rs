@@ -99,6 +99,42 @@ method ProcessData(numbers: []int) -> (results: [string]int)
 }
 
 #[test]
+fn outputs_of_nested_strings() {
+    let idl = r#"
+interface org.example.nested
+
+method GetGroups() -> (groups: [][]string)
+method GetNamed() -> (name: string, options: []?string, maps: [string][]string)
+"#;
+
+    let interface = Interface::try_from(idl).unwrap();
+    let code = generate_interface(&interface).unwrap();
+
+    // Output structs only borrow the strings that aren't nested any deeper than in a list or a map,
+    // and only what borrows has a lifetime.
+    assert_contains(
+        &code,
+        "pub struct GetGroupsOutput {\n    pub groups: Vec<Vec<String>>,\n}",
+    );
+    assert_contains(
+        &code,
+        "async fn get_groups(&mut self) -> zlink::Result<GetGroupsOutput>;",
+    );
+    assert_contains(
+        &code,
+        concat!(
+            "pub struct GetNamedOutput<'a> {\n",
+            "    #[serde(borrow)]\n",
+            "    pub name: &'a str,\n",
+            "    pub options: Vec<Option<String>>,\n",
+            "    #[serde(borrow)]\n",
+            "    pub maps: std::collections::HashMap<&'a str, Vec<String>>,\n",
+            "}",
+        ),
+    );
+}
+
+#[test]
 fn test_interface_with_optional_fields() {
     let idl = r#"
 interface org.example.optional

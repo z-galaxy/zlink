@@ -12,7 +12,7 @@ use core::{
 use futures_util::StreamExt;
 
 use super::{
-    NextStep, Replies, SetUp, handle_call, listener,
+    NextStep, Replies, SetUp, enqueue_item, listener,
     service::{self, TakeOver, Upgraded},
 };
 use crate::{Connection, connection::Socket};
@@ -632,19 +632,7 @@ where
 
                         return self;
                     };
-                    #[cfg(feature = "std")]
-                    let (item, fds) = item;
-                    #[cfg(feature = "std")]
-                    let enqueued = match item {
-                        Ok(reply) => conn.enqueue(&reply, fds),
-                        Err(error) => conn.enqueue(&error, fds),
-                    };
-                    #[cfg(not(feature = "std"))]
-                    let enqueued = match item {
-                        Ok(reply) => conn.enqueue(&reply),
-                        Err(error) => conn.enqueue(&error),
-                    };
-                    if let Err(e) = enqueued {
+                    if let Err(e) = enqueue_item(conn, item) {
                         warn!("Error writing to client {}: {:?}", conn.id(), e);
                         *self = Slot::Closed;
 
@@ -721,32 +709,7 @@ where
     Sock: Socket,
     Service: service::Service<Sock>,
 {
-    let id = conn.id();
-    let conn_ptr: *mut Connection<Sock> = &mut conn;
-    // SAFETY: The call borrows only the read buffer of `conn`, but its lifetime is that of a borrow
-    // of all of `conn`, so it borrows through a pointer, as in `Server`'s loop, for `conn` to stay
-    // usable while the call lives. The call points into the heap allocation of the buffer, which a
-    // borrow of `conn` doesn't cover, and nothing writes to that allocation while the call lives:
-    // `handle_call` reads nothing into the buffer (see its documentation), and `conn` isn't dropped
-    // before the call is.
-    let handling = match unsafe { &mut *conn_ptr }.receive_incoming().await {
-        #[cfg(feature = "std")]
-        Ok((call, fds)) => handle_call(&mut service, call, &mut conn, fds).await,
-        #[cfg(not(feature = "std"))]
-        Ok(call) => handle_call(&mut service, call, &mut conn).await,
-        Err(e) => {
-            debug!("Error reading from client {}: {:?}", id, e);
-
-            return (conn, service, None);
-        }
-    };
-    let next = match handling {
-        Ok(next) => Some(next),
-        Err(e) => {
-            warn!("Error writing to client {}: {:?}", id, e);
-            None
-        }
-    };
+    let next = super::handle_next(&mut conn, &mut service).await;
 
     (conn, service, next)
 }

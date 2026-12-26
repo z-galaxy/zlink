@@ -96,16 +96,11 @@ fn generate_error_definitions(
         // variants, which have no fields to apply it to) so a bogus value is always rejected,
         // matching the wire derive's `generate_serialize_variant_arm`.
         let field_rename_all = naming::parse_rename_all(&variant.attrs, naming::Grammar::Field)?;
+        let comments =
+            shared::comments_expr(&utils::extract_doc_comments(&variant.attrs), crate_path);
 
-        match &variant.fields {
-            Fields::Unit => {
-                let comments = utils::extract_doc_comments(&variant.attrs);
-                let comment_objects = shared::generate_comment_objects(&comments, crate_path);
-                let error_variant = quote! {
-                    &#crate_path::idl::Error::new(#variant_name_expr, &[], &[#(#comment_objects),*])
-                };
-                error_variants.push(error_variant);
-            }
+        let fields = match &variant.fields {
+            Fields::Unit => quote! { &[] },
             Fields::Named(fields) => {
                 // `#[zlink(skip)]` / `#[zlink(flatten)]` are only meaningful on the `Type` and
                 // `CustomType` derives, where they mirror a `#[serde(..)]` attribute. `ReplyError`
@@ -123,27 +118,12 @@ fn generate_error_definitions(
                     }
                 }
 
-                let (field_statics, field_refs_init) = shared::generate_field_definitions(
+                shared::fields_expr(
                     &Fields::Named(fields.clone()),
                     self_type,
                     crate_path,
-                    Some(&variant.ident),
                     field_rename_all,
-                )?;
-
-                let comments = utils::extract_doc_comments(&variant.attrs);
-                let comment_objects = shared::generate_comment_objects(&comments, crate_path);
-
-                let error_variant = quote! {
-                    &{
-                        #(#field_statics)*
-
-                        static FIELD_REFS: &[&#crate_path::idl::Field<'static>] = #field_refs_init;
-
-                        #crate_path::idl::Error::new(#variant_name_expr, FIELD_REFS, &[#(#comment_objects),*])
-                    }
-                };
-                error_variants.push(error_variant);
+                )?
             }
             Fields::Unnamed(fields) => {
                 if fields.unnamed.len() != 1 {
@@ -155,24 +135,24 @@ fn generate_error_definitions(
 
                 let field_type =
                     utils::standalone_type(&fields.unnamed.first().unwrap().ty, self_type);
-                let comments = utils::extract_doc_comments(&variant.attrs);
-                let comment_objects = shared::generate_comment_objects(&comments, crate_path);
-                let error_variant = quote! {
-                    &{
-                        match <#field_type as #crate_path::introspect::Type>::TYPE {
-                            #crate_path::idl::Type::Object(fields) => {
-                                let #crate_path::idl::List::Borrowed(field_slice) = fields else {
-                                    panic!("Owned List not supported in const context")
-                                };
-                                #crate_path::idl::Error::new(#variant_name_expr, field_slice, &[#(#comment_objects),*])
-                            }
-                            _ => panic!("Tuple variant field type must have Type::Object"),
+
+                quote! {
+                    match <#field_type as #crate_path::introspect::Type>::TYPE {
+                        #crate_path::idl::Type::Object(fields) => {
+                            let #crate_path::idl::List::Borrowed(field_slice) = fields else {
+                                panic!("Owned List not supported in const context")
+                            };
+                            field_slice
                         }
+                        _ => panic!("Tuple variant field type must have Type::Object"),
                     }
-                };
-                error_variants.push(error_variant);
+                }
             }
-        }
+        };
+
+        error_variants.push(quote! {
+            &#crate_path::idl::Error::new(#variant_name_expr, #fields, #comments)
+        });
     }
 
     Ok(error_variants)

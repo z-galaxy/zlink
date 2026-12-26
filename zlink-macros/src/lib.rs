@@ -26,7 +26,7 @@ mod reply_error;
 mod proxy;
 
 #[cfg(feature = "service")]
-mod service;
+mod interface;
 
 #[cfg(feature = "service")]
 mod service_derive;
@@ -1311,9 +1311,9 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 /// #[proxy("org.example.Storage")]
 /// trait StorageProxy {
 ///     // Method-level generics with trait bounds
-///     async fn store<'a, T: Serialize + std::fmt::Debug>(
+///     async fn store<T: Serialize + std::fmt::Debug>(
 ///         &mut self,
-///         key: &'a str,
+///         key: &str,
 ///         value: T,
 ///     ) -> zlink::Result<Result<(), StorageError>>;
 ///
@@ -1324,7 +1324,7 @@ pub fn derive_introspect_reply_error(input: proc_macro::TokenStream) -> proc_mac
 ///         T: Serialize + std::fmt::Debug;
 ///
 ///     // Methods can use generic type parameters in both input and output
-///     async fn store_and_return<'a, T>(&mut self, key: &'a str, value: T)
+///     async fn store_and_return<T>(&mut self, key: &str, value: T)
 ///         -> zlink::Result<Result<StoredValue<T>, StorageError>>
 ///     where
 ///         T: Serialize + for<'de> Deserialize<'de> + std::fmt::Debug;
@@ -2511,101 +2511,7 @@ pub fn interface(
     attr: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    service::interface(attr.into(), input.into()).into()
-}
-
-/// Implements `Service` for the type of an `impl` block: a whole service, of one or more
-/// interfaces.
-///
-/// **Deprecated**: write each interface of the service as a type of its own, with the
-/// [`interface`](macro@interface) attribute macro on its `impl` block, and make those types the
-/// fields of a struct that derives [`Service`](derive@Service). The documentation of
-/// [`interface`](macro@interface) covers what the methods of a block can be.
-///
-/// The arguments of the macro are those of [`interface`](macro@interface) (with the interface given
-/// by key only, and optional), and the metadata of the service: `vendor`, `product`, `version` and
-/// `url`, each an expression. A method can switch to another interface, for itself and the methods
-/// after it, with `#[zlink(interface = "...")]`, which can also add custom types to the description
-/// of that interface, as `#[zlink(interface = "...", types = [...])]`. `#[zlink(state)]` parameters
-/// aren't supported, since such a service has no state to lend.
-///
-/// # Migrating
-///
-/// Until a service is migrated, the deprecation warning of this macro can be silenced with
-/// `#![allow(deprecated)]` in the module of the `impl` block, or in an outer one. An
-/// `#[allow(deprecated)]` on the `impl` block itself has no effect on the attribute macro above it.
-///
-/// A service written with this macro:
-///
-/// ```rust
-/// mod before {
-///     #![allow(deprecated)]
-///
-///     struct Bank;
-///
-///     #[zlink::service(vendor = "Example Corp")]
-///     impl Bank {
-///         #[zlink(interface = "org.example.accounts")]
-///         async fn open(&mut self) {}
-///
-///         #[zlink(interface = "org.example.loans")]
-///         async fn borrow(&mut self, amount: u64) {
-///             let _ = amount;
-///         }
-///     }
-/// }
-/// ```
-///
-/// is written with [`interface`](macro@interface) and [`Service`](derive@Service) as:
-///
-/// ```rust
-/// struct Accounts;
-///
-/// #[zlink::interface("org.example.accounts")]
-/// impl Accounts {
-///     async fn open(&mut self) {}
-/// }
-///
-/// struct Loans;
-///
-/// #[zlink::interface("org.example.loans")]
-/// impl Loans {
-///     async fn borrow(&mut self, amount: u64) {
-///         let _ = amount;
-///     }
-/// }
-///
-/// #[derive(zlink::Service)]
-/// #[zlink(vendor = "Example Corp")]
-/// struct Bank {
-///     accounts: Accounts,
-///     loans: Loans,
-/// }
-/// ```
-///
-/// What differs:
-///
-/// * The metadata of the service (`vendor`, `product`, `version` and `url`) goes on the struct, as
-///   `#[zlink(...)]`.
-/// * Each interface is a type, and an `impl` block, of its own, where a method of a `service` block
-///   switches interfaces with `#[zlink(interface = "...")]`. The data that the methods of several
-///   interfaces share goes in a `#[zlink(state)]` field of the struct, which they borrow through
-///   `#[zlink(state)]` parameters.
-/// * A call to a method that the service doesn't have gets a `MethodNotFound` error that names the
-///   method, or an `InterfaceNotFound` error that names its interface, if the service has no such
-///   interface, where a `service` block replies `MethodNotFound` with the name `unknown`.
-#[cfg(feature = "service")]
-#[deprecated(
-    since = "0.9.0",
-    note = "use the `interface` attribute macro on the `impl` block of each interface, and derive \
-            `Service` for a struct whose fields are the interfaces"
-)]
-#[proc_macro_attribute]
-pub fn service(
-    attr: proc_macro::TokenStream,
-    input: proc_macro::TokenStream,
-) -> proc_macro::TokenStream {
-    service::service(attr.into(), input.into()).into()
+    interface::interface(attr.into(), input.into()).into()
 }
 
 /// Derives `Service` for a struct whose fields are the interfaces of the service.

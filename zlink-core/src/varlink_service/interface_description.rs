@@ -15,6 +15,7 @@ use serde::Serialize;
 ///
 /// Under the hood, the interface description is either a parsed [`Interface`] or a raw string.
 #[derive(Debug, Serialize, Clone)]
+#[cfg_attr(feature = "idl-parse", derive(Deserialize))]
 #[cfg_attr(feature = "introspection", derive(Type))]
 #[cfg_attr(feature = "introspection", zlink(crate = "crate"))]
 pub struct InterfaceDescription<'a> {
@@ -52,46 +53,6 @@ impl<'a> From<&Interface<'a>> for InterfaceDescription<'a> {
     }
 }
 
-#[cfg(feature = "idl-parse")]
-impl<'de> Deserialize<'de> for InterfaceDescription<'static> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use core::fmt;
-
-        use serde::de::{Error, MapAccess, Visitor};
-
-        struct IDVisitor;
-
-        impl<'de> Visitor<'de> for IDVisitor {
-            type Value = InterfaceDescription<'static>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a valid interface description")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let (field_name, description): (&str, String) = map
-                    .next_entry()?
-                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
-                if field_name != "description" {
-                    return Err(A::Error::unknown_field(field_name, &["description"]));
-                }
-
-                Ok(InterfaceDescription {
-                    description: Description::Raw(description),
-                })
-            }
-        }
-
-        deserializer.deserialize_map(IDVisitor)
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Description<'a> {
     Parsed(Interface<'a>),
@@ -118,12 +79,45 @@ impl Serialize for Description<'_> {
 }
 
 #[cfg(feature = "idl-parse")]
-impl<'de> Deserialize<'de> for Description<'static> {
+impl<'de> Deserialize<'de> for Description<'_> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let description = String::deserialize(deserializer)?;
         Ok(Description::Raw(description))
+    }
+}
+
+#[cfg(all(test, feature = "idl-parse"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialization() {
+        // Services can add fields of their own to a reply, before the description or after it. Nor
+        // does it matter how the name of the field is written.
+        for json in [
+            r#"{"description":"interface org.example.Foo"}"#,
+            r#"{"org.example.version":2,"description":"interface org.example.Foo"}"#,
+            r#"{"description":"interface org.example.Foo","org.example.version":2}"#,
+            r#"{"\u0064escription":"interface org.example.Foo"}"#,
+        ] {
+            let description: InterfaceDescription<'_> = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                description.as_raw(),
+                Some("interface org.example.Foo"),
+                "{json}"
+            );
+            assert_eq!(description.parse().unwrap().name(), "org.example.Foo");
+        }
+
+        for json in [
+            "{}",
+            r#"{"description":42}"#,
+            r#"{"interface":"org.example"}"#,
+        ] {
+            serde_json::from_str::<InterfaceDescription<'_>>(json).unwrap_err();
+        }
     }
 }

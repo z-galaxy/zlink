@@ -270,7 +270,7 @@ impl<M> socket::UnixSocket for WriteHalf<M> where M: Mode {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::fds::{peer_closed, send_fd};
+    use crate::test_utils::fds::{check_open, peer_closed, send_fd};
     use socket::IntoStd;
 
     fn assert_send<T: Send>(_: &T) {}
@@ -373,18 +373,5 @@ mod tests {
         check_refused(send_fd(&theirs));
         socket::ReadHalf::set_pass_fds(&read, true).unwrap();
         send_fd(&theirs).unwrap();
-    }
-
-    /// Check that `ours` and `theirs`, the two ends of a connected pair, are both open both ways.
-    fn check_open(ours: StdUnixStream, theirs: StdUnixStream) {
-        use std::io::{Read, Write};
-
-        ours.set_nonblocking(false).unwrap();
-        for (mut from, mut to) in [(&ours, &theirs), (&theirs, &ours)] {
-            from.write_all(b"ping").unwrap();
-            let mut buf = [0; 4];
-            to.read_exact(&mut buf).unwrap();
-            assert_eq!(&buf, b"ping");
-        }
     }
 }

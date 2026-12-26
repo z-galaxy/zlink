@@ -5,9 +5,13 @@
 
 use std::borrow::Cow;
 
+use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use zlink::{
-    Call, Connection, Service, introspect, service::MethodReply,
+    Call, Connection, Reply, Service,
+    connection::{PeerInfo, Socket},
+    introspect,
+    service::MethodReply,
     test_utils::mock_socket::MockSocket,
 };
 
@@ -159,6 +163,10 @@ async fn borrowed_parameters() {
             r#"{"text":"a\nb"}"#,
         ),
         (
+            r#"{"method":"org.example.borrower.OwnedCow","parameters":{"text":"a"}}"#,
+            r#"{"text":"a"}"#,
+        ),
+        (
             r#"{"method":"org.example.borrower.Note","parameters":{"note":{"title":"a"}}}"#,
             r#"{"text":"a"}"#,
         ),
@@ -197,6 +205,51 @@ async fn parameters_named_like_markers() {
     assert_eq!(
         dispatch(&mut service, json).await.unwrap(),
         r#"{"text":"1"}"#
+    );
+}
+
+#[test_log::test(tokio::test)]
+async fn mutable_parameters() {
+    let mut service = ShouterService(Shouter);
+
+    for method in ["Shout", "ShoutAtPeer"] {
+        let json =
+            format!(r#"{{"method":"org.example.shouter.{method}","parameters":{{"text":"a"}}}}"#);
+        assert_eq!(
+            dispatch(&mut service, &json).await.unwrap(),
+            r#"{"text":"a!"}"#
+        );
+    }
+}
+
+// A `macro_rules` macro passes a type on in an invisible group, which mustn't hide what a parameter
+// is: a reference to the call or to the state of the service, or the `more` flag.
+#[test_log::test(tokio::test)]
+async fn parameter_types_from_a_macro() {
+    let mut service = GroupedService {
+        grouped: Grouped,
+        num_calls: 1,
+    };
+
+    let json = r#"{"method":"org.example.grouped.Echo","parameters":{"text":"a"}}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"a"}"#
+    );
+    let json = r#"{"method":"org.example.grouped.Join","parameters":{"texts":["a","b"]}}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"ab"}"#
+    );
+    let json = r#"{"method":"org.example.grouped.Own","parameters":{"text":"a"}}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"a"}"#
+    );
+    let json = r#"{"method":"org.example.grouped.Count"}"#;
+    assert_eq!(
+        dispatch(&mut service, json).await.unwrap(),
+        r#"{"text":"2"}"#
     );
 }
 
@@ -323,6 +376,11 @@ impl Borrower {
         Received::new(text)
     }
 
+    // Borrows nothing, which takes a string of its own.
+    async fn owned_cow(&self, text: Cow<'static, str>) -> Received {
+        Received::new(text)
+    }
+
     async fn note(&self, note: Note<'_>) -> Received {
         Received::new(note.title)
     }
@@ -363,3 +421,73 @@ impl Names {
         Received::new(r#__zlink_marker.to_string())
     }
 }
+
+// An interface whose methods change their parameters, with and without the peer info.
+#[derive(zlink::Service)]
+struct ShouterService(Shouter);
+
+struct Shouter;
+
+#[zlink::interface("org.example.shouter")]
+impl<Sock> Shouter
+where
+    Sock: Socket,
+{
+    async fn shout(&self, mut text: String) -> Received {
+        text.push('!');
+
+        Received::new(text)
+    }
+
+    async fn shout_at_peer(
+        &self,
+        mut text: String,
+        #[zlink(peer_info)] _peer_info: PeerInfo<'_, Sock>,
+    ) -> Received {
+        text.push('!');
+
+        Received::new(text)
+    }
+}
+
+// An interface with parameters of types that a macro passes on.
+#[derive(zlink::Service)]
+struct GroupedService {
+    grouped: Grouped,
+    #[zlink(state)]
+    num_calls: u32,
+}
+
+struct Grouped;
+
+macro_rules! grouped_interface {
+    ($text:ty, $owned_text:ty, $state:ty, $flag:ty) => {
+        #[zlink::interface("org.example.grouped")]
+        impl Grouped {
+            async fn echo(&self, text: $text) -> Received {
+                Received::new(text)
+            }
+
+            async fn join(&self, texts: Vec<$text>) -> Received {
+                Received::new(texts.concat())
+            }
+
+            async fn own(&self, text: $owned_text) -> Received {
+                Received::new(text)
+            }
+
+            async fn count(&self, #[zlink(state)] num_calls: $state) -> Received {
+                *num_calls += 1;
+
+                Received::new(num_calls.to_string())
+            }
+
+            #[zlink(more)]
+            async fn echoes(&self, more: $flag) -> impl Stream<Item = Reply<Received>> {
+                stream::iter(more.then(|| Reply::new(Some(Received::new("echo")))))
+            }
+        }
+    };
+}
+
+grouped_interface!(&str, Cow<'static, str>, &mut u32, bool);

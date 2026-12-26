@@ -1,6 +1,6 @@
 use syn::{Attribute, Error, Ident, LitStr};
 
-use crate::utils::skip_unknown_meta;
+use crate::utils::parse_zlink_lit_str;
 
 /// The grammar a resolved Varlink name must follow.
 ///
@@ -270,6 +270,22 @@ pub(crate) fn error_name(
     )
 }
 
+/// The name a custom type should carry in the IDL.
+///
+/// `#[zlink(rename)]` wins over the Rust ident. The type's own `rename_all` isn't for its name, but
+/// for those of its fields or variants.
+#[cfg(feature = "introspection")]
+pub(crate) fn type_name(attrs: &[Attribute], ident: &Ident) -> Result<String, Error> {
+    resolve(
+        attrs,
+        ident,
+        None,
+        RenameAll::apply_to_variant,
+        Grammar::Type,
+        "type name",
+    )
+}
+
 /// Reject a container-level `#[zlink(rename)]` with `msg`, for derives where it means nothing.
 ///
 /// Silently ignoring it would let users ship IDL that does not say what they wrote.
@@ -315,6 +331,24 @@ pub(crate) fn parse_rename(attrs: &[Attribute]) -> Result<Option<LitStr>, Error>
     parse_zlink_lit_str(attrs, "rename")
 }
 
+/// The Varlink name of a method.
+///
+/// An explicit `#[zlink(rename = "...")]` is taken verbatim; otherwise the unraw'd ident is
+/// converted to PascalCase. Either way, it has to be a name Varlink can express.
+#[cfg(any(feature = "proxy", feature = "service"))]
+pub(crate) fn method_name(ident: &Ident, rename: Option<&LitStr>) -> Result<String, Error> {
+    let (name, source) = match rename {
+        Some(lit) => (lit.value(), NameSource::Rename(lit)),
+        None => (
+            snake_case_to_pascal_case(&unraw(ident)),
+            NameSource::Ident(ident),
+        ),
+    };
+    validate(&name, Grammar::Type, "method name", source)?;
+
+    Ok(name)
+}
+
 /// The unraw'd name of an ident: its leading `r#`, if any, stripped off.
 ///
 /// `r#` (e.g. `r#type`) is Rust syntax that lets a keyword be used as an identifier; it is never
@@ -326,6 +360,21 @@ pub(crate) fn unraw(ident: &Ident) -> String {
         Some(stripped) => stripped.to_owned(),
         None => name,
     }
+}
+
+/// Convert snake_case to PascalCase.
+#[cfg(any(feature = "proxy", feature = "service"))]
+fn snake_case_to_pascal_case(input: &str) -> String {
+    input
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            let Some(first) = chars.next() else {
+                return String::new();
+            };
+            first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+        })
+        .collect()
 }
 
 fn resolve<F>(
@@ -356,36 +405,6 @@ where
     validate(&name, grammar, what, NameSource::Ident(ident))?;
 
     Ok(name)
-}
-
-/// The string value of `#[zlink(<key> = "...")]`, if present.
-///
-/// Parse errors are reported rather than swallowed, which is what the rename attributes need in
-/// order to reject bad input.
-fn parse_zlink_lit_str(attrs: &[Attribute], key: &str) -> Result<Option<LitStr>, Error> {
-    let mut result = None;
-
-    for attr in attrs {
-        if !attr.path().is_ident("zlink") {
-            continue;
-        }
-
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident(key) {
-                let lit: LitStr = meta.value()?.parse()?;
-                if result.is_some() {
-                    return Err(meta.error(format!("duplicate `{key}` attribute")));
-                }
-                result = Some(lit);
-            } else {
-                skip_unknown_meta(&meta)?;
-            }
-
-            Ok(())
-        })?;
-    }
-
-    Ok(result)
 }
 
 const VALID_RENAME_ALL: &[&str] = &[

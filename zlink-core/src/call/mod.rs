@@ -1,6 +1,6 @@
-// We manually implement `Serialize` and `Deserialize` for `Call` because we need to flatten the
-// `method` field and `serde` requires `alloc` for both serialization and deserialization when
-// using the `flatten` attribute.
+// `Deserialize` is implemented by hand: what `serde` derives for a type with a `flatten` field
+// reads all the fields into a buffer first, and then the method type from there, which takes
+// longer.
 mod de;
 #[cfg(feature = "service")]
 pub(crate) use de::deserialize_name;
@@ -9,6 +9,11 @@ mod ser;
 mod params;
 #[doc(hidden)]
 pub use params::OptionalParams;
+#[cfg(feature = "proxy")]
+mod proxy;
+#[cfg(feature = "proxy")]
+#[doc(hidden)]
+pub use proxy::ProxyCall;
 #[cfg(feature = "server")]
 mod incoming;
 #[cfg(feature = "server")]
@@ -17,7 +22,13 @@ pub(crate) use incoming::Incoming;
 #[cfg(test)]
 mod tests;
 
+use serde::de::IgnoredAny;
+
 /// A method call.
+///
+/// `M`, the type of the method, has to serialize as an object with the name of the `method` and its
+/// `parameters`, if any, as an enum with `#[serde(tag = "method", content = "parameters")]` does.
+/// Sending a call without a `method` fails with [`Error::Json`].
 ///
 /// A call may set only one of `oneway`, `more` and `upgrade`, as the Varlink specification has it.
 /// Sending a call that sets two of them, or all three, fails with [`Error::Json`].
@@ -147,6 +158,16 @@ impl<M> From<M> for Call<M> {
         Self::new(method)
     }
 }
+
+/// Whether the call that `json` holds has a `method`, as a service would read it.
+pub(crate) fn has_method(json: &[u8]) -> bool {
+    serde_json::from_slice::<Call<IgnoredAny>>(json).is_ok()
+}
+
+/// The error of a call without a `method`, which isn't sent.
+pub(crate) const NO_METHOD: &str = "the type of the method must serialize as an object with \
+    `method` and `parameters`, as an enum with `#[serde(tag = \"method\", content = \
+    \"parameters\")]` does";
 
 /// The error of a call with conflicting flags, which is neither sent nor received.
 const CONFLICTING_FLAGS: &str = "a call may set at most one of `oneway`, `more` and `upgrade`";

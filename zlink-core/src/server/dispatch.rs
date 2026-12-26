@@ -2,12 +2,12 @@
 //! call before deserializing its parameters. Not part of the public API.
 
 use alloc::boxed::Box;
-use core::{fmt, marker::PhantomData};
 
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize,
     de::{
-        self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
+        self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor,
+        value::{MapAccessDeserializer, MapDeserializer},
     },
 };
 use serde_json::value::RawValue;
@@ -92,23 +92,24 @@ where
                 value: None,
                 inner,
             })),
-            Rest::Parameters(parameters) => T::deserialize(MapAccessDeserializer::new(Read {
-                method,
-                value: None,
-                parameters,
-                error: PhantomData,
-            })),
+            Rest::Parameters(parameters) => {
+                let parameters = parameters.map(|parameters| ("parameters", parameters));
+
+                T::deserialize(MapAccessDeserializer::new(Replay {
+                    method,
+                    value: None,
+                    inner: MapDeserializer::<_, serde_json::Error>::new(parameters.into_iter()),
+                }))
+                .map_err(de::Error::custom)
+            }
         }
     }
 
     /// Skip what's left of the call, whose method no interface has, and give the name of that
     /// method.
     pub fn skip(self) -> Result<CheapStr<'de>, A::Error> {
-        if let Rest::Map(mut rest) = self.rest {
-            while rest
-                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
-                .is_some()
-            {}
+        if let Rest::Map(rest) = self.rest {
+            de::IgnoredAny.visit_map(rest)?;
         }
 
         Ok(self.method)
@@ -117,11 +118,14 @@ where
 
 /// Whether `method`, a fully-qualified method name, is a method of `interface`.
 pub fn has_method(interface: &idl::Interface<'_>, method: &str) -> bool {
-    let Some((name, member)) = method.rsplit_once('.') else {
+    let Some(member) = method
+        .strip_prefix(interface.name().as_str())
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
         return false;
     };
 
-    interface.name().as_str() == name && interface.methods().any(|m| m.name().as_str() == member)
+    interface.methods().any(|m| m.name().as_str() == member)
 }
 
 /// The name of the interface of `method`, a fully-qualified method name, if it has one.
@@ -167,37 +171,13 @@ enum Rest<'de, A> {
 
 /// The name of a field of a method call. Reading it never allocates, whichever way the
 /// deserializer hands the name over.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
 enum Key {
     Method,
     Parameters,
+    #[serde(other)]
     Other,
-}
-
-impl<'de> Deserialize<'de> for Key {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct KeyVisitor;
-
-        impl Visitor<'_> for KeyVisitor {
-            type Value = Key;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the name of a field")
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(match v {
-                    "method" => Key::Method,
-                    "parameters" => Key::Parameters,
-                    _ => Key::Other,
-                })
-            }
-        }
-
-        deserializer.deserialize_identifier(KeyVisitor)
-    }
 }
 
 /// A map that gives the `method` field of a call again, then the fields after it, from `inner`.
@@ -238,57 +218,11 @@ where
     }
 }
 
-/// A map that gives the `method` field of a call that was read in full, then its `parameters`.
-struct Read<'a, 'de, E> {
-    /// The method, until its key is given.
-    method: Option<&'a CheapStr<'de>>,
-    /// The method, between its key and its value.
-    value: Option<&'a CheapStr<'de>>,
-    parameters: Option<&'de RawValue>,
-    error: PhantomData<E>,
-}
-
-impl<'de, E> MapAccess<'de> for Read<'_, 'de, E>
-where
-    E: de::Error,
-{
-    type Error = E;
-
-    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, E>
-    where
-        K: DeserializeSeed<'de>,
-    {
-        let key = match self.method.take() {
-            Some(method) => {
-                self.value = Some(method);
-                "method"
-            }
-            None if self.parameters.is_some() => "parameters",
-            None => return Ok(None),
-        };
-
-        seed.deserialize(key.into_deserializer()).map(Some)
-    }
-
-    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, E>
-    where
-        V: DeserializeSeed<'de>,
-    {
-        if let Some(method) = self.value.take() {
-            return deserialize_name(method, seed);
-        }
-        let Some(parameters) = self.parameters.take() else {
-            return Err(E::custom("value of a method call requested before its key"));
-        };
-
-        seed.deserialize(&mut serde_json::Deserializer::from_str(parameters.get()))
-            .map_err(E::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use serde::Deserialize;
+    use core::{fmt, marker::PhantomData};
+
+    use serde::{Deserializer, de::Visitor};
 
     use super::*;
     use crate::{Call, varlink_service};

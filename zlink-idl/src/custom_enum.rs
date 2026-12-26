@@ -6,7 +6,10 @@ use alloc::vec::Vec;
 
 use zlink_names::TypeName;
 
-use super::{EnumVariant, List};
+use super::{
+    EnumVariant, List,
+    display::{Comments, Variants},
+};
 
 /// An enum type definition in Varlink IDL (enum-like with named variants).
 #[derive(Debug, Clone, Eq)]
@@ -83,44 +86,10 @@ impl<'a> CustomEnum<'a> {
 
 impl<'a> fmt::Display for CustomEnum<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Comments first
-        for comment in self.comments.iter() {
-            writeln!(f, "{comment}")?;
-        }
+        Comments(&self.comments).fmt(f)?;
+        write!(f, "type {} ", self.name)?;
 
-        // Check if any variant has comments to determine formatting
-        let has_variant_comments = self.variants.iter().any(|v| v.has_comments());
-
-        if has_variant_comments {
-            // Multi-line format when any variant has comments
-            writeln!(f, "type {} (", self.name)?;
-            let last = self.variants.len().saturating_sub(1);
-            for (i, variant) in self.variants.iter().enumerate() {
-                // Write comments first
-                for comment in variant.comments() {
-                    writeln!(f, "\t{}", comment)?;
-                }
-                // Then write the variant name
-                if i == last {
-                    writeln!(f, "\t{}", variant.name())?;
-                } else {
-                    writeln!(f, "\t{},", variant.name())?;
-                }
-            }
-            write!(f, ")")
-        } else {
-            // Single-line format when no variants have comments
-            write!(f, "type {} (", self.name)?;
-            let mut first = true;
-            for variant in self.variants.iter() {
-                if !first {
-                    write!(f, ", ")?;
-                }
-                first = false;
-                write!(f, "{}", variant)?;
-            }
-            write!(f, ")")
-        }
+        Variants(&self.variants).fmt(f)
     }
 }
 

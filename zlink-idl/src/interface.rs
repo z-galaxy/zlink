@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use zlink_names::InterfaceName;
 
-use super::List;
+use super::{List, display::Comments};
 
 /// A Varlink interface definition.
 #[derive(Debug, Clone, Eq)]
@@ -105,10 +105,7 @@ impl<'a> Interface<'a> {
 
 impl<'a> fmt::Display for Interface<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Comments first
-        for comment in self.comments.iter() {
-            writeln!(f, "{comment}")?;
-        }
+        Comments(&self.comments).fmt(f)?;
         write!(f, "interface {}", self.name)?;
         for custom_type in self.custom_types.iter() {
             write!(f, "\n\n{custom_type}")?;

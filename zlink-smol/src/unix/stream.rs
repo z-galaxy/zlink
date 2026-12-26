@@ -1,3 +1,4 @@
+use super::read_with;
 #[cfg(target_os = "linux")]
 use crate::unix_utils::{self, SocketRole};
 use crate::{
@@ -85,7 +86,6 @@ impl TryFrom<StdUnixStream> for Stream {
     type Error = crate::Error;
 
     fn try_from(stream: StdUnixStream) -> Result<Self> {
-        stream.set_nonblocking(true)?;
         Async::new(stream)?.try_into()
     }
 }
@@ -110,46 +110,22 @@ pub struct ReadHalf(Arc<Async<StdUnixStream>>);
 
 impl socket::ReadHalf for ReadHalf {
     async fn read(&mut self, buf: &mut [u8]) -> Result<ReadResult> {
-        self.recv(buf, |stream, buf| crate::unix_utils::recvmsg(stream, buf))
+        read_with(&self.0, |stream| crate::unix_utils::recvmsg(stream, buf))
             .await
+            .map_err(Into::into)
     }
 
     async fn read_without_fds(&mut self, buf: &mut [u8]) -> Result<ReadResult> {
-        self.recv(buf, |stream, buf| {
+        read_with(&self.0, |stream| {
             crate::unix_utils::recvmsg_without_fds(stream, buf)
         })
         .await
+        .map_err(Into::into)
     }
 
     #[cfg(target_os = "linux")]
     fn set_pass_fds(&self, pass: bool) -> Result<()> {
         unix_utils::set_pass_fds(self, pass).map_err(Into::into)
-    }
-}
-
-impl ReadHalf {
-    // Reads into `buf` with `recv`, once the socket is readable.
-    async fn recv<Recv>(&mut self, buf: &mut [u8], recv: Recv) -> Result<ReadResult>
-    where
-        Recv: Fn(&StdUnixStream, &mut [u8]) -> std::io::Result<ReadResult>,
-    {
-        use std::{future::poll_fn, task::Poll};
-
-        poll_fn(|cx| {
-            loop {
-                match recv(self.0.get_ref(), buf) {
-                    Ok(result) => return Poll::Ready(Ok(result)),
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        match self.0.poll_readable(cx) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(res) => res?,
-                        }
-                    }
-                    Err(e) => return Poll::Ready(Err(e.into())),
-                }
-            }
-        })
-        .await
     }
 }
 
@@ -172,31 +148,21 @@ impl socket::WriteHalf for WriteHalf {
         fds: &[impl AsFd],
         #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
     ) -> Result<usize> {
-        use std::{future::poll_fn, task::Poll};
-
         // Convert to BorrowedFd for zocket.
         let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
 
-        poll_fn(|cx| {
-            loop {
-                match crate::unix_utils::sendmsg(
-                    self.0.as_ref(),
+        self.0
+            .write_with(|stream| {
+                crate::unix_utils::sendmsg(
+                    stream,
                     buf,
                     &fds,
                     #[cfg(target_os = "linux")]
                     creds,
-                ) {
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        match self.0.poll_writable(cx) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(res) => res?,
-                        }
-                    }
-                    v => return Poll::Ready(v.map_err(Into::into)),
-                }
-            }
-        })
-        .await
+                )
+            })
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -211,7 +177,7 @@ impl socket::UnixSocket for WriteHalf {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::fds::{peer_closed, send_fd};
+    use crate::test_utils::fds::{check_open, peer_closed, send_fd};
     use socket::IntoStd;
 
     /// The std socket that a stream is given up as is open both ways.
@@ -275,18 +241,5 @@ mod tests {
         check_refused(send_fd(&theirs));
         socket::ReadHalf::set_pass_fds(&read, true).unwrap();
         send_fd(&theirs).unwrap();
-    }
-
-    /// Check that `ours` and `theirs`, the two ends of a connected pair, are both open both ways.
-    fn check_open(ours: StdUnixStream, theirs: StdUnixStream) {
-        use std::io::{Read, Write};
-
-        ours.set_nonblocking(false).unwrap();
-        for (mut from, mut to) in [(&ours, &theirs), (&theirs, &ours)] {
-            from.write_all(b"ping").unwrap();
-            let mut buf = [0; 4];
-            to.read_exact(&mut buf).unwrap();
-            assert_eq!(&buf, b"ping");
-        }
     }
 }

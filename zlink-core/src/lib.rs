@@ -49,6 +49,9 @@ pub mod notified;
 pub use call::Call;
 #[doc(hidden)]
 pub use call::OptionalParams;
+#[cfg(feature = "proxy")]
+#[doc(hidden)]
+pub use call::ProxyCall;
 pub mod reply;
 pub use reply::Reply;
 #[cfg(feature = "std")]
@@ -81,9 +84,6 @@ pub mod varlink_service;
 #[cfg(feature = "proxy")]
 pub use zlink_macros::proxy;
 
-#[cfg(feature = "service")]
-#[allow(deprecated)]
-pub use zlink_macros::service;
 #[cfg(feature = "service")]
 pub use zlink_macros::{Service, interface};
 

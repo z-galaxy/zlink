@@ -1,12 +1,12 @@
 //! A reply as a connection receives it.
 
-use alloc::string::String;
 use core::{fmt, marker::PhantomData};
 
 use serde::{
     Deserialize, Deserializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
 };
+use zcheapstr::CheapStr;
 
 /// A reply as a connection receives it, successful or not.
 ///
@@ -14,13 +14,13 @@ use serde::{
 /// Varlink specification has the connection be closed on such a reply. The vendor extensions are
 /// ignored, as the specification recommends.
 #[derive(Debug)]
-pub(crate) struct Received<Params> {
-    pub(crate) error: Option<String>,
+pub(crate) struct Received<'a, Params> {
+    pub(crate) error: Option<CheapStr<'a>>,
     pub(crate) parameters: Option<Params>,
     pub(crate) continues: Option<bool>,
 }
 
-impl<'de, Params> Deserialize<'de> for Received<Params>
+impl<'de, Params> Deserialize<'de> for Received<'de, Params>
 where
     Params: Deserialize<'de>,
 {
@@ -38,7 +38,7 @@ impl<'de, Params> Visitor<'de> for ReceivedVisitor<Params>
 where
     Params: Deserialize<'de>,
 {
-    type Value = Received<Params>;
+    type Value = Received<'de, Params>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a reply")
@@ -61,6 +61,11 @@ where
                 Member::Error => error = Some(map.next_value()?),
                 Member::Parameters if parameters.is_some() => {
                     return Err(de::Error::duplicate_field("parameters"));
+                }
+                // Only the type of the error can tell what these are.
+                Member::Parameters if matches!(error, Some(Some(_))) => {
+                    map.next_value::<IgnoredAny>()?;
+                    parameters = Some(None);
                 }
                 Member::Parameters => parameters = Some(map.next_value()?),
                 Member::Continues if continues.is_some() => {
@@ -98,36 +103,20 @@ impl<'de> Deserialize<'de> for Member {
     where
         D: Deserializer<'de>,
     {
-        struct MemberVisitor;
-
-        impl Visitor<'_> for MemberVisitor {
-            type Value = Member;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the name of a member of a reply")
+        let name = CheapStr::deserialize(deserializer)?;
+        let member = match &*name {
+            "error" => Member::Error,
+            "parameters" => Member::Parameters,
+            "continues" => Member::Continues,
+            _ if name.contains('.') => Member::Extension,
+            _ => {
+                return Err(de::Error::unknown_field(
+                    &name,
+                    &["error", "parameters", "continues"],
+                ));
             }
+        };
 
-            fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                let member = match name {
-                    "error" => Member::Error,
-                    "parameters" => Member::Parameters,
-                    "continues" => Member::Continues,
-                    _ if name.contains('.') => Member::Extension,
-                    _ => {
-                        return Err(E::unknown_field(
-                            name,
-                            &["error", "parameters", "continues"],
-                        ));
-                    }
-                };
-
-                Ok(member)
-            }
-        }
-
-        deserializer.deserialize_identifier(MemberVisitor)
+        Ok(member)
     }
 }

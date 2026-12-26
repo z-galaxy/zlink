@@ -3,14 +3,14 @@ use quote::quote;
 use std::collections::HashMap;
 use syn::{Error, FnArg, ItemTrait, Lit, Pat, TraitItem, parse::Parser, parse2};
 
-mod chain_extension;
-mod chain_method;
+mod call;
+mod chain;
 mod method_impl;
 mod types;
 mod utils;
 
-use chain_extension::generate_chain_extension_method;
-use chain_method::generate_chain_method;
+use call::generate_call_args;
+use chain::{can_chain, generate_chain_extension_method, generate_chain_method};
 use method_impl::generate_method_impl;
 use types::{ArgInfo, MethodAttrs};
 use utils::{ParamAttrs, build_combined_where_clause, extract_param_attrs, resolve_method_path};
@@ -67,50 +67,38 @@ fn proxy_impl(attr: TokenStream, input: TokenStream) -> Result<TokenStream, Erro
                 }
             }
 
-            // The arguments, which all the methods generated for this one take.
+            // The arguments, which all the methods generated for this one take, and the call that
+            // all of them make.
             let arg_infos = ArgInfo::extract(method, &param_attrs_map, rename_all)?;
-
-            // Generate chain extension method
-            let (extension_method, extension_impl) = generate_chain_extension_method(
-                method,
-                &arg_infos,
-                &method_path,
-                &trait_def.generics,
-                &method_attrs,
-                &crate_path,
-            )?;
-            if !extension_method.is_empty() {
-                chain_extension_methods.push(extension_method);
-            }
-            if !extension_impl.is_empty() {
-                chain_extension_impls.push(extension_impl);
-            }
+            validate_method(method, &arg_infos, &method_attrs)?;
+            let call_args =
+                generate_call_args(method, &arg_infos, &method_path, &method_attrs, &crate_path);
 
             // Generate regular method implementation
-            let method_impl = generate_method_impl(
-                method,
-                &arg_infos,
-                &method_path,
-                &trait_def.generics,
-                &method_attrs,
-                &crate_path,
-            )?;
+            let method_impl = generate_method_impl(method, &call_args, &method_attrs, &crate_path)?;
             methods.push(method_impl);
 
-            // Generate chain method
-            let (chain_trait, chain_impl) = generate_chain_method(
-                method,
-                &arg_infos,
-                &method_path,
-                &trait_def.generics,
-                &method_attrs,
-                &crate_path,
-            )?;
-            if !chain_trait.is_empty() {
-                chain_method_traits.push(chain_trait);
+            if !can_chain(method, &method_attrs)? {
+                continue;
             }
-            if !chain_impl.is_empty() {
-                chain_method_impls.push(chain_impl);
+
+            // Generate chain method
+            let (chain_trait, chain_impl) =
+                generate_chain_method(method, &arg_infos, &call_args, &crate_path);
+            chain_method_traits.push(chain_trait);
+            chain_method_impls.push(chain_impl);
+
+            // Generate chain extension method, which streaming methods don't have.
+            if !method_attrs.is_streaming {
+                let (extension_method, extension_impl) = generate_chain_extension_method(
+                    method,
+                    &trait_def.generics,
+                    &arg_infos,
+                    &call_args,
+                    &crate_path,
+                );
+                chain_extension_methods.push(extension_method);
+                chain_extension_impls.push(extension_impl);
             }
         }
     }
@@ -221,6 +209,61 @@ fn validate_trait(trait_def: &ItemTrait) -> Result<(), Error> {
             "proxy macro only supports traits with method definitions",
         ));
     }
+    Ok(())
+}
+
+/// Check that the attributes of `method` and those of its parameters go together.
+fn validate_method(
+    method: &syn::TraitItemFn,
+    arg_infos: &[ArgInfo<'_>],
+    method_attrs: &MethodAttrs,
+) -> Result<(), Error> {
+    // Check for incompatible attributes
+    if method_attrs.is_streaming && method_attrs.is_oneway {
+        return Err(Error::new_spanned(
+            &method.sig,
+            "method cannot be both streaming (`more`) and oneway (`oneway`)",
+        ));
+    }
+    if method_attrs.is_oneway && method_attrs.return_fds {
+        return Err(Error::new_spanned(
+            &method.sig,
+            "method cannot be both oneway (`oneway`) and return file descriptors (`return_fds`)",
+        ));
+    }
+    if method_attrs.is_upgrade && method_attrs.is_streaming {
+        return Err(Error::new_spanned(
+            &method.sig,
+            "method cannot be both upgrade (`upgrade`) and streaming (`more`)",
+        ));
+    }
+    if method_attrs.is_upgrade && method_attrs.is_oneway {
+        return Err(Error::new_spanned(
+            &method.sig,
+            "method cannot be both upgrade (`upgrade`) and oneway (`oneway`)",
+        ));
+    }
+
+    // Validate FD parameters
+    let num_fds_params = arg_infos.iter().filter(|info| info.is_fds).count();
+    if num_fds_params > 1 {
+        return Err(Error::new_spanned(
+            &method.sig,
+            "method can have at most one parameter marked with #[zlink(fds)]",
+        ));
+    }
+
+    // Validate that FD attributes require the `std` feature
+    #[cfg(not(feature = "std"))]
+    {
+        if num_fds_params > 0 || method_attrs.return_fds {
+            return Err(Error::new_spanned(
+                &method.sig,
+                "FD-related attributes (`#[zlink(fds)]` and `#[zlink(return_fds)]`) require the `std` feature to be enabled.",
+            ));
+        }
+    }
+
     Ok(())
 }
 

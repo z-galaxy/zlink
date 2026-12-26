@@ -2,9 +2,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Attribute, Error, FnArg, Meta, Pat};
 
-use super::utils::{
-    ParamAttrs, convert_to_single_lifetime, resolve_serialized_name, type_contains_lifetime,
-};
+use super::utils::{ParamAttrs, resolve_serialized_name};
 use crate::utils::{extract_zlink_attrs, is_option_type, parse_rename_value};
 
 /// Attributes that can be applied to proxy methods via #[zlink(...)].
@@ -70,13 +68,26 @@ impl MethodAttrs {
 
         Ok(method_attrs)
     }
+
+    /// The setters of the flags of the calls of the method, such as `.set_oneway(true)`.
+    pub(super) fn call_flags(&self) -> TokenStream {
+        [
+            (self.is_streaming, quote! { .set_more(true) }),
+            (self.is_oneway, quote! { .set_oneway(true) }),
+            (self.is_upgrade, quote! { .set_upgrade(true) }),
+            // Has the connection receive the file descriptors of the replies.
+            (self.return_fds, quote! { .set_return_fds(true) }),
+        ]
+        .into_iter()
+        .filter_map(|(is_set, setter)| is_set.then_some(setter))
+        .collect()
+    }
 }
 
 /// Information about a method argument.
 pub(super) struct ArgInfo<'a> {
     pub name: &'a syn::Ident,
-    pub ty_for_params: syn::Type,
-    pub has_lifetime: bool,
+    pub ty: &'a syn::Type,
     pub is_optional: bool,
     pub serialized_name: Option<String>,
     pub is_fds: bool,
@@ -90,8 +101,6 @@ impl<'a> ArgInfo<'a> {
         param_attrs_map: &std::collections::HashMap<String, ParamAttrs>,
         rename_all: Option<crate::naming::RenameAll>,
     ) -> Result<Vec<Self>, Error> {
-        let has_explicit_lifetimes = method.sig.generics.lifetimes().next().is_some();
-
         method
             .sig
             .inputs
@@ -106,7 +115,7 @@ impl<'a> ArgInfo<'a> {
                 };
 
                 let name = &pat_ident.ident;
-                let ty = &pat_type.ty;
+                let ty = &*pat_type.ty;
 
                 // Get pre-extracted parameter attributes
                 let param_attrs = param_attrs_map.get(&name.to_string());
@@ -119,21 +128,10 @@ impl<'a> ArgInfo<'a> {
                 // Check if the type is optional
                 let is_optional = is_option_type(ty);
 
-                // Only convert to single lifetime if there are no explicit lifetimes
-                let ty_for_params = if has_explicit_lifetimes {
-                    (**ty).clone()
-                } else {
-                    convert_to_single_lifetime(ty)
-                };
-
-                // Check if this argument has lifetimes
-                let has_lifetime = type_contains_lifetime(&ty_for_params);
-
                 Some(Ok(ArgInfo {
                     name,
-                    ty_for_params,
+                    ty,
                     is_optional,
-                    has_lifetime,
                     serialized_name,
                     is_fds,
                 }))
@@ -141,21 +139,36 @@ impl<'a> ArgInfo<'a> {
             .collect()
     }
 
-    /// The serde attributes of the field that the argument goes in: the name of the parameter,
-    /// where it isn't that of the field, and, for an optional argument, that the parameter is left
-    /// out of the call while it's `None`, as a service that doesn't have it, such as one of an
-    /// earlier version of its interface, refuses it, even as `null`.
-    pub(super) fn serde_attrs(&self) -> TokenStream {
-        if let Some(ref renamed) = self.serialized_name {
-            if self.is_optional {
-                quote! { #[serde(rename = #renamed, skip_serializing_if = "Option::is_none")] }
-            } else {
-                quote! { #[serde(rename = #renamed)] }
+    /// The argument, for the signatures of the methods of chains.
+    pub(super) fn arg(&self) -> TokenStream {
+        let Self { name, ty, .. } = self;
+
+        quote! { #name: #ty }
+    }
+
+    /// The field that the argument goes in, whose type is the type parameter `ty`, or an `Option`
+    /// of it for an optional argument.
+    ///
+    /// The field of an optional argument is left out of the call while it's `None`, as a service
+    /// that doesn't have the parameter, such as one of an earlier version of its interface, refuses
+    /// it, even as `null`.
+    pub(super) fn field(&self, ty: &syn::Ident) -> TokenStream {
+        let name = self.name;
+        let rename = self
+            .serialized_name
+            .as_ref()
+            .map(|renamed| quote! { #[serde(rename = #renamed)] });
+        if self.is_optional {
+            quote! {
+                #rename
+                #[serde(skip_serializing_if = "Option::is_none")]
+                #name: Option<#ty>
             }
-        } else if self.is_optional {
-            quote! { #[serde(skip_serializing_if = "Option::is_none")] }
         } else {
-            quote! {}
+            quote! {
+                #rename
+                #name: #ty
+            }
         }
     }
 }
