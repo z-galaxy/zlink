@@ -183,7 +183,7 @@ impl CodeGenerator {
         }
 
         let field_name = field.name().to_snake_case();
-        let rust_type = self.type_to_rust(field.ty())?;
+        let rust_type = type_to_rust(field.ty());
 
         // Rename the field unless its identifier is spelled like its name. A raw identifier isn't,
         // although serde strips the `r#`.
@@ -285,9 +285,9 @@ impl CodeGenerator {
                     let field_name = output.name().to_snake_case();
                     // Use reference types for output parameters where appropriate
                     let rust_type = if needs_lifetime {
-                        self.type_to_rust_output(output.ty())?
+                        type_to_rust_output(output.ty())
                     } else {
-                        self.type_to_rust(output.ty())?
+                        type_to_rust(output.ty())
                     };
 
                     // Add #[serde(borrow)] for fields that need it
@@ -358,7 +358,7 @@ impl CodeGenerator {
             let param_name = param.name().to_snake_case();
             let safe_param_name = rust_ident(&param_name);
             // Use references for parameters that can be borrowed
-            let rust_type = self.type_to_rust_param(param.ty())?;
+            let rust_type = type_to_rust_param(param.ty());
 
             write!(&mut params, ",")?;
             // Add parameter with potential rename attribute.
@@ -452,7 +452,7 @@ impl CodeGenerator {
         }
 
         let field_name = field.name().to_snake_case();
-        let rust_type = self.type_to_rust(field.ty())?;
+        let rust_type = type_to_rust(field.ty());
 
         // Rename the field unless its identifier is spelled like its name. A raw identifier isn't,
         // although the `ReplyError` derive strips the `r#`.
@@ -470,18 +470,6 @@ impl CodeGenerator {
         self.writeln(&format!("{}: {},", safe_field_name, rust_type))?;
 
         Ok(())
-    }
-
-    fn type_to_rust(&self, ty: &Type) -> Result<String> {
-        type_to_rust(ty)
-    }
-
-    fn type_to_rust_param(&self, ty: &Type) -> Result<String> {
-        type_to_rust_param(ty)
-    }
-
-    fn type_to_rust_output(&self, ty: &Type) -> Result<String> {
-        type_to_rust_output(ty)
     }
 
     fn writeln(&mut self, s: &str) -> Result<()> {
@@ -629,8 +617,8 @@ const MORE_REQUIRED: &str = "[Requires 'more' flag]";
 const UPGRADE_SUPPORTED: &str = "[Supports 'upgrade' flag]";
 const UPGRADE_REQUIRED: &str = "[Requires 'upgrade' flag]";
 
-fn type_to_rust(ty: &Type) -> Result<String> {
-    Ok(match ty {
+fn type_to_rust(ty: &Type) -> String {
+    match ty {
         Type::Bool => "bool".to_string(),
         Type::Int => "i64".to_string(),
         Type::Float => "f64".to_string(),
@@ -646,25 +634,25 @@ fn type_to_rust(ty: &Type) -> Result<String> {
             "String".to_string()
         }
         Type::Array(elem_type) => {
-            let elem_rust = type_to_rust(elem_type.inner())?;
+            let elem_rust = type_to_rust(elem_type.inner());
             format!("Vec<{}>", elem_rust)
         }
         Type::Map(value_type) => {
-            let value_rust = type_to_rust(value_type.inner())?;
+            let value_rust = type_to_rust(value_type.inner());
             format!("std::collections::HashMap<String, {}>", value_rust)
         }
         Type::ForeignObject => "serde_json::Value".to_string(),
         Type::Optional(inner_type) => {
-            let inner_rust = type_to_rust(inner_type.inner())?;
+            let inner_rust = type_to_rust(inner_type.inner());
             format!("Option<{}>", inner_rust)
         }
         Type::Custom(name) => custom_type_name(name),
         Type::Any => "serde_json::Value".to_string(),
-    })
+    }
 }
 
-fn type_to_rust_param(ty: &Type) -> Result<String> {
-    Ok(match ty {
+fn type_to_rust_param(ty: &Type) -> String {
+    match ty {
         Type::Bool => "bool".to_string(),
         Type::Int => "i64".to_string(),
         Type::Float => "f64".to_string(),
@@ -679,29 +667,29 @@ fn type_to_rust_param(ty: &Type) -> Result<String> {
         }
         Type::Array(elem_type) => {
             // Use slice for array parameters with proper string handling
-            let elem_rust = type_to_rust_param_elem(elem_type.inner())?;
+            let elem_rust = type_to_rust_param_elem(elem_type.inner());
             format!("&[{}]", elem_rust)
         }
         Type::Map(value_type) => {
             // Use reference for map parameters with proper string handling
-            let value_rust = type_to_rust_param_elem(value_type.inner())?;
+            let value_rust = type_to_rust_param_elem(value_type.inner());
             format!("&std::collections::HashMap<&str, {}>", value_rust)
         }
         Type::ForeignObject => "&serde_json::Value".to_string(),
         Type::Optional(inner_type) => {
-            let inner_rust = type_to_rust_param(inner_type.inner())?;
+            let inner_rust = type_to_rust_param(inner_type.inner());
             // For optional parameters, always wrap in Option
             format!("Option<{}>", inner_rust)
         }
         Type::Custom(name) => format!("&{}", custom_type_name(name)),
         Type::Any => "&serde_json::Value".to_string(),
-    })
+    }
 }
 
 // Helper function to get the proper type for collection elements in parameters.
 // Ensures strings always use &str instead of String.
-fn type_to_rust_param_elem(ty: &Type) -> Result<String> {
-    Ok(match ty {
+fn type_to_rust_param_elem(ty: &Type) -> String {
+    match ty {
         Type::Bool => "bool".to_string(),
         Type::Int => "i64".to_string(),
         Type::Float => "f64".to_string(),
@@ -709,25 +697,25 @@ fn type_to_rust_param_elem(ty: &Type) -> Result<String> {
         Type::Object(_fields) => "serde_json::Value".to_string(),
         Type::Enum(_variants) => "&str".to_string(),
         Type::Array(elem_type) => {
-            let elem_rust = type_to_rust_param_elem(elem_type.inner())?;
+            let elem_rust = type_to_rust_param_elem(elem_type.inner());
             format!("Vec<{}>", elem_rust)
         }
         Type::Map(value_type) => {
-            let value_rust = type_to_rust_param_elem(value_type.inner())?;
+            let value_rust = type_to_rust_param_elem(value_type.inner());
             format!("std::collections::HashMap<&str, {}>", value_rust)
         }
         Type::ForeignObject => "serde_json::Value".to_string(),
         Type::Any => "serde_json::Value".to_string(),
         Type::Optional(inner_type) => {
-            let inner_rust = type_to_rust_param_elem(inner_type.inner())?;
+            let inner_rust = type_to_rust_param_elem(inner_type.inner());
             format!("Option<{}>", inner_rust)
         }
         Type::Custom(name) => custom_type_name(name),
-    })
+    }
 }
 
-fn type_to_rust_output(ty: &Type) -> Result<String> {
-    Ok(match ty {
+fn type_to_rust_output(ty: &Type) -> String {
+    match ty {
         Type::Bool => "bool".to_string(),
         Type::Int => "i64".to_string(),
         Type::Float => "f64".to_string(),
@@ -745,7 +733,7 @@ fn type_to_rust_output(ty: &Type) -> Result<String> {
             let elem_rust = match elem_type.inner() {
                 Type::String => "&'a str".to_string(),
                 Type::Enum(_) => "&'a str".to_string(),
-                _ => type_to_rust(elem_type.inner())?,
+                _ => type_to_rust(elem_type.inner()),
             };
             format!("Vec<{}>", elem_rust)
         }
@@ -754,7 +742,7 @@ fn type_to_rust_output(ty: &Type) -> Result<String> {
             let value_rust = match value_type.inner() {
                 Type::String => "&'a str".to_string(),
                 Type::Enum(_) => "&'a str".to_string(),
-                _ => type_to_rust(value_type.inner())?,
+                _ => type_to_rust(value_type.inner()),
             };
             format!("std::collections::HashMap<&'a str, {}>", value_rust)
         }
@@ -763,11 +751,11 @@ fn type_to_rust_output(ty: &Type) -> Result<String> {
         Type::Optional(inner_type) => {
             // For optional outputs, recursively apply type_to_rust_output to maintain
             // correct reference types for strings within collections
-            let inner_rust = type_to_rust_output(inner_type.inner())?;
+            let inner_rust = type_to_rust_output(inner_type.inner());
             format!("Option<{}>", inner_rust)
         }
         Type::Custom(name) => custom_type_name(name),
-    })
+    }
 }
 
 /// The Rust name of the custom type `name`.
