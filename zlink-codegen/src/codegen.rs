@@ -291,7 +291,7 @@ impl CodeGenerator {
                     };
 
                     // Add #[serde(borrow)] for fields that need it
-                    if needs_lifetime && type_needs_borrow(output.ty()) {
+                    if borrows(&rust_type) {
                         self.writeln("#[serde(borrow)]")?;
                     }
 
@@ -509,7 +509,10 @@ fn output_needs_lifetime(method: &Method<'_>, flags: MethodFlags) -> bool {
     // The outputs of the methods taking flags are owned: the replies of a stream must be, and the
     // caller of an upgrade takes the connection apart right after the reply, which a reply
     // borrowing from the connection would prevent.
-    !flags.is_flagged() && method.outputs().any(|o| type_needs_lifetime(o.ty()))
+    !flags.is_flagged()
+        && method
+            .outputs()
+            .any(|output| borrows(&type_to_rust_output(output.ty())))
 }
 
 /// The flags that a method supports or requires.
@@ -668,6 +671,11 @@ fn type_to_rust_output(ty: &Type) -> String {
     }
 }
 
+/// Whether the `rust_type` of a field of an output struct borrows from the connection.
+fn borrows(rust_type: &str) -> bool {
+    rust_type.contains("&'a ")
+}
+
 /// The Rust name of the custom type `name`.
 ///
 /// The definition of the type and every reference to it get the name from here, so they agree.
@@ -678,34 +686,6 @@ fn custom_type_name(name: &str) -> String {
 fn interface_name_to_rust(name: &str) -> String {
     // Convert interface name like "org.example.Interface" to "Interface".
     name.split('.').next_back().unwrap_or(name).to_pascal_case()
-}
-
-fn type_needs_lifetime(ty: &Type) -> bool {
-    match ty {
-        Type::String => true,
-        Type::Enum(_) => true, // Anonymous enums use &'a str
-        Type::Array(inner) => type_needs_lifetime(inner.inner()),
-        Type::Map(_) => {
-            // Maps always need lifetime because keys are &'a str
-            true
-        }
-        Type::Optional(inner) => type_needs_lifetime(inner.inner()),
-        _ => false,
-    }
-}
-
-fn type_needs_borrow(ty: &Type) -> bool {
-    match ty {
-        Type::String => true,
-        Type::Enum(_) => true, // Anonymous enums use &'a str
-        Type::Array(inner) => type_needs_borrow(inner.inner()),
-        Type::Map(_) => {
-            // Maps always need borrow because keys are &'a str
-            true
-        }
-        Type::Optional(inner) => type_needs_borrow(inner.inner()),
-        _ => false,
-    }
 }
 
 /// Convert snake_case to PascalCase, the way the `proxy` macro does to name the Varlink method of a
