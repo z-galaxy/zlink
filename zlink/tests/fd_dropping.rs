@@ -6,15 +6,14 @@
 
 #![cfg(all(feature = "server", target_os = "linux"))]
 
+mod fd_limit;
+
 use std::{
     fs::File,
-    io,
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::fs::MetadataExt,
-    },
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
 };
 
+use fd_limit::{lowest_free_fd, set_fd_limit};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use zlink::{Call, Listener};
@@ -56,13 +55,7 @@ async fn a_message_gets_all_of_its_fds_or_none() {
     // Let the process open only one more file descriptor, so that the kernel passes one of the
     // three of the second call, and drops the others. Only if that one is closed can the server
     // receive the one of the third call.
-    let free = lowest_free_fd();
-    let limit = fd_limit();
-    let lowered = libc::rlimit {
-        rlim_cur: (free + 1) as libc::rlim_t,
-        ..limit
-    };
-    set_fd_limit(&lowered);
+    let limit = set_fd_limit(lowest_free_fd() + 1);
     let received = async {
         let mut received = vec![];
         for _ in 0..3 {
@@ -74,7 +67,7 @@ async fn a_message_gets_all_of_its_fds_or_none() {
         Ok::<_, zlink::Error>(received)
     }
     .await;
-    set_fd_limit(&limit);
+    set_fd_limit(limit);
 
     let mut received = received.unwrap().into_iter();
     let (n, fds) = received.next().unwrap();
@@ -87,32 +80,6 @@ async fn a_message_gets_all_of_its_fds_or_none() {
     assert_eq!(n, 2);
     let inodes: Vec<_> = fds.into_iter().map(inode).collect();
     assert_eq!(inodes, [last_inode]);
-}
-
-/// The number of the next file descriptor that the process opens.
-fn lowest_free_fd() -> u64 {
-    // The kernel gives a file descriptor the lowest number that no other has.
-    File::open("/dev/null").unwrap().as_raw_fd() as u64
-}
-
-/// The limit on the file descriptors that the process can open.
-fn fd_limit() -> libc::rlimit {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is an `rlimit` for `getrlimit` to fill.
-    let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
-
-    limit
-}
-
-/// Set the limit on the file descriptors that the process can open.
-fn set_fd_limit(limit: &libc::rlimit) {
-    // SAFETY: `limit` is an `rlimit`, which `setrlimit` only reads.
-    let ret = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) };
-    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
 }
 
 /// The inode of the file that `fd` is open on.
