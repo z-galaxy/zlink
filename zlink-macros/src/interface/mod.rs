@@ -4,6 +4,7 @@
 mod attrs;
 mod codegen;
 mod method;
+mod reply_enum;
 mod types;
 
 use proc_macro2::TokenStream;

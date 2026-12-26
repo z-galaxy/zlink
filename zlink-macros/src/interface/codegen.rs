@@ -1,6 +1,6 @@
 //! Code generation for the `interface` attribute macro.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, format_ident, quote};
@@ -9,6 +9,7 @@ use syn::{GenericParam, ItemImpl, Type};
 use super::{
     attrs::InterfaceAttrs,
     method::{MethodInfo, StreamInfo},
+    reply_enum::ReplyEnum,
     types::ParamInfo,
 };
 use crate::{
@@ -20,16 +21,13 @@ use crate::{
 struct HandleBodyContext<'a> {
     crate_path: &'a TokenStream,
     method_call_name: &'a Ident,
-    reply_params_name: &'a Ident,
-    reply_error_name: &'a Ident,
-    reply_stream_params_name: &'a Ident,
-    /// The token stream for the resolved `ReplyStreamError` type (either the generated enum or
-    /// the [`Infallible`](crate::service::Infallible) sentinel).
-    reply_stream_error_ty: &'a TokenStream,
+    replies: &'a ReplyEnum<'a>,
+    errors: &'a ReplyEnum<'a>,
+    stream_replies: &'a ReplyEnum<'a>,
+    stream_errors: &'a ReplyEnum<'a>,
+    /// The type of the items of the `ReplyStream`.
+    stream_item_ty: &'a TokenStream,
     reply_stream_name: &'a Ident,
-    error_type_map: &'a HashMap<String, usize>,
-    stream_item_type_map: &'a HashMap<String, usize>,
-    stream_error_type_map: &'a HashMap<String, usize>,
     /// Whether streaming methods require boxing (any uses `impl Trait`).
     needs_stream_boxing: bool,
 }
@@ -62,10 +60,6 @@ pub(super) fn generate_trait_impl(
     // All generated types use `__` prefix to indicate they are internal implementation details.
     let type_name = extract_type_name(self_ty).unwrap_or_else(|| "Interface".to_string());
     let method_call_name = format_ident!("__{}MethodCall", type_name);
-    let reply_params_name = format_ident!("__{}ReplyParams", type_name);
-    let reply_error_name = format_ident!("__{}ReplyError", type_name);
-    let reply_stream_params_name = format_ident!("__{}ReplyStreamParams", type_name);
-    let reply_stream_error_name = format_ident!("__{}ReplyStreamError", type_name);
     let reply_stream_name = format_ident!("__{}ReplyStream", type_name);
     // Type name case is preserved (not uppercased) so that types differing only in case
     // (e.g. `FooBar` and `Foobar`) don't collide on the same generated constant.
@@ -87,17 +81,26 @@ pub(super) fn generate_trait_impl(
         crate_path,
     );
 
-    // Generate the Reply enum for parameters.
-    let reply_params_enum =
-        generate_reply_params_enum(methods_info, &method_call_name, &reply_params_name);
-
-    // Generate the combo ReplyError enum (always include varlink_service::Error).
-    let (reply_error_enum, error_type_map) =
-        generate_reply_error_enum(methods_info, &reply_error_name, crate_path);
-
-    // Error type is always the reply error enum (includes varlink_service::Error).
-    // The lifetime 'ser is used in the Interface trait definition.
-    let error_type: syn::Type = syn::parse_quote!(#reply_error_name<'ser>);
+    // Generate the enums of what the methods reply with.
+    let replies = ReplyEnum::new(
+        format_ident!("__{}ReplyParams", type_name),
+        methods_info.iter().filter_map(|m| m.return_type.as_ref()),
+    );
+    let reply_params_name = &replies.name;
+    // The lifetime of the enum must be used even if no type does.
+    let reply_params_enum = replies.define(quote! {
+        __Unused(::core::marker::PhantomData<&'__ser ()>)
+    });
+    let errors = ReplyEnum::new(
+        format_ident!("__{}ReplyError", type_name),
+        methods_info.iter().filter_map(|m| m.error_type.as_ref()),
+    );
+    let reply_error_name = &errors.name;
+    // The calls that the interface can't handle are refused with the errors of
+    // `org.varlink.service`.
+    let reply_error_enum = errors.define(quote! {
+        VarlinkService(#crate_path::varlink_service::Error<'__ser>)
+    });
 
     // Generate the constant of the interface description.
     let interface_description = generate_interface_description(
@@ -107,38 +110,45 @@ pub(super) fn generate_trait_impl(
         impl_comments,
     );
 
-    // Generate the ReplyStreamParams enum for streaming methods.
-    let (reply_stream_params_enum, stream_item_type_map) =
-        generate_reply_stream_params_enum(methods_info, &reply_stream_params_name);
-
-    // Generate the ReplyStreamError enum (only when at least one streaming method emits errors).
-    let (reply_stream_error_enum, stream_error_type_map) =
-        generate_reply_stream_error_enum(methods_info, &reply_stream_error_name);
-    let reply_stream_error_ty = if stream_error_type_map.is_empty() {
-        quote! { #crate_path::service::Infallible }
-    } else {
-        quote! { #reply_stream_error_name }
-    };
-
-    // Check if any streaming method uses `impl Trait` (requires boxing).
-    let needs_stream_boxing = methods_info
+    // Generate the enums of what the streams of replies yield, if any method returns one. Without
+    // errors, their type is `Infallible`, so that the `Err` of an item can't be.
+    let streams: Vec<_> = methods_info
         .iter()
         .filter_map(|m| m.stream.as_ref())
-        .any(StreamInfo::is_impl_trait);
+        .collect();
+    let stream_replies = ReplyEnum::new(
+        format_ident!("__{}ReplyStreamParams", type_name),
+        streams.iter().map(|s| &s.item_type),
+    );
+    let stream_errors = ReplyEnum::new(
+        format_ident!("__{}ReplyStreamError", type_name),
+        streams.iter().filter_map(|s| s.error_type.as_ref()),
+    );
+    let reply_stream_params_enum = stream_replies.define_for_streams();
+    let reply_stream_params_type = match reply_stream_params_enum {
+        Some(_) => stream_replies.name.to_token_stream(),
+        None => quote! { () },
+    };
+    let reply_stream_error_enum = stream_errors.define_for_streams();
+    let reply_stream_error_type = match reply_stream_error_enum {
+        Some(_) => stream_errors.name.to_token_stream(),
+        None => quote! { #crate_path::service::Infallible },
+    };
+    let stream_item_ty = quote! {
+        #crate_path::service::ReplyStreamItem<#reply_stream_params_type, #reply_stream_error_type>
+    };
 
     // Generate the `handle` method body.
     let handle_body_ctx = HandleBodyContext {
         crate_path,
         method_call_name: &method_call_name,
-        reply_params_name: &reply_params_name,
-        reply_error_name: &reply_error_name,
-        reply_stream_params_name: &reply_stream_params_name,
-        reply_stream_error_ty: &reply_stream_error_ty,
+        replies: &replies,
+        errors: &errors,
+        stream_replies: &stream_replies,
+        stream_errors: &stream_errors,
+        stream_item_ty: &stream_item_ty,
         reply_stream_name: &reply_stream_name,
-        error_type_map: &error_type_map,
-        stream_item_type_map: &stream_item_type_map,
-        stream_error_type_map: &stream_error_type_map,
-        needs_stream_boxing,
+        needs_stream_boxing: streams.iter().any(|s| s.is_impl_trait()),
     };
     let methods_match = generate_methods_match(methods_info, &handle_body_ctx);
 
@@ -188,52 +198,24 @@ pub(super) fn generate_trait_impl(
             #user_predicates
     };
 
-    // Check for streaming methods and determine stream types.
-    let has_streaming_methods = methods_info.iter().any(|m| m.stream.is_some());
+    // Generate the type of the streams of replies.
+    let (reply_stream_type, reply_stream_enum) = if streams.is_empty() {
+        let ty = quote! { #crate_path::futures_util::stream::Empty<#stream_item_ty> };
 
-    // Generate the ReplyStream type and enum (if using concrete types).
-    let (reply_stream_type, reply_stream_params_type, reply_stream_enum) = if has_streaming_methods
-    {
-        if needs_stream_boxing {
-            // Use boxing when any streaming method uses `impl Trait`.
-            (
-                quote! {
-                    ::std::boxed::Box<
-                        dyn #crate_path::futures_util::Stream<
-                                Item = #crate_path::service::ReplyStreamItem<
-                                    #reply_stream_params_name,
-                                    #reply_stream_error_ty,
-                                >
-                            > + ::core::marker::Unpin
-                    >
-                },
-                quote! { #reply_stream_params_name },
-                quote! {},
-            )
-        } else {
-            // Generate an enum stream type when all methods return concrete types.
-            let reply_stream_enum = generate_reply_stream_enum(methods_info, &handle_body_ctx);
-            (
-                quote! { #reply_stream_name },
-                quote! { #reply_stream_params_name },
-                reply_stream_enum,
-            )
-        }
+        (ty, None)
+    } else if handle_body_ctx.needs_stream_boxing {
+        let ty = quote! {
+            ::std::boxed::Box<
+                dyn #crate_path::futures_util::Stream<Item = #stream_item_ty>
+                    + ::core::marker::Unpin
+            >
+        };
+
+        (ty, None)
     } else {
-        // No streaming methods - use empty stream. The error type is `Infallible` (uninhabited)
-        // so the `Err` arm of the stream item is statically unreachable.
-        (
-            quote! {
-                #crate_path::futures_util::stream::Empty<
-                    #crate_path::service::ReplyStreamItem<
-                        (),
-                        #crate_path::service::Infallible,
-                    >
-                >
-            },
-            quote! { () },
-            quote! {},
-        )
+        let reply_stream_enum = generate_reply_stream_enum(methods_info, &handle_body_ctx);
+
+        (quote! { #reply_stream_name }, Some(reply_stream_enum))
     };
 
     // Generate the FDs parameter for the handle method (std only).
@@ -298,8 +280,8 @@ pub(super) fn generate_trait_impl(
                 #state_ty: 'ser;
             type ReplyStream = #reply_stream_type;
             type ReplyStreamParams = #reply_stream_params_type;
-            type ReplyStreamError = #reply_stream_error_ty;
-            type ReplyError<'ser> = #error_type
+            type ReplyStreamError = #reply_stream_error_type;
+            type ReplyError<'ser> = #reply_error_name<'ser>
             where
                 Self: 'ser,
                 #state_ty: 'ser;
@@ -428,163 +410,6 @@ fn marker_name(params: &[&ParamInfo]) -> Ident {
     format_ident!("{}", name)
 }
 
-/// Generate the combo ReplyError enum.
-/// Always includes varlink_service::Error for introspection support.
-/// Returns the enum definition and the error type map.
-fn generate_reply_error_enum(
-    methods_info: &[MethodInfo],
-    enum_name: &Ident,
-    crate_path: &TokenStream,
-) -> (TokenStream, HashMap<String, usize>) {
-    let error_types = methods_info.iter().filter_map(|m| m.error_type.as_ref());
-    let error_type_map = build_type_variant_map(error_types);
-
-    // Build variants in order of their indices.
-    let mut type_variant_pairs: Vec<_> = error_type_map.iter().collect();
-    type_variant_pairs.sort_by_key(|(_, idx)| *idx);
-
-    let mut variants: Vec<TokenStream> = Vec::new();
-
-    for (type_str, idx) in type_variant_pairs {
-        // Find the actual error type from methods.
-        for method in methods_info {
-            let Some(ref error_type) = method.error_type else {
-                continue;
-            };
-            if &error_type.to_token_stream().to_string() == type_str {
-                let variant_name = format_ident!("__{}Variant{}", enum_name, idx);
-                let converted = convert_type_lifetimes(error_type, "'__ser");
-                variants.push(quote! {
-                    #variant_name(#converted)
-                });
-                break;
-            }
-        }
-    }
-
-    // Always add varlink_service::Error variant for introspection.
-    let varlink_error_variant = format_ident!("__{}VarlinkService", enum_name);
-
-    let enum_def = quote! {
-        #[allow(private_interfaces)]
-        #[derive(::core::fmt::Debug, ::serde::Serialize)]
-        #[serde(untagged)]
-        pub enum #enum_name<'__ser> {
-            #varlink_error_variant(#crate_path::varlink_service::Error<'__ser>),
-            #(#variants,)*
-        }
-    };
-
-    (enum_def, error_type_map)
-}
-
-/// Generate the ReplyStreamError enum for errors emitted as streaming method items.
-///
-/// Returns the (optional) enum definition and the type map. When no streaming method emits
-/// errors, the enum is omitted and `Infallible` is used as the associated type.
-fn generate_reply_stream_error_enum(
-    methods_info: &[MethodInfo],
-    enum_name: &Ident,
-) -> (TokenStream, HashMap<String, usize>) {
-    let error_types = methods_info
-        .iter()
-        .filter_map(|m| m.stream.as_ref()?.error_type.as_ref());
-    let type_map = build_type_variant_map(error_types);
-
-    if type_map.is_empty() {
-        return (quote! {}, type_map);
-    }
-
-    let mut type_variant_pairs: Vec<_> = type_map.iter().collect();
-    type_variant_pairs.sort_by_key(|(_, idx)| *idx);
-
-    let mut variants: Vec<TokenStream> = Vec::new();
-
-    for (type_str, idx) in type_variant_pairs {
-        for method in methods_info {
-            let Some(err_type) = method.stream.as_ref().and_then(|s| s.error_type.as_ref()) else {
-                continue;
-            };
-            if &err_type.to_token_stream().to_string() == type_str {
-                let variant_name = format_ident!("__{}Variant{}", enum_name, idx);
-                variants.push(quote! {
-                    #variant_name(#err_type)
-                });
-                break;
-            }
-        }
-    }
-
-    let enum_def = quote! {
-        #[allow(private_interfaces)]
-        #[derive(::core::fmt::Debug, ::serde::Serialize)]
-        #[serde(untagged)]
-        pub enum #enum_name {
-            #(#variants,)*
-        }
-    };
-
-    (enum_def, type_map)
-}
-
-/// Generate the ReplyStreamParams enum for streaming method replies.
-/// Returns the enum definition and the type map.
-fn generate_reply_stream_params_enum(
-    methods_info: &[MethodInfo],
-    enum_name: &Ident,
-) -> (TokenStream, HashMap<String, usize>) {
-    let item_types = methods_info
-        .iter()
-        .filter_map(|m| Some(&m.stream.as_ref()?.item_type));
-    let type_map = build_type_variant_map(item_types);
-
-    // Build variants in order of their indices.
-    let mut type_variant_pairs: Vec<_> = type_map.iter().collect();
-    type_variant_pairs.sort_by_key(|(_, idx)| *idx);
-
-    let mut variants: Vec<TokenStream> = Vec::new();
-
-    for (type_str, idx) in type_variant_pairs {
-        // Find the actual stream item type from methods.
-        for method in methods_info {
-            let Some(StreamInfo { item_type, .. }) = &method.stream else {
-                continue;
-            };
-            if &item_type.to_token_stream().to_string() == type_str {
-                let variant_name = format_ident!("__{}Variant{}", enum_name, idx);
-                variants.push(quote! {
-                    #variant_name(#item_type)
-                });
-                break;
-            }
-        }
-    }
-
-    // If no streaming methods, generate an empty enum with a unit variant.
-    if variants.is_empty() {
-        let enum_def = quote! {
-            #[allow(private_interfaces)]
-            #[derive(::core::fmt::Debug, ::serde::Serialize)]
-            #[serde(untagged)]
-            pub enum #enum_name {
-                __Unused(()),
-            }
-        };
-        return (enum_def, type_map);
-    }
-
-    let enum_def = quote! {
-        #[allow(private_interfaces)]
-        #[derive(::core::fmt::Debug, ::serde::Serialize)]
-        #[serde(untagged)]
-        pub enum #enum_name {
-            #(#variants,)*
-        }
-    };
-
-    (enum_def, type_map)
-}
-
 /// Generate the ReplyStream enum for concrete stream types (using pin-project-lite).
 /// This avoids boxing when all streaming methods return concrete types.
 fn generate_reply_stream_enum(
@@ -593,9 +418,8 @@ fn generate_reply_stream_enum(
 ) -> TokenStream {
     let HandleBodyContext {
         crate_path,
-        reply_stream_params_name,
-        reply_stream_error_ty,
         reply_stream_name: enum_name,
+        stream_item_ty,
         ..
     } = ctx;
     let projection_name = format_ident!("{}Proj", enum_name);
@@ -652,10 +476,7 @@ fn generate_reply_stream_enum(
         }
 
         impl #crate_path::futures_util::Stream for #enum_name {
-            type Item = #crate_path::service::ReplyStreamItem<
-                #reply_stream_params_name,
-                #reply_stream_error_ty,
-            >;
+            type Item = #stream_item_ty;
 
             fn poll_next(
                 self: ::core::pin::Pin<&mut Self>,
@@ -678,31 +499,17 @@ fn map_stream_item(
 ) -> TokenStream {
     let HandleBodyContext {
         crate_path,
-        reply_stream_params_name,
-        reply_stream_error_ty,
-        stream_item_type_map,
-        stream_error_type_map,
+        stream_replies,
+        stream_errors,
+        stream_item_ty,
         ..
     } = ctx;
 
-    let variant_idx = stream_item_type_map[&stream.item_type.to_token_stream().to_string()];
-    let variant = format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
-    let variant = quote! { #reply_stream_params_name::#variant };
+    let variant = stream_replies.variant(&stream.item_type);
     let reply = match &stream.error_type {
         Some(ty) => {
-            let variant_idx = stream_error_type_map[&ty.to_token_stream().to_string()];
-            // The type is the `ReplyStreamError` enum, as the stream yields errors.
-            let error_variant = format_ident!(
-                "__{}Variant{}",
-                reply_stream_error_ty.to_string(),
-                variant_idx
-            );
-
-            quote! {
-                __reply
-                    .map(|__reply| __reply.map(#variant))
-                    .map_err(#reply_stream_error_ty::#error_variant)
-            }
+            let error_variant = stream_errors.variant(ty);
+            quote! { __reply.map(|__reply| __reply.map(#variant)).map_err(#error_variant) }
         }
         None => quote! { ::core::result::Result::Ok(__reply.map(#variant)) },
     };
@@ -714,58 +521,7 @@ fn map_stream_item(
         (quote! { __reply }, without_fds(reply))
     };
 
-    quote! {
-        |#item| -> #crate_path::service::ReplyStreamItem<
-            #reply_stream_params_name,
-            #reply_stream_error_ty,
-        > { #reply }
-    }
-}
-
-/// Generate the ReplyParams enum for serializing outgoing replies.
-fn generate_reply_params_enum(
-    methods_info: &[MethodInfo],
-    method_call_name: &Ident,
-    enum_name: &Ident,
-) -> TokenStream {
-    // Collect unique return types from methods.
-    let mut variants: Vec<TokenStream> = Vec::new();
-    let return_types = methods_info.iter().filter_map(|m| m.return_type.as_ref());
-    let type_to_variant = build_type_variant_map(return_types);
-
-    // Build variants in order of their indices.
-    let mut type_variant_pairs: Vec<_> = type_to_variant.iter().collect();
-    type_variant_pairs.sort_by_key(|(_, idx)| *idx);
-
-    for (type_str, idx) in type_variant_pairs {
-        // Find the actual return type from methods.
-        for method in methods_info {
-            let Some(ref return_type) = method.return_type else {
-                continue;
-            };
-            if &return_type.to_token_stream().to_string() == type_str {
-                let variant_name = format_ident!("__{}Variant{}", method_call_name, idx);
-                let converted = convert_type_lifetimes(return_type, "'__ser");
-                variants.push(quote! {
-                    #variant_name(#converted)
-                });
-                break;
-            }
-        }
-    }
-
-    let unused_variant = format_ident!("__{}Unused", enum_name);
-
-    quote! {
-        #[allow(private_interfaces)]
-        #[derive(::core::fmt::Debug, ::serde::Serialize)]
-        #[serde(untagged)]
-        pub enum #enum_name<'__ser> {
-            #(#variants,)*
-            // The lifetime must be used even if no type does.
-            #unused_variant(::core::marker::PhantomData<&'__ser ()>),
-        }
-    }
+    quote! { |#item| -> #stream_item_ty { #reply } }
 }
 
 /// Generate the constant of the interface description, named `const_name`.
@@ -971,9 +727,6 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
         ..
     } = ctx;
 
-    let return_types = methods_info.iter().filter_map(|m| m.return_type.as_ref());
-    let type_to_variant = build_type_variant_map(return_types);
-
     let refuse_upgrade = refuse_upgrade(ctx);
     // The calls to the methods that do are refused unless they ask for an upgrade, with the error
     // that systemd also uses when a method requiring the flag is called without it.
@@ -986,7 +739,7 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
         let variant = format_ident!("{}", method.varlink_name);
         let params_name = method_params_name(method_call_name, method);
         let params = method.serialized_params().map(|p| &p.name);
-        let result = generate_method_result(method, &type_to_variant, ctx);
+        let result = generate_method_result(method, ctx);
         #[cfg(feature = "std")]
         let result = match method.fds_array_param() {
             Some((param, name)) => check_num_fds(param, &name, result, ctx),
@@ -1038,18 +791,8 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
 }
 
 /// Generate the call of `method`, and the `HandleResult` of what it returns.
-fn generate_method_result(
-    method: &MethodInfo,
-    type_to_variant: &HashMap<String, usize>,
-    ctx: &HandleBodyContext<'_>,
-) -> TokenStream {
-    let HandleBodyContext {
-        crate_path,
-        method_call_name,
-        reply_params_name,
-        reply_error_name,
-        ..
-    } = ctx;
+fn generate_method_result(method: &MethodInfo, ctx: &HandleBodyContext<'_>) -> TokenStream {
+    let crate_path = ctx.crate_path;
     let method_call = generate_method_call(method);
 
     if let Some(stream) = &method.stream {
@@ -1065,12 +808,11 @@ fn generate_method_result(
     // The pattern of what the method returns, and the reply that it makes.
     let (returned, params) = match &method.return_type {
         Some(ty) => {
-            let variant_idx = type_to_variant[&ty.to_token_stream().to_string()];
-            let variant = format_ident!("__{}Variant{}", method_call_name, variant_idx);
+            let variant = ctx.replies.variant(ty);
 
             (
                 quote! { __params },
-                quote! { ::core::option::Option::Some(#reply_params_name::#variant(__params)) },
+                quote! { ::core::option::Option::Some(#variant(__params)) },
             )
         }
         None => (quote! { () }, quote! { ::core::option::Option::None }),
@@ -1090,8 +832,7 @@ fn generate_method_result(
     };
     let (returned, reply) = match &method.error_type {
         Some(ty) => {
-            let variant_idx = ctx.error_type_map[&ty.to_token_stream().to_string()];
-            let variant = format_ident!("__{}Variant{}", reply_error_name, variant_idx);
+            let variant = ctx.errors.variant(ty);
 
             (
                 quote! { __result },
@@ -1099,9 +840,7 @@ fn generate_method_result(
                     match __result {
                         ::core::result::Result::Ok(#returned) => #reply,
                         ::core::result::Result::Err(__error) => {
-                            #crate_path::service::MethodReply::Error(
-                                #reply_error_name::#variant(__error)
-                            )
+                            #crate_path::service::MethodReply::Error(#variant(__error))
                         }
                     }
                 },
@@ -1252,24 +991,6 @@ fn check_num_fds(
     }}
 }
 
-/// Build a mapping from the string representation of each of `types` to the index of its variant in
-/// a generated enum, so that the code that uses the enum names its variants as the enum does.
-fn build_type_variant_map<'a, Types>(types: Types) -> HashMap<String, usize>
-where
-    Types: Iterator<Item = &'a Type>,
-{
-    let mut type_to_variant = HashMap::new();
-    for ty in types {
-        let variant_idx = type_to_variant.len();
-        // Use a simple string representation to check for duplicates.
-        type_to_variant
-            .entry(ty.to_token_stream().to_string())
-            .or_insert(variant_idx);
-    }
-
-    type_to_variant
-}
-
 /// The binding, in the inlined body of a method, of `param` to `value`, with the type that the
 /// parameter declares, so that a parameter of the wrong type doesn't compile.
 ///
@@ -1306,13 +1027,10 @@ fn refuse_upgrade(ctx: &HandleBodyContext<'_>) -> TokenStream {
 /// The reply refusing a call with `error`, an `org.varlink.service` error.
 fn refusal(ctx: &HandleBodyContext<'_>, error: TokenStream) -> TokenStream {
     let crate_path = ctx.crate_path;
-    let reply_error_name = ctx.reply_error_name;
-    let varlink_error_variant = format_ident!("__{}VarlinkService", reply_error_name);
+    let errors = &ctx.errors.name;
 
     without_fds(quote! {
-        #crate_path::service::MethodReply::Error(
-            #reply_error_name::#varlink_error_variant(#error)
-        )
+        #crate_path::service::MethodReply::Error(#errors::VarlinkService(#error))
     })
 }
 
