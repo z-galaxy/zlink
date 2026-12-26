@@ -1,13 +1,21 @@
 //! The replies that a method call gets from the stream of a method that can send more than one.
 
 use core::{
-    pin::Pin,
+    future::poll_fn,
+    pin::{Pin, pin},
     task::{Context, Poll, ready},
+    time::Duration,
+};
+#[cfg(feature = "std")]
+use std::time::Instant;
+
+use futures_util::{
+    Stream, StreamExt,
+    future::{Either, select},
 };
 
-use futures_util::{Stream, StreamExt};
-
 use super::service::ReplyStreamItem;
+use crate::{Connection, connection::Socket};
 
 /// The replies that a method call gets from the stream that its method returned, as the Varlink
 /// specification has them be.
@@ -22,6 +30,11 @@ pub(super) struct Replies<St> {
     stream: Option<St>,
     /// Whether the call set `more`.
     more: bool,
+    /// When we last looked for the client and found it there, if we did.
+    ///
+    /// We keep it here because `MultiServer` starts to wait for the next reply anew each time that
+    /// it accepts a connection.
+    last_look: Option<Instant>,
 }
 
 impl<St> Replies<St> {
@@ -30,6 +43,67 @@ impl<St> Replies<St> {
         Self {
             stream: Some(stream),
             more,
+            last_look: None,
+        }
+    }
+
+    /// The next reply, to send to the client of `conn`.
+    ///
+    /// If the client leaves before there is one, or we fail to read from it, this gives
+    /// [`Unfinished`], as it does if the stream ends before the final reply. The log says which it
+    /// was.
+    pub(super) async fn next_for<Params, Error, Sock>(
+        &mut self,
+        conn: &mut Connection<Sock>,
+    ) -> Option<Result<ReplyStreamItem<Params, Error>, Unfinished>>
+    where
+        St: Stream<Item = ReplyStreamItem<Params, Error>> + Unpin,
+        Sock: Socket,
+    {
+        let id = conn.id();
+        loop {
+            let last_look = self.last_look;
+            let client_left = async {
+                if let Some(last_look) = last_look {
+                    // Nothing tells us when the client leaves later, before we send it the next
+                    // reply. So we look for it again when something else wakes the server.
+                    poll_fn(|_| {
+                        if last_look.elapsed() < LOOK_INTERVAL {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    })
+                    .await;
+                }
+
+                conn.peer_left().await
+            };
+            // The stream comes first, so that we don't look for the client while there's a reply
+            // ready.
+            match select(self.next(), pin!(client_left)).await {
+                Either::Left((reply, _)) => {
+                    if let Some(Err(Unfinished)) = &reply {
+                        warn!(
+                            "The replies to client {} ended without the final one, closing it",
+                            id
+                        );
+                    }
+
+                    return reply;
+                }
+                Either::Right((Ok(true), _)) => {
+                    debug!("Client {} left before the final reply", id);
+
+                    return Some(Err(Unfinished));
+                }
+                Either::Right((Ok(false), _)) => self.last_look = Some(Instant::now()),
+                Either::Right((Err(e), _)) => {
+                    debug!("Error reading from client {}: {:?}", id, e);
+
+                    return Some(Err(Unfinished));
+                }
+            }
         }
     }
 }
@@ -70,18 +144,86 @@ where
     }
 }
 
-/// The stream of a method ended before it gave the final reply to the call.
+/// The server couldn't send the final reply because the stream ended early, the client
+/// disconnected, or a read failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unfinished;
+
+/// How long we wait at least before we look for the same client again.
+///
+/// Each look takes up to two system calls, which would add up if a busy server looked for its
+/// clients all the time.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The time in builds without `std`, which have no clock. It stands still, so we never look for a
+/// client again.
+#[cfg(not(feature = "std"))]
+#[derive(Debug, Clone, Copy)]
+struct Instant;
+
+#[cfg(not(feature = "std"))]
+impl Instant {
+    fn now() -> Self {
+        Self
+    }
+
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
+    use core::{future::Future, task::Waker};
 
     use futures_util::stream;
 
     use super::*;
-    use crate::Reply;
+    use crate::{Reply, test_utils::mock_socket::MockSocket};
+
+    #[test]
+    fn client_that_stopped_writing_is_looked_for_once_per_interval() {
+        let mut conn = Connection::new(MockSocket::with_responses(&[]));
+        let mut replies = Replies::new(stream::pending::<ReplyStreamItem<(), ()>>(), true);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut num_looks = |replies: &mut Replies<_>| {
+            // `MultiServer` starts to wait anew each time that it accepts a connection.
+            for _ in 0..3 {
+                let next = pin!(replies.next_for(&mut conn));
+                assert!(next.poll(&mut cx).is_pending());
+            }
+
+            conn.read().read_half().num_reads()
+        };
+        assert_eq!(num_looks(&mut replies), 1);
+
+        // Without `std`, there's no clock.
+        #[cfg(feature = "std")]
+        {
+            replies.last_look = Instant::now().checked_sub(LOOK_INTERVAL);
+            assert_eq!(num_looks(&mut replies), 2);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn replies_end_if_the_next_call_breaks_the_protocol() {
+        // File descriptors have to come with the first byte of a call, not in the middle of it.
+        let fd = std::fs::File::open("/dev/null").unwrap().into();
+        let reads: [&[u8]; 2] = [b"{\"method\":", b"\"org."];
+        let fds = Vec::from([Vec::new(), Vec::from([fd])]);
+        let mut conn = Connection::new(MockSocket::with_reads(&reads, fds));
+        conn.read_mut().set_receive_fds(true);
+        let mut replies = Replies::new(stream::pending::<ReplyStreamItem<(), ()>>(), true);
+
+        let next = pin!(replies.next_for(&mut conn));
+        let next = next.poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(next, Poll::Ready(Some(Err(Unfinished)))),
+            "{next:?}"
+        );
+    }
 
     #[tokio::test]
     async fn calls_with_more_get_the_replies_up_to_the_final_one() {

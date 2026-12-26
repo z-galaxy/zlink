@@ -490,7 +490,8 @@ impl Ftl {
 
 Every client that called `GetDriveCondition` with the `more` flag receives a new reply whenever
 `set` is called. While a stream is active, the `Server` keeps serving other calls and other
-connections; the streaming connection is simply parked in the server's event loop.
+connections; the streaming connection is simply parked in the server's event loop. Once the server
+finds that the client left, it drops the stream.
 
 For full control, a streaming method can also return any custom
 `impl Stream<Item = Reply<T>>` (or `Item = Result<Reply<T>, E>` to be able to emit errors

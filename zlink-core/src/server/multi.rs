@@ -9,8 +9,6 @@ use core::{
     task::Poll,
 };
 
-use futures_util::StreamExt;
-
 use super::{
     NextStep, Replies, SetUp, enqueue_item, listener,
     service::{self, TakeOver, Upgraded},
@@ -612,7 +610,7 @@ where
                     return self;
                 }
                 Slot::Streaming { conn, stream, .. } => {
-                    let Some(item) = stream.next().await else {
+                    let Some(item) = stream.next_for(conn).await else {
                         trace!("Stream closed for client {}", conn.id());
                         let Slot::Streaming { conn, service, .. } =
                             mem::replace(self, Slot::Closed)
@@ -624,10 +622,6 @@ where
                         continue;
                     };
                     let Ok(item) = item else {
-                        warn!(
-                            "The replies to client {} ended without the final one, closing it",
-                            conn.id()
-                        );
                         *self = Slot::Closed;
 
                         return self;

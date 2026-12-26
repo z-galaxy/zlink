@@ -22,7 +22,7 @@ use core::{
     task::{Context, Poll},
 };
 use futures_util::{
-    FutureExt, StreamExt,
+    FutureExt, Stream,
     future::{MaybeDone, maybe_done},
 };
 use in_turn::poll_in_turn;
@@ -208,7 +208,9 @@ where
         }
         let mut accepting = pin!(accept(listener).fuse());
         let mut listener_closed = false;
-        let mut reply_streams = Vec::<ReplyStream<Service::ReplyStream, Listener::Socket>>::new();
+        // The futures that wait for the next reply of each stream, and hold its connection
+        // meanwhile. They're kept as the reads are.
+        let mut reply_streams = Vec::new();
         // The read and the reply stream to poll first, so that they take turns.
         let mut next_read = 0;
         let mut next_reply_stream = 0;
@@ -223,8 +225,8 @@ where
                     Some((conn, NextStep::Receive)) => {
                         reads.push(Box::pin(read_call(conn, &give_back)));
                     }
-                    Some((conn, NextStep::Stream(stream))) => {
-                        reply_streams.push(ReplyStream::new(stream, conn));
+                    Some((conn, NextStep::Stream(replies))) => {
+                        reply_streams.push(Box::pin(next_reply(replies, conn)));
                     }
                     Some((_, NextStep::Upgrade(_) | NextStep::Close)) | None => (),
                 }
@@ -242,8 +244,8 @@ where
             let reading =
                 poll_fn(|cx| poll_in_turn(&mut reads, next_read, |read| read.as_mut().poll(cx)));
             let replying = poll_fn(|cx| {
-                poll_in_turn(&mut reply_streams, next_reply_stream, |replies| {
-                    replies.stream.poll_next_unpin(cx)
+                poll_in_turn(&mut reply_streams, next_reply_stream, |reply| {
+                    reply.as_mut().poll(cx)
                 })
             });
 
@@ -305,48 +307,42 @@ where
                     let _read = reads.swap_remove(idx);
                 }
                 // 4. Read replies from the reply streams and send them off.
-                (idx, item) = replying.fuse() => {
+                (idx, (replies, mut conn, item)) = replying.fuse() => {
                     next_reply_stream = idx + 1;
-                    let conn = &mut reply_streams[idx].conn;
                     let id = conn.id();
 
                     match item {
                         Some(Ok(item)) => {
                             let sending = async {
-                                enqueue_item(conn, item)?;
+                                enqueue_item(&mut conn, item)?;
 
                                 conn.flush().await
                             };
                             match sending.now_or_never() {
-                                Some(Ok(())) => (),
+                                Some(Ok(())) => {
+                                    reply_streams[idx].set(next_reply(replies, conn));
+                                    continue;
+                                }
                                 Some(Err(e)) => {
                                     warn!("Error writing to client {}: {:?}", id, e);
-                                    reply_streams.swap_remove(idx);
                                 }
                                 // The next reply waits until the client has made room for this
                                 // one.
                                 None => {
-                                    let ReplyStream { stream, conn } =
-                                        reply_streams.swap_remove(idx);
-                                    let next = NextStep::Stream(stream);
+                                    let next = NextStep::Stream(replies);
                                     let writing = write_rest(conn, next, &give_back);
                                     background.push(Box::pin(maybe_done(writing)));
                                 }
                             }
                         }
-                        Some(Err(Unfinished)) => {
-                            warn!(
-                                "The replies to client {} ended without the final one, closing it",
-                                id
-                            );
-                            reply_streams.swap_remove(idx);
-                        }
+                        // This closes the connection.
+                        Some(Err(Unfinished)) => (),
                         None => {
                             trace!("Stream closed for client {}", id);
-                            let ReplyStream { conn, .. } = reply_streams.swap_remove(idx);
                             reads.push(Box::pin(read_call(conn, &give_back)));
                         }
                     }
+                    let _reply = reply_streams.swap_remove(idx);
                 }
             }
         }
@@ -483,6 +479,25 @@ where
     let read = unless_given_back(pin!(conn.read_mut().fill()), give_back).await;
 
     (conn, read.unwrap_or(Ok(())))
+}
+
+/// Wait for the next reply to send over `conn` (see [`Replies::next_for`]), and give it back along
+/// with `replies` and `conn`.
+async fn next_reply<St, Params, Error, Sock>(
+    mut replies: Replies<St>,
+    mut conn: Box<Connection<Sock>>,
+) -> (
+    Replies<St>,
+    Box<Connection<Sock>>,
+    Option<Result<ReplyStreamItem<Params, Error>, Unfinished>>,
+)
+where
+    St: Stream<Item = ReplyStreamItem<Params, Error>> + Unpin,
+    Sock: Socket,
+{
+    let reply = replies.next_for(&mut conn).await;
+
+    (replies, conn, reply)
 }
 
 /// Write what `conn` has left to write, however long its client takes to make room for it, and
@@ -761,22 +776,6 @@ where
     }
 
     polled
-}
-
-/// Method reply stream and connection pair.
-#[derive(Debug)]
-struct ReplyStream<St, Sock: Socket> {
-    stream: Replies<St>,
-    conn: Box<Connection<Sock>>,
-}
-
-impl<St, Sock> ReplyStream<St, Sock>
-where
-    Sock: Socket,
-{
-    fn new(stream: Replies<St>, conn: Box<Connection<Sock>>) -> Self {
-        Self { stream, conn }
-    }
 }
 
 /// What the server does with a connection after handling a method call received on it.
