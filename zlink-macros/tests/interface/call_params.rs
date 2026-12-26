@@ -162,6 +162,10 @@ async fn borrowed_parameters() {
             r#"{"text":"a\nb"}"#,
         ),
         (
+            r#"{"method":"org.example.borrower.OwnedCow","parameters":{"text":"a"}}"#,
+            r#"{"text":"a"}"#,
+        ),
+        (
             r#"{"method":"org.example.borrower.Note","parameters":{"note":{"title":"a"}}}"#,
             r#"{"text":"a"}"#,
         ),
@@ -337,6 +341,11 @@ impl Borrower {
     }
 
     async fn cow(&self, text: Cow<'_, str>) -> Received {
+        Received::new(text)
+    }
+
+    // Borrows nothing, which takes a string of its own.
+    async fn owned_cow(&self, text: Cow<'static, str>) -> Received {
         Received::new(text)
     }
 

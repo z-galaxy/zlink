@@ -299,6 +299,9 @@ pub(crate) fn is_option_type(ty: &Type) -> bool {
 
 /// Convert all lifetimes in a type to a specific target lifetime.
 /// This is useful for generating synthetic lifetimes in macro expansions.
+///
+/// A type keeps a `'static` argument: a method that takes a `Cow<'static, str>` needs one that owns
+/// its string, and that's what a call is deserialized into.
 #[cfg(feature = "service")]
 pub(crate) fn convert_type_lifetimes(ty: &Type, target_lifetime: &str) -> Type {
     let target_lt: syn::Lifetime = syn::parse_str(target_lifetime).unwrap();
@@ -328,7 +331,7 @@ pub(crate) fn convert_type_lifetimes(ty: &Type, target_lifetime: &str) -> Type {
                         syn::GenericArgument::Type(inner_ty) => syn::GenericArgument::Type(
                             convert_type_lifetimes(inner_ty, target_lifetime),
                         ),
-                        syn::GenericArgument::Lifetime(_) => {
+                        syn::GenericArgument::Lifetime(lifetime) if lifetime.ident != "static" => {
                             syn::GenericArgument::Lifetime(target_lt.clone())
                         }
                         _ => arg.clone(),
