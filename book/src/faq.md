@@ -47,6 +47,9 @@ sends as they come while it goes on serving the other calls, or serve each conne
 [a service of its own](service.html#serving-each-connection-with-a-service-of-its-own) through a
 `MultiServer`, which handles the calls on different connections concurrently.
 
+A slow client, on the other hand, holds up nobody but itself: the server goes on serving the others
+while it waits for that client to read its replies.
+
 ## Why can't I `tokio::spawn(server.run())`?
 
 A [rustc bug][rustc-100013] prevents the future returned by `Server::run` from being `Send`. Until

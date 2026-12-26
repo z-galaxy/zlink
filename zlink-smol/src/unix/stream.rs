@@ -1,4 +1,4 @@
-use super::read_with;
+use super::{read_with, write_with};
 #[cfg(target_os = "linux")]
 use crate::unix_utils::{self, SocketRole};
 use crate::{
@@ -151,18 +151,17 @@ impl socket::WriteHalf for WriteHalf {
         // Convert to BorrowedFd for zocket.
         let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
 
-        self.0
-            .write_with(|stream| {
-                crate::unix_utils::sendmsg(
-                    stream,
-                    buf,
-                    &fds,
-                    #[cfg(target_os = "linux")]
-                    creds,
-                )
-            })
-            .await
-            .map_err(Into::into)
+        write_with(&self.0, |stream| {
+            crate::unix_utils::sendmsg(
+                stream,
+                buf,
+                &fds,
+                #[cfg(target_os = "linux")]
+                creds,
+            )
+        })
+        .await
+        .map_err(Into::into)
     }
 }
 
