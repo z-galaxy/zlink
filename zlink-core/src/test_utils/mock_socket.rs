@@ -91,7 +91,6 @@ impl MockSocket {
                 pos_in_msg: 0,
                 #[cfg(feature = "std")]
                 fds,
-                #[cfg(feature = "std")]
                 reads: 0,
                 #[cfg(feature = "std")]
                 reads_without_fds: Vec::new(),
@@ -148,7 +147,6 @@ pub struct MockReadHalf {
     pos_in_msg: usize,
     #[cfg(feature = "std")]
     fds: Vec<Vec<OwnedFd>>,
-    #[cfg(feature = "std")]
     reads: usize,
     #[cfg(feature = "std")]
     reads_without_fds: Vec<usize>,
@@ -177,7 +175,6 @@ impl MockReadHalf {
 }
 
 impl ReadHalf for MockReadHalf {
-    #[cfg(feature = "std")]
     async fn read(&mut self, buf: &mut [u8]) -> crate::Result<ReadResult> {
         self.reads += 1;
         if self.waits {
@@ -194,21 +191,21 @@ impl ReadHalf for MockReadHalf {
         buf[..to_read].copy_from_slice(&msg[self.pos_in_msg..self.pos_in_msg + to_read]);
         self.pos_in_msg += to_read;
 
+        let result = ReadResult::new(to_read);
         // Return FDs only when message is fully read.
-        let fds = if self.pos_in_msg >= msg.len() {
-            let fds = if self.msg_index < self.fds.len() {
-                core::mem::take(&mut self.fds[self.msg_index])
-            } else {
-                Vec::new()
-            };
+        #[cfg(feature = "std")]
+        let result = if self.pos_in_msg >= msg.len() && self.msg_index < self.fds.len() {
+            result.set_fds(core::mem::take(&mut self.fds[self.msg_index]))
+        } else {
+            result
+        };
+        // Move to next message when current is fully read.
+        if self.pos_in_msg >= msg.len() {
             self.msg_index += 1;
             self.pos_in_msg = 0;
-            fds
-        } else {
-            Vec::new()
-        };
+        }
 
-        Ok(ReadResult::new(to_read).set_fds(fds))
+        Ok(result)
     }
 
     #[cfg(feature = "std")]
@@ -218,31 +215,6 @@ impl ReadHalf for MockReadHalf {
         let _ = result.take_fds();
 
         Ok(result)
-    }
-
-    #[cfg(not(feature = "std"))]
-    async fn read(&mut self, buf: &mut [u8]) -> crate::Result<ReadResult> {
-        if self.waits {
-            wait_once().await;
-        }
-        // No more messages - EOF.
-        if self.msg_index >= self.messages.len() {
-            return Ok(ReadResult::new(0));
-        }
-
-        let msg = &self.messages[self.msg_index];
-        let remaining = msg.len() - self.pos_in_msg;
-        let to_read = remaining.min(buf.len());
-        buf[..to_read].copy_from_slice(&msg[self.pos_in_msg..self.pos_in_msg + to_read]);
-        self.pos_in_msg += to_read;
-
-        // Move to next message when current is fully read.
-        if self.pos_in_msg >= msg.len() {
-            self.msg_index += 1;
-            self.pos_in_msg = 0;
-        }
-
-        Ok(ReadResult::new(to_read))
     }
 }
 
