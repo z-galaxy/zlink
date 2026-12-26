@@ -361,13 +361,13 @@ async fn fds_go_with_the_first_bytes_of_their_message() {
     let mut write_conn = WriteConnection::new(MockWriteHalf::new().writing_in_chunks(5), 0);
     let call = Call::new(TestMethod::Test { value: 42 });
     write_conn.enqueue_call(&call, vec![]).unwrap();
-    let second = write_conn.pos;
+    let second = write_conn.buffer.len();
     write_conn.enqueue_call(&call, vec![r1.into()]).unwrap();
-    let third = write_conn.pos;
+    let third = write_conn.buffer.len();
     write_conn
         .enqueue_call(&call, vec![r2.into(), r3.into()])
         .unwrap();
-    let enqueued = write_conn.buffer[..write_conn.pos].to_vec();
+    let enqueued = write_conn.buffer.clone();
 
     write_conn.flush().await.unwrap();
     let write = write_conn.write_half();
@@ -385,7 +385,7 @@ async fn dropped_flush_sends_fds_once() {
     let mut write_conn = WriteConnection::new(MockWriteHalf::new().writing_in_chunks(5), 0);
     let call = Call::new(TestMethod::Test { value: 42 });
     write_conn.enqueue_call(&call, vec![r1.into()]).unwrap();
-    let enqueued = write_conn.buffer[..write_conn.pos].to_vec();
+    let enqueued = write_conn.buffer.clone();
 
     let mut cx = Context::from_waker(Waker::noop());
     assert!(pin!(write_conn.flush()).poll(&mut cx).is_pending());

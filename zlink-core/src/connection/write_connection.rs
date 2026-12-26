@@ -7,9 +7,10 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use serde::Serialize;
 
-use super::{BUFFER_SIZE, Call, Reply, socket::WriteHalf};
+use super::{BUFFER_SIZE, Call, MAX_BUFFER_SIZE, Reply, socket::WriteHalf};
 use crate::{
     call::{NO_METHOD, has_method},
+    json_ser,
     log::debug2format,
 };
 
@@ -35,9 +36,9 @@ use crate::Fd;
 #[derive(Debug)]
 pub struct WriteConnection<Write: WriteHalf> {
     pub(super) socket: Write,
+    /// The queued messages.
     pub(super) buffer: Vec<u8>,
-    pub(super) pos: usize,
-    /// How much of the queued data, `buffer[..pos]`, was written.
+    /// How much of `buffer` was written.
     written: usize,
     id: usize,
     #[cfg(feature = "std")]
@@ -62,8 +63,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         Self {
             socket,
             id,
-            buffer: alloc::vec![0; BUFFER_SIZE],
-            pos: 0,
+            buffer: Vec::with_capacity(BUFFER_SIZE),
             written: 0,
             #[cfg(feature = "std")]
             pending_fds: VecDeque::new(),
@@ -200,16 +200,16 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             self.id,
             debug2format(call)
         );
-        let start = self.pos;
+        let start = self.buffer.len();
         #[cfg(feature = "std")]
         self.enqueue(call, fds)?;
         #[cfg(not(feature = "std"))]
         self.enqueue(call)?;
         // Most calls start with the method. The others are read to find it, without the NUL byte
         // that ends them.
-        let message = &self.buffer[start..self.pos];
+        let message = &self.buffer[start..];
         if !message.starts_with(br#"{"method":""#) && !has_method(&message[..message.len() - 1]) {
-            self.pos = start;
+            self.buffer.truncate(start);
             #[cfg(feature = "std")]
             self.pending_fds.retain(|fds| fds.offset < start);
 
@@ -228,10 +228,10 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     /// the next flush or send writes it first. The same goes for the bytes the socket has buffered
     /// (see [`WriteHalf::flush`]): the next flush or send sends them out.
     pub async fn flush(&mut self) -> crate::Result<()> {
-        while self.written < self.pos {
+        while self.written < self.buffer.len() {
             self.write_next().await?;
         }
-        self.pos = 0;
+        self.buffer.clear();
         self.written = 0;
 
         // Even with nothing queued: an earlier flush may have been dropped right here.
@@ -269,14 +269,11 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     pub(super) fn with_unwritten(
         socket: Write,
         id: usize,
-        mut data: Vec<u8>,
+        data: Vec<u8>,
         fds: VecDeque<MessageFds>,
     ) -> Self {
-        let pos = data.len();
-        data.resize(pos.max(BUFFER_SIZE), 0);
         let mut conn = Self::new(socket, id);
         conn.buffer = data;
-        conn.pos = pos;
         conn.pending_fds = fds;
 
         conn
@@ -288,7 +285,6 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     /// If a flush was cancelled after a partial write, only the unwritten part is included.
     #[cfg(all(feature = "handover", target_os = "linux"))]
     pub(super) fn into_unwritten(mut self) -> (Write, Vec<u8>, VecDeque<MessageFds>) {
-        self.buffer.truncate(self.pos);
         self.buffer.drain(..self.written);
         // The FDs of a partly written message went with its first bytes, and its entry with them,
         // so the remaining entries all start at or after `written`.
@@ -334,35 +330,17 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             .into_iter()
             .map(Fd::into_static)
             .collect::<std::io::Result<Vec<_>>>()?;
+
         #[cfg(feature = "std")]
-        let start_pos = self.pos;
-
-        let len = loop {
-            match crate::json_ser::to_slice(value, &mut self.buffer[self.pos..]) {
-                Ok(len) => break len,
-                Err(crate::json_ser::Error::BufferTooSmall) => {
-                    // Buffer too small, grow it and retry
-                    self.grow_buffer()?;
-                }
-                // The error of the public API is serde_json's.
-                Err(crate::json_ser::Error::Custom(e)) => return Err(crate::Error::Json(e)),
-                Err(e) => return Err(crate::Error::Json(serde::ser::Error::custom(e))),
-            }
-        };
-
-        // Add null terminator after this message.
-        if self.pos + len == self.buffer.len() {
-            self.grow_buffer()?;
-        }
-        self.buffer[self.pos + len] = b'\0';
-        self.pos += len + 1;
+        let start_pos = self.buffer.len();
+        json_ser::append_message(value, &mut self.buffer, MAX_BUFFER_SIZE)?;
 
         // Store FDs with message offset and length.
         #[cfg(feature = "std")]
         if !fds.is_empty() {
             self.pending_fds.push_back(MessageFds {
                 offset: start_pos,
-                len: len + 1, // Include null terminator.
+                len: self.buffer.len() - start_pos,
                 fds,
             });
         }
@@ -379,7 +357,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             // The file descriptors go with the first byte of their message.
             Some(msg) if msg.offset == start => (start + msg.len, &msg.fds[..], true),
             Some(msg) => (msg.offset, &[][..], false),
-            None => (self.pos, &[][..], false),
+            None => (self.buffer.len(), &[][..], false),
         };
         #[cfg(feature = "std")]
         trace!(
@@ -389,7 +367,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             fds.len()
         );
         #[cfg(not(feature = "std"))]
-        let end = self.pos;
+        let end = self.buffer.len();
         #[cfg(not(feature = "std"))]
         trace!("connection {}: flushing {} bytes", self.id, end - start);
 
@@ -424,20 +402,6 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             #[cfg(not(target_os = "macos"))]
             self.pending_fds.pop_front();
         }
-
-        Ok(())
-    }
-
-    // Double the buffer, so a message that does not fit is serialized again only O(log n) times
-    // rather than once per `BUFFER_SIZE` bytes, which would make large messages quadratic.
-    fn grow_buffer(&mut self) -> crate::Result<()> {
-        let len = self.buffer.len();
-        if len >= super::MAX_BUFFER_SIZE {
-            return Err(crate::Error::BufferOverflow);
-        }
-
-        let new_len = (len * 2).clamp(BUFFER_SIZE, super::MAX_BUFFER_SIZE);
-        self.buffer.resize(new_len, 0);
 
         Ok(())
     }

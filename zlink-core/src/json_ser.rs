@@ -1,26 +1,39 @@
 //! JSON serializer adapted from serde_json::ser for no-std environments.
 //!
 //! This module is based on serde_json's serializer but modified to:
-//! - Write directly to byte slices instead of using std::io::Write
+//! - Append to a `Vec`, up to a maximum length, instead of using std::io::Write
 //! - Work in no-std environments
-//! - Use `to_slice` API instead of `to_writer`
+//! - Use `append_message` API instead of `to_writer`
 
+use alloc::vec::Vec;
 use core::{
     fmt::{self, Display},
     hint, str,
 };
 use serde::ser::{self, Impossible, Serialize};
 
-/// Serialize the given data structure as JSON into the provided byte slice.
+/// Append the given data structure to `buf` as JSON, with a null terminator.
 ///
-/// Returns the number of bytes written.
-pub(crate) fn to_slice<T>(value: &T, buf: &mut [u8]) -> Result<usize>
+/// Fails rather than have `buf` grow over `max_len` bytes. Whatever it fails for, it leaves `buf`
+/// as it was.
+pub(crate) fn append_message<T>(value: &T, buf: &mut Vec<u8>, max_len: usize) -> Result<()>
 where
     T: ?Sized + Serialize,
 {
-    let mut ser = Serializer::new(buf);
-    value.serialize(&mut ser)?;
-    Ok(ser.writer.pos)
+    let len = buf.len();
+    let mut ser = Serializer::new(buf, max_len);
+    let mut result = value
+        .serialize(&mut ser)
+        .and_then(|()| ser.writer.write_all(b"\0"));
+    if buf.len() > max_len {
+        // It had the capacity already, and the serializer only checks what it has `buf` grow to.
+        result = Err(Error::BufferOverflow);
+    }
+    if result.is_err() {
+        buf.truncate(len);
+    }
+
+    result
 }
 
 /// Errors that can occur during serialization.
@@ -31,8 +44,8 @@ where
 pub enum Error {
     /// Key must be a string.
     KeyMustBeAString,
-    /// Buffer is too small to hold the serialized value.
-    BufferTooSmall,
+    /// The serialized value doesn't fit the maximum length of the buffer.
+    BufferOverflow,
     /// A float is NaN or infinite, which JSON can't represent, and the Varlink specification
     /// forbids sending.
     NonFiniteFloat,
@@ -44,7 +57,7 @@ impl Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::KeyMustBeAString => write!(f, "key must be a string"),
-            Error::BufferTooSmall => write!(f, "buffer too small"),
+            Error::BufferOverflow => write!(f, "buffer overflow"),
             Error::NonFiniteFloat => write!(f, "NaN and infinite floats can't be sent"),
             Error::Custom(e) => e.fmt(f),
         }
@@ -59,24 +72,35 @@ impl ser::Error for Error {
 
 impl core::error::Error for Error {}
 
+impl From<Error> for crate::Error {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::BufferOverflow => crate::Error::BufferOverflow,
+            // The error of the public API is serde_json's.
+            Error::Custom(e) => crate::Error::Json(e),
+            e => crate::Error::Json(ser::Error::custom(e)),
+        }
+    }
+}
+
 /// Result type for serialization operations.
 pub(crate) type Result<T> = core::result::Result<T, Error>;
 
-/// Adapted io::Result for our byte slice writer.
+/// Adapted io::Result for our writer.
 type IoResult<T> = core::result::Result<T, Error>;
 
-/// A structure for serializing Rust values into JSON written to a byte slice.
+/// A structure for serializing Rust values into JSON appended to a `Vec`.
 #[derive(Debug)]
 struct Serializer<'a, F = CompactFormatter> {
-    writer: ByteSliceWriter<'a>,
+    writer: VecWriter<'a>,
     formatter: F,
 }
 
 impl<'a> Serializer<'a> {
     /// Creates a new JSON serializer.
     #[inline]
-    fn new(writer: &'a mut [u8]) -> Self {
-        Serializer::with_formatter(writer, CompactFormatter)
+    fn new(output: &'a mut Vec<u8>, max_len: usize) -> Self {
+        Serializer::with_formatter(VecWriter { output, max_len }, CompactFormatter)
     }
 }
 
@@ -86,11 +110,8 @@ where
 {
     /// Creates a new JSON visitor whose output will be written to the writer specified.
     #[inline]
-    fn with_formatter(writer: &'a mut [u8], formatter: F) -> Self {
-        Serializer {
-            writer: ByteSliceWriter::new(writer),
-            formatter,
-        }
+    fn with_formatter(writer: VecWriter<'a>, formatter: F) -> Self {
+        Serializer { writer, formatter }
     }
 }
 
@@ -359,25 +380,37 @@ where
     }
 }
 
-/// A writer that writes to a byte slice.
+/// A writer that appends to a `Vec`.
+///
+/// It checks `max_len` only when the `Vec` has to grow, which keeps the other writes cheap, and
+/// [`append_message`] checks the final length.
 #[derive(Debug)]
-struct ByteSliceWriter<'a> {
-    output: &'a mut [u8],
-    pos: usize,
+struct VecWriter<'a> {
+    output: &'a mut Vec<u8>,
+    max_len: usize,
 }
 
-impl<'a> ByteSliceWriter<'a> {
-    fn new(output: &'a mut [u8]) -> Self {
-        ByteSliceWriter { output, pos: 0 }
-    }
-
+impl VecWriter<'_> {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
-        if self.pos + buf.len() > self.output.len() {
-            return Err(Error::BufferTooSmall);
+        if buf.len() > self.output.capacity() - self.output.len() {
+            return self.grow_and_write_all(buf);
         }
-        self.output[self.pos..self.pos + buf.len()].copy_from_slice(buf);
-        self.pos += buf.len();
+        self.output.extend_from_slice(buf);
+        Ok(())
+    }
+
+    /// Writes `buf`, which there is no room for yet.
+    #[cold]
+    fn grow_and_write_all(&mut self, buf: &[u8]) -> IoResult<()> {
+        let len = self.output.len();
+        let new_len = len + buf.len();
+        if new_len > self.max_len {
+            return Err(Error::BufferOverflow);
+        }
+        let capacity = (self.output.capacity() * 2).clamp(new_len, self.max_len);
+        self.output.reserve_exact(capacity - len);
+        self.output.extend_from_slice(buf);
         Ok(())
     }
 }
@@ -1200,7 +1233,7 @@ trait Write {
     fn write_all(&mut self, buf: &[u8]) -> IoResult<()>;
 }
 
-impl Write for &mut ByteSliceWriter<'_> {
+impl Write for &mut VecWriter<'_> {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
         (**self).write_all(buf)
@@ -1307,29 +1340,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
     use serde::Serialize;
 
     #[test]
     fn test_serialize_primitives() {
-        let mut buf = [0u8; 128];
-
-        let n = to_slice(&true, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"true");
-
-        let n = to_slice(&false, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"false");
-
-        let n = to_slice(&42i32, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"42");
-
-        let n = to_slice(&-42i64, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"-42");
-
-        let n = to_slice(&2.5f64, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"2.5");
-
-        let n = to_slice(&"hello", &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"\"hello\"");
+        assert_eq!(to_json(&true), "true");
+        assert_eq!(to_json(&false), "false");
+        assert_eq!(to_json(&42i32), "42");
+        assert_eq!(to_json(&-42i64), "-42");
+        assert_eq!(to_json(&2.5f64), "2.5");
+        assert_eq!(to_json(&"hello"), "\"hello\"");
     }
 
     #[test]
@@ -1344,41 +1365,63 @@ mod tests {
             name: "test",
             value: 42,
         };
-
-        let mut buf = [0u8; 128];
-        let n = to_slice(&test, &mut buf).unwrap();
-        let json = core::str::from_utf8(&buf[..n]).unwrap();
-        assert_eq!(json, r#"{"name":"test","value":42}"#);
+        assert_eq!(to_json(&test), r#"{"name":"test","value":42}"#);
     }
 
     #[test]
     fn test_serialize_array() {
-        let arr = [1, 2, 3, 4, 5];
-        let mut buf = [0u8; 128];
-        let n = to_slice(&arr, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"[1,2,3,4,5]");
+        assert_eq!(to_json(&[1, 2, 3, 4, 5]), "[1,2,3,4,5]");
     }
 
     #[test]
     fn non_finite_floats() {
-        let mut buf = [0u8; 128];
+        let mut buf = Vec::new();
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let result = to_slice(&value, &mut buf);
+            let result = append_message(&value, &mut buf, 128);
             assert!(matches!(result, Err(Error::NonFiniteFloat)), "{result:?}");
         }
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let result = to_slice(&value, &mut buf);
+            let result = append_message(&value, &mut buf, 128);
             assert!(matches!(result, Err(Error::NonFiniteFloat)), "{result:?}");
         }
-        let result = to_slice(&Some(f64::NAN), &mut buf);
+        let result = append_message(&Some(f64::NAN), &mut buf, 128);
         assert!(matches!(result, Err(Error::NonFiniteFloat)), "{result:?}");
     }
 
     #[test]
     fn test_serialize_escape() {
-        let s = "hello\n\"world\"";
-        let mut buf = [0u8; 128];
-        let n = to_slice(&s, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"\"hello\\n\\\"world\\\"\"");
+        assert_eq!(to_json(&"hello\n\"world\""), r#""hello\n\"world\"""#);
+    }
+
+    #[test]
+    fn serialize_up_to_a_length() {
+        // A buffer that has to grow for each message, and one that has the capacity for all of
+        // them.
+        for capacity in [3, 64] {
+            let mut buf = Vec::with_capacity(capacity);
+            buf.extend_from_slice(b"[]\0");
+            append_message(&[12, 34], &mut buf, 11).unwrap();
+            assert_eq!(buf, b"[]\0[12,34]\0");
+
+            // Neither a message nor its terminator can get the buffer over the length.
+            for (message, max_len) in [("", 11), ("", 13), ("abcdef", 15)] {
+                let result = append_message(&message, &mut buf, max_len);
+                assert!(matches!(result, Err(Error::BufferOverflow)), "{result:?}");
+                assert_eq!(buf, b"[]\0[12,34]\0");
+            }
+            append_message(&"", &mut buf, 14).unwrap();
+            assert_eq!(buf, b"[]\0[12,34]\0\"\"\0");
+        }
+    }
+
+    fn to_json<T>(value: &T) -> String
+    where
+        T: Serialize,
+    {
+        let mut buf = Vec::new();
+        append_message(value, &mut buf, 128).unwrap();
+        assert_eq!(buf.pop(), Some(b'\0'));
+
+        String::from_utf8(buf).unwrap()
     }
 }
