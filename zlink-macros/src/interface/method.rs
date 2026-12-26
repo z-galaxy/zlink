@@ -3,7 +3,7 @@
 use proc_macro2::TokenStream;
 use syn::{
     Attribute, Error, GenericArgument, Ident, ImplItemFn, LitStr, Meta, PathArguments, ReturnType,
-    Type, parse::Parse,
+    Type, TypeParamBound, parse::Parse,
 };
 
 use crate::{
@@ -705,27 +705,15 @@ fn extract_result_types(ty: &Type) -> Option<(Option<Type>, Type)> {
 pub(super) fn extract_stream_item_type(ty: &Type) -> Option<Type> {
     match ty {
         // Handle `impl Stream<Item = T> + ...` (impl trait syntax).
-        Type::ImplTrait(impl_trait) => {
-            for bound in &impl_trait.bounds {
-                if let syn::TypeParamBound::Trait(trait_bound) = bound
-                    && let Some(item_type) = extract_stream_item_from_trait_bound(trait_bound)
-                {
-                    return Some(item_type);
-                }
-            }
-            None
-        }
+        Type::ImplTrait(impl_trait) => impl_trait
+            .bounds
+            .iter()
+            .find_map(extract_stream_item_from_bound),
         // Handle dyn trait syntax (e.g., `Box<dyn Stream<Item = T>>`).
-        Type::TraitObject(trait_object) => {
-            for bound in &trait_object.bounds {
-                if let syn::TypeParamBound::Trait(trait_bound) = bound
-                    && let Some(item_type) = extract_stream_item_from_trait_bound(trait_bound)
-                {
-                    return Some(item_type);
-                }
-            }
-            None
-        }
+        Type::TraitObject(trait_object) => trait_object
+            .bounds
+            .iter()
+            .find_map(extract_stream_item_from_bound),
         // Handle concrete path types like `notified::Stream<T>` or `SomeStream<T>`.
         // For these, we assume the first generic parameter is the stream item type T,
         // and the stream yields `Reply<T>`.
@@ -747,7 +735,11 @@ pub(super) fn extract_stream_item_type(ty: &Type) -> Option<Type> {
 }
 
 /// Extract the `Item` type from a trait bound like `Stream<Item = T>`.
-fn extract_stream_item_from_trait_bound(trait_bound: &syn::TraitBound) -> Option<Type> {
+fn extract_stream_item_from_bound(bound: &TypeParamBound) -> Option<Type> {
+    let TypeParamBound::Trait(trait_bound) = bound else {
+        return None;
+    };
+
     // Check if this is a Stream trait.
     let last_segment = trait_bound.path.segments.last()?;
     if last_segment.ident != "Stream" {
