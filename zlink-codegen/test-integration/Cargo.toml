@@ -23,3 +23,5 @@ zlink-codegen = { path = ".." }
 futures-util = { version = "0.3.31", default-features = false }
 tokio = { version = "1.0", features = ["rt", "macros"] }
 
+[lints]
+workspace = true
