@@ -62,6 +62,11 @@ where
                 Member::Parameters if parameters.is_some() => {
                     return Err(de::Error::duplicate_field("parameters"));
                 }
+                // Only the type of the error can tell what these are.
+                Member::Parameters if matches!(error, Some(Some(_))) => {
+                    map.next_value::<IgnoredAny>()?;
+                    parameters = Some(None);
+                }
                 Member::Parameters => parameters = Some(map.next_value()?),
                 Member::Continues if continues.is_some() => {
                     return Err(de::Error::duplicate_field("continues"));
