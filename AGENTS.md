@@ -30,6 +30,7 @@ cargo +nightly fmt --all
 
 # Run clippy with warnings as errors
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 
 # Check all features compile
 cargo check --all-features
