@@ -29,7 +29,7 @@ are `std`-only) and disable default features:
 
 ```toml
 [dependencies]
-zlink-core = { version = "0.10", default-features = false, features = ["proxy", "idl-parse", "defmt"] }
+zlink-core = { version = "0.11", default-features = false, features = ["proxy", "idl-parse", "defmt"] }
 ```
 
 zlink's macros reach zlink's items through the `zlink` crate by default. Without that crate, point
