@@ -4,6 +4,7 @@
 //! Rust types defined in the parent module. Uses byte-based parsing to avoid UTF-8 overhead.
 
 use super::*;
+use crate::Parameter;
 
 #[test]
 fn parse_primitive_types() {
