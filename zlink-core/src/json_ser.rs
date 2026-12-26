@@ -371,6 +371,7 @@ impl<'a> ByteSliceWriter<'a> {
         ByteSliceWriter { output, pos: 0 }
     }
 
+    #[inline]
     fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
         if self.pos + buf.len() > self.output.len() {
             return Err(Error::BufferTooSmall);
@@ -1200,6 +1201,7 @@ trait Write {
 }
 
 impl Write for &mut ByteSliceWriter<'_> {
+    #[inline]
     fn write_all(&mut self, buf: &[u8]) -> IoResult<()> {
         (**self).write_all(buf)
     }
