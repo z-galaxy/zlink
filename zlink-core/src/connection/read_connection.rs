@@ -586,19 +586,15 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// first, exactly as it was read, along with the file descriptors that came with it (`std`
     /// only). It's where the data of another protocol starts when switching the socket over to
     /// one, e.g. after a method call that asked for an upgrade (see [`Call::upgrade`]).
-    pub fn into_read_half(self) -> Rewind<Read> {
-        #[cfg(feature = "std")]
-        {
-            let (socket, data, fds) = self.into_unreceived();
+    pub fn into_read_half(mut self) -> Rewind<Read> {
+        self.unreceived_to_start();
 
-            Rewind::new(socket, data, fds)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let (socket, data) = self.into_unreceived();
-
-            Rewind::new(socket, data)
-        }
+        Rewind::new(
+            self.socket,
+            self.buffer,
+            #[cfg(feature = "std")]
+            self.pending_fds,
+        )
     }
 
     /// The credentials passed through over the socket with the latest message (if any).
@@ -652,21 +648,12 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     }
 
     /// Consume the connection into the read half of the socket, what was read from it but not
-    /// received, and the file descriptors that came with that (`std` only), positioned in it.
-    #[cfg(feature = "std")]
+    /// received, and the file descriptors that came with that, positioned in it.
+    #[cfg(all(feature = "handover", target_os = "linux"))]
     pub(super) fn into_unreceived(mut self) -> (Read, Vec<u8>, VecDeque<PendingFds>) {
         self.unreceived_to_start();
 
         (self.socket, self.buffer, self.pending_fds)
-    }
-
-    /// Consume the connection into the read half of the socket and what was read from it but not
-    /// received.
-    #[cfg(not(feature = "std"))]
-    pub(super) fn into_unreceived(mut self) -> (Read, Vec<u8>) {
-        self.unreceived_to_start();
-
-        (self.socket, self.buffer)
     }
 
     // Moves what wasn't received to the start of the buffer, which holds nothing else then.
