@@ -1066,7 +1066,7 @@ async fn receive_reply_misfit_varlink_service_error() {
 }
 
 /// The parameters of an error are deserialized as those of a successful reply are, so they can be
-/// of any type that can be deserialized from JSON.
+/// of any type that can be deserialized from JSON, wherever the error's name is in the reply.
 #[tokio::test]
 async fn receive_reply_error_with_parameters_of_any_type() {
     use alloc::collections::BTreeMap;
@@ -1081,25 +1081,28 @@ async fn receive_reply_error_with_parameters_of_any_type() {
         },
     }
 
-    let socket = MockSocket::with_responses(&[
+    for reply in [
         r#"{"error":"org.example.Quota","parameters":{"used":18446744073709551616,"by_uid":{"1000":1},"path":"/a"}}"#,
-    ]);
-    let (read, _write) = socket.split();
-    let mut conn = ReadConnection::new(read, 0);
+        r#"{"parameters":{"used":18446744073709551616,"by_uid":{"1000":1},"path":"/a"},"com.example.b":1,"error":"org.example.Quota"}"#,
+    ] {
+        let socket = MockSocket::with_responses(&[reply]);
+        let (read, _write) = socket.split();
+        let mut conn = ReadConnection::new(read, 0);
 
-    let result = conn.receive_reply::<(), Error<'_>>().await.unwrap();
-    #[cfg(feature = "std")]
-    let (reply, _fds) = result;
-    #[cfg(not(feature = "std"))]
-    let reply = result;
-    assert_eq!(
-        reply.unwrap_err(),
-        Error::Quota {
-            used: 1 << 64,
-            by_uid: [(1000, 1)].into(),
-            path: "/a",
-        }
-    );
+        let result = conn.receive_reply::<(), Error<'_>>().await.unwrap();
+        #[cfg(feature = "std")]
+        let (reply, _fds) = result;
+        #[cfg(not(feature = "std"))]
+        let reply = result;
+        assert_eq!(
+            reply.unwrap_err(),
+            Error::Quota {
+                used: 1 << 64,
+                by_uid: [(1000, 1)].into(),
+                path: "/a",
+            }
+        );
+    }
 }
 
 #[tokio::test]

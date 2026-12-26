@@ -19,8 +19,12 @@ use super::{
 };
 #[cfg(feature = "std")]
 use alloc::collections::VecDeque;
-use alloc::vec::Vec;
-use serde::{Deserialize, de::IgnoredAny};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use serde::{
+    Deserialize,
+    de::{IgnoredAny, value::MapDeserializer},
+};
+use serde_json::value::RawValue;
 
 #[cfg(feature = "std")]
 use std::os::fd::OwnedFd;
@@ -246,7 +250,7 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     return Err(crate::Error::VarlinkService(e.into()).into());
                 }
 
-                match serde_json::from_str(json) {
+                match serde_json::from_str(json).or_else(|_| deserialize_error_first(json)) {
                     Ok(e) => Ok(Err(e)),
                     // So do the errors that the client doesn't know.
                     Err(_) => Err(crate::Error::UnknownErrorReply(error.into()).into()),
@@ -714,6 +718,22 @@ fn ends_call(continues: Option<bool>, more: bool) -> core::result::Result<bool, 
         Some(true) if !more => Err(Fault::Protocol(crate::Error::ProtocolViolation)),
         _ => Ok(continues != Some(true)),
     }
+}
+
+/// Deserializes an error reply as `T`, which gets the `error` before the `parameters`, whichever
+/// comes first in `json`.
+///
+/// Only the error tells the type of its parameters, so an enum that derives `Deserialize` buffers
+/// the ones that come first. That makes it fail for some types that can be deserialized from JSON,
+/// such as `u128` and maps whose keys are numbers.
+fn deserialize_error_first<'de, T>(json: &'de str) -> serde_json::Result<T>
+where
+    T: Deserialize<'de>,
+{
+    // The map gives its members in the order of the alphabet.
+    let members: BTreeMap<String, &RawValue> = serde_json::from_str(json)?;
+
+    T::deserialize(MapDeserializer::new(members.into_iter()))
 }
 
 /// The file descriptors that a receive expects, beyond those of a connection that receives them
