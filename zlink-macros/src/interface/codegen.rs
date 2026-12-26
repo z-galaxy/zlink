@@ -1329,47 +1329,9 @@ fn generate_methods_match(methods_info: &[MethodInfo], ctx: &HandleBodyContext<'
             })
         };
 
-        // A method that takes an array of file descriptors, and so a fixed number of them, isn't
-        // called with another number: the call is refused with `InvalidParameter`, as the Varlink
-        // specification recommends. The file descriptors aren't a parameter on the wire, so the
-        // error names the first parameter marked with `#[zlink(fd_index)]`, which references them.
-        // The trait takes the array's length from the type of the parameter, which can be an
-        // alias of an array, and a type that isn't one, such as a `Vec`, doesn't build.
         #[cfg(feature = "std")]
         let return_expr = match method.fds_array_param() {
-            Some((param, name)) => {
-                let ty = &param.ty;
-                let fds = quote! { ::std::vec::Vec<::std::os::fd::OwnedFd> };
-                let invalid = refusal(
-                    ctx,
-                    quote! {
-                        #crate_path::varlink_service::Error::InvalidParameter {
-                            parameter: ::core::convert::From::from(#name),
-                        }
-                    },
-                );
-                quote! {{
-                    #[diagnostic::on_unimplemented(
-                        message = "`{Self}` isn't an array of file descriptors",
-                        label = "a method that marks a parameter with `#[zlink(fd_index)]` takes \
-                                 its file descriptors as an array, `[OwnedFd; N]`",
-                    )]
-                    trait __ZlinkFdArray: ::core::marker::Sized {
-                        fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds>;
-                    }
-                    impl<const N: usize> __ZlinkFdArray for [::std::os::fd::OwnedFd; N] {
-                        fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds> {
-                            ::core::convert::TryFrom::try_from(fds)
-                        }
-                    }
-                    match <#ty as __ZlinkFdArray>::__zlink_from_fds(__zlink_fds) {
-                        ::core::result::Result::Ok(__zlink_fds) => {
-                            #return_expr
-                        }
-                        ::core::result::Result::Err(_) => #invalid,
-                    }
-                }}
-            }
+            Some((param, name)) => check_num_fds(param, &name, return_expr, ctx),
             None => return_expr,
         };
 
@@ -1460,6 +1422,57 @@ fn generate_method_call(method: &MethodInfo) -> TokenStream {
 
         quote! { self.#name(#(#args),*).await }
     }
+}
+
+/// Generate the check that a call comes with as many file descriptors as `param`, an array of them,
+/// holds, around `result`, the `HandleResult` of the call.
+///
+/// Another number of them is refused with `InvalidParameter`, as the Varlink specification
+/// recommends. The file descriptors aren't a parameter on the wire, so the error names the first
+/// parameter marked with `#[zlink(fd_index)]`, which references them: `index`.
+///
+/// The trait takes the array's length from the type of the parameter, which can be an alias of an
+/// array, and a type that isn't one, such as a `Vec`, doesn't build.
+#[cfg(feature = "std")]
+fn check_num_fds(
+    param: &ParamInfo,
+    index: &str,
+    result: TokenStream,
+    ctx: &HandleBodyContext<'_>,
+) -> TokenStream {
+    let crate_path = ctx.crate_path;
+    let ty = &param.ty;
+    let fds = quote! { ::std::vec::Vec<::std::os::fd::OwnedFd> };
+    let invalid = refusal(
+        ctx,
+        quote! {
+            #crate_path::varlink_service::Error::InvalidParameter {
+                parameter: ::core::convert::From::from(#index),
+            }
+        },
+    );
+
+    quote! {{
+        #[diagnostic::on_unimplemented(
+            message = "`{Self}` isn't an array of file descriptors",
+            label = "a method that marks a parameter with `#[zlink(fd_index)]` takes \
+                     its file descriptors as an array, `[OwnedFd; N]`",
+        )]
+        trait __ZlinkFdArray: ::core::marker::Sized {
+            fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds>;
+        }
+        impl<const N: usize> __ZlinkFdArray for [::std::os::fd::OwnedFd; N] {
+            fn __zlink_from_fds(fds: #fds) -> ::core::result::Result<Self, #fds> {
+                ::core::convert::TryFrom::try_from(fds)
+            }
+        }
+        match <#ty as __ZlinkFdArray>::__zlink_from_fds(__zlink_fds) {
+            ::core::result::Result::Ok(__zlink_fds) => {
+                #result
+            }
+            ::core::result::Result::Err(_) => #invalid,
+        }
+    }}
 }
 
 /// Build a mapping from the string representation of each of `types` to the index of its variant in
