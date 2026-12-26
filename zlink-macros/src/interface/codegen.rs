@@ -212,15 +212,7 @@ pub(super) fn generate_trait_impl(
             )
         } else {
             // Generate an enum stream type when all methods return concrete types.
-            let reply_stream_enum = generate_reply_stream_enum(
-                methods_info,
-                &reply_stream_name,
-                &reply_stream_params_name,
-                &reply_stream_error_ty,
-                &stream_item_type_map,
-                &stream_error_type_map,
-                crate_path,
-            );
+            let reply_stream_enum = generate_reply_stream_enum(methods_info, &handle_body_ctx);
             (
                 quote! { #reply_stream_name },
                 quote! { #reply_stream_params_name },
@@ -594,99 +586,18 @@ fn generate_reply_stream_params_enum(
 }
 
 /// Generate the ReplyStream enum for concrete stream types (using pin-project-lite).
-/// Build the body that maps `__r` (the user stream's item) into the trait's required
-/// `Result<Reply<ReplyStreamParams>, ReplyStreamError>` shape.
-///
-/// Used by both the boxed (`impl Trait`) and concrete-type stream wrappers.
-fn build_stream_map_body(
-    stream: &StreamInfo,
-    params_variant: &Ident,
-    reply_stream_params_name: &Ident,
-    reply_stream_error_ty: &TokenStream,
-    stream_error_type_map: &HashMap<String, usize>,
-    crate_path: &TokenStream,
-) -> TokenStream {
-    let result_ty = quote! {
-        ::core::result::Result::<
-            #crate_path::Reply<#reply_stream_params_name>,
-            #reply_stream_error_ty,
-        >
-    };
-    let wrap_ok = quote! {
-        #result_ty::Ok(__rep.map(|__p| #reply_stream_params_name::#params_variant(__p)))
-    };
-    if let Some(ty) = &stream.error_type {
-        let variant_idx = stream_error_type_map[&ty.to_token_stream().to_string()];
-        // The type is the `ReplyStreamError` enum, as the stream yields errors.
-        let error_variant = format_ident!(
-            "__{}Variant{}",
-            reply_stream_error_ty.to_string(),
-            variant_idx
-        );
-
-        quote! {
-            match __r {
-                ::core::result::Result::Ok(__rep) => { #wrap_ok }
-                ::core::result::Result::Err(__err) => {
-                    #result_ty::Err(#reply_stream_error_ty::#error_variant(__err))
-                }
-            }
-        }
-    } else {
-        // Alias `__rep` so the `wrap_ok` template above is identical in both arms.
-        quote! { { let __rep = __r; #wrap_ok } }
-    }
-}
-
-/// Build the closure that adapts a stream item from the user's stream into the trait's stream
-/// item shape (`ReplyStreamItem<P, E>`).
-///
-/// On `std`:
-///   * `return_fds` → `|(__r, __fds)| (#map_body, __fds)`, with `__fds` collected into `Fd`s
-///   * otherwise    → `|__r| (#map_body, Vec::new())`
-///
-/// On `no_std`: `|__r| #map_body` (no FDs).
-fn build_stream_item_map_closure(
-    map_body: &TokenStream,
-    return_fds: bool,
-    crate_path: &TokenStream,
-) -> TokenStream {
-    #[cfg(feature = "std")]
-    {
-        let fds_expr = if return_fds {
-            collect_fds(quote! { __fds }, crate_path)
-        } else {
-            quote! { ::std::vec::Vec::new() }
-        };
-        let arg_pat = if return_fds {
-            quote! { (__r, __fds) }
-        } else {
-            quote! { __r }
-        };
-        quote! {
-            |#arg_pat| {
-                let __mapped = #map_body;
-                (__mapped, #fds_expr)
-            }
-        }
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        let _ = (return_fds, crate_path);
-        quote! { |__r| { #map_body } }
-    }
-}
-
 /// This avoids boxing when all streaming methods return concrete types.
 fn generate_reply_stream_enum(
     methods_info: &[MethodInfo],
-    enum_name: &Ident,
-    reply_stream_params_name: &Ident,
-    reply_stream_error_ty: &TokenStream,
-    stream_item_type_map: &HashMap<String, usize>,
-    stream_error_type_map: &HashMap<String, usize>,
-    crate_path: &TokenStream,
+    ctx: &HandleBodyContext<'_>,
 ) -> TokenStream {
+    let HandleBodyContext {
+        crate_path,
+        reply_stream_params_name,
+        reply_stream_error_ty,
+        reply_stream_name: enum_name,
+        ..
+    } = ctx;
     let projection_name = format_ident!("{}Proj", enum_name);
 
     // Collect streaming methods with their streams.
@@ -717,25 +628,12 @@ fn generate_reply_stream_enum(
     //   * `(Reply<T>, FDs)`                 (return_fds)    — wrap in `Ok(...)` (with FDs)
     //   * `(Result<Reply<T>, E>, FDs)`      (return_fds + error)
     //
-    // The trait's stream item shape is built by `build_stream_map_body` /
-    // `build_stream_item_map_closure`.
+    // The trait's stream item shape is built by `map_stream_item`.
     let poll_arms: Vec<TokenStream> = streaming_methods
         .iter()
         .map(|(method, stream)| {
             let variant_name = format_ident!("{}", method.varlink_name);
-            let type_str = stream.item_type.to_token_stream().to_string();
-            let variant_idx = stream_item_type_map.get(&type_str).copied().unwrap_or(0);
-            let params_variant =
-                format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
-            let map_body = build_stream_map_body(
-                stream,
-                &params_variant,
-                reply_stream_params_name,
-                reply_stream_error_ty,
-                stream_error_type_map,
-                crate_path,
-            );
-            let item_map = build_stream_item_map_closure(&map_body, method.return_fds, crate_path);
+            let item_map = map_stream_item(method, stream, ctx);
             quote! {
                 #projection_name::#variant_name { stream } => {
                     stream.poll_next(cx).map(|__opt| __opt.map(#item_map))
@@ -768,6 +666,59 @@ fn generate_reply_stream_enum(
                 }
             }
         }
+    }
+}
+
+/// Generate the closure that makes an item of the `ReplyStream` out of one of the `stream` that
+/// `method` returns.
+fn map_stream_item(
+    method: &MethodInfo,
+    stream: &StreamInfo,
+    ctx: &HandleBodyContext<'_>,
+) -> TokenStream {
+    let HandleBodyContext {
+        crate_path,
+        reply_stream_params_name,
+        reply_stream_error_ty,
+        stream_item_type_map,
+        stream_error_type_map,
+        ..
+    } = ctx;
+
+    let variant_idx = stream_item_type_map[&stream.item_type.to_token_stream().to_string()];
+    let variant = format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
+    let variant = quote! { #reply_stream_params_name::#variant };
+    let reply = match &stream.error_type {
+        Some(ty) => {
+            let variant_idx = stream_error_type_map[&ty.to_token_stream().to_string()];
+            // The type is the `ReplyStreamError` enum, as the stream yields errors.
+            let error_variant = format_ident!(
+                "__{}Variant{}",
+                reply_stream_error_ty.to_string(),
+                variant_idx
+            );
+
+            quote! {
+                __reply
+                    .map(|__reply| __reply.map(#variant))
+                    .map_err(#reply_stream_error_ty::#error_variant)
+            }
+        }
+        None => quote! { ::core::result::Result::Ok(__reply.map(#variant)) },
+    };
+    let (item, reply) = if method.return_fds {
+        let fds = collect_fds(quote! { __fds }, crate_path);
+
+        (quote! { (__reply, __fds) }, quote! { (#reply, #fds) })
+    } else {
+        (quote! { __reply }, without_fds(reply))
+    };
+
+    quote! {
+        |#item| -> #crate_path::service::ReplyStreamItem<
+            #reply_stream_params_name,
+            #reply_stream_error_ty,
+        > { #reply }
     }
 }
 
@@ -1227,11 +1178,7 @@ fn generate_reply_stream(
 ) -> TokenStream {
     let HandleBodyContext {
         crate_path,
-        reply_stream_params_name,
-        reply_stream_error_ty,
         reply_stream_name,
-        stream_item_type_map,
-        stream_error_type_map,
         needs_stream_boxing,
         ..
     } = ctx;
@@ -1242,17 +1189,7 @@ fn generate_reply_stream(
         return quote! { #reply_stream_name::#variant { stream: __stream } };
     }
 
-    let variant_idx = stream_item_type_map[&stream.item_type.to_token_stream().to_string()];
-    let variant = format_ident!("__{}Variant{}", reply_stream_params_name, variant_idx);
-    let map_body = build_stream_map_body(
-        stream,
-        &variant,
-        reply_stream_params_name,
-        reply_stream_error_ty,
-        stream_error_type_map,
-        crate_path,
-    );
-    let item_map = build_stream_item_map_closure(&map_body, method.return_fds, crate_path);
+    let item_map = map_stream_item(method, stream, ctx);
 
     quote! {
         {
