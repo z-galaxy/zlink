@@ -156,6 +156,17 @@ tokio::select! {
 
 The examples and tests in the zlink repository all follow this pattern.
 
+### How many clients a server serves
+
+A server limits the number of connections that it serves at once, so that clients can't use up the
+file descriptors of the process when they connect. It closes the connections of further clients,
+which can connect again once others leave.
+
+The limit is three eighths of the number of file descriptors that the process can have open
+(`RLIMIT_NOFILE`). That number is usually 1024 on Linux, which makes 384 connections. If your
+service has more clients at once, raise `RLIMIT_NOFILE` before you run the server, for example with
+`LimitNOFILE=` in the systemd unit of the service.
+
 ## Service state: mutable, without locks
 
 Here's something that tends to raise eyebrows when people first see it. Let's give our service some
@@ -200,7 +211,7 @@ work, spawn a task for it and stream progress back through a
 
 A method that waits — for a disk, a timer or another service — holds up the method calls of every
 other client while it does, since the `Server` handles one call at a time. `MultiServer` makes a
-service for each connection that it accepts instead, with a closure that it calls with the
+service for each connection that it serves instead, with a closure that it calls with the
 connection, and serves the connections concurrently: while a call on one connection waits, the calls
 on the others are handled. Each service is dropped along with its connection, once the server finds
 the connection closed. Like the `Server`, it spawns no tasks, and its methods still take `&mut self`
@@ -258,8 +269,9 @@ work, or run it on a thread of its own.
 
 `MultiServer::run_until` stops it [gracefully](restarts.html), as `Server::run_until` does, and
 gives back each connection with its service. The closure gets each connection, as a mutable
-reference, as it's accepted. A service that needs to know more of the peer than the closure can find
-out synchronously, such as its credentials, finds it out in a method, through a
+reference, as it's accepted, except for those that the server has
+[no room for](#how-many-clients-a-server-serves). A service that needs to know more of the peer than
+the closure can find out synchronously, such as its credentials, finds it out in a method, through a
 `#[zlink(peer_info)]` parameter, and keeps it. Anything else that makes the services, such as a type
 of your own that holds what they're made from, implements `MakeService`, and is given to
 `MultiServer::from_make_service` instead.
@@ -490,7 +502,8 @@ impl Ftl {
 
 Every client that called `GetDriveCondition` with the `more` flag receives a new reply whenever
 `set` is called. While a stream is active, the `Server` keeps serving other calls and other
-connections; the streaming connection is simply parked in the server's event loop.
+connections; the streaming connection is simply parked in the server's event loop. Once the server
+finds that the client left, it drops the stream.
 
 For full control, a streaming method can also return any custom
 `impl Stream<Item = Reply<T>>` (or `Item = Result<Reply<T>, E>` to be able to emit errors

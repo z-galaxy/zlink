@@ -882,6 +882,21 @@ where
         )
     }
 
+    /// Wait until the peer leaves, while we have nothing to send to it, and return whether it did.
+    ///
+    /// That's `false` once we can't tell any more when the peer leaves, because it sent its next
+    /// call or shut down its writing half, or if the socket can't tell at all. An error means that
+    /// we can't receive the next call any more.
+    #[cfg(feature = "server")]
+    pub(crate) async fn peer_left(&mut self) -> Result<bool> {
+        match self.read.fill().await {
+            Ok(()) | Err(crate::Error::UnexpectedEof) => (),
+            Err(e) => return Err(e),
+        }
+
+        Ok(!self.write.is_peer_receiving().await)
+    }
+
     // Writes what's queued, but stops once the next reply after those to `calls` is buffered, as
     // the peer can stop reading our calls until we read its replies. It discards the replies to
     // `calls`, and `fds` is what the one after them expects. Returns whether it stopped before it

@@ -1,3 +1,4 @@
+mod connection_limit;
 #[cfg(all(feature = "handover", target_os = "linux"))]
 mod handover;
 mod in_turn;
@@ -14,6 +15,7 @@ mod interface;
 mod upgrade;
 
 use alloc::{boxed::Box, vec::Vec};
+use connection_limit::ConnectionLimit;
 use core::{
     fmt::Debug,
     future::{Future, poll_fn},
@@ -22,7 +24,7 @@ use core::{
     task::{Context, Poll},
 };
 use futures_util::{
-    FutureExt, StreamExt,
+    FutureExt, Stream,
     future::{MaybeDone, maybe_done},
 };
 use in_turn::poll_in_turn;
@@ -98,6 +100,23 @@ where
     /// the listener stops accepting connections, the server returns once it's done with all of
     /// them, including the upgraded ones. [`Server::run_until`] stops it gracefully instead.
     ///
+    /// # Number of connections
+    ///
+    /// The server limits the number of connections that it serves at once (`std` only), so that its
+    /// clients can't use up the file descriptors of the process when they connect. It closes the
+    /// connections of further clients until others leave, as the Varlink specification recommends.
+    /// It may also refuse a client right after another one left, as it may not know that yet.
+    ///
+    /// The limit is three eighths of the number of file descriptors that the process can have open
+    /// (`RLIMIT_NOFILE`) when the server starts to run. That number is usually 1024 on Linux, which
+    /// makes 384 connections. If your service has more clients at once, raise `RLIMIT_NOFILE`
+    /// before you run the server. The connections that you give to the server count too, but it
+    /// serves all of them (see [`Server::with_connections`]).
+    ///
+    /// The limit counts neither the file descriptors that your service opens or receives from its
+    /// clients, nor the connections of other servers in the process. If these use up the rest, the
+    /// server fails to accept the next connection, and returns the error.
+    ///
     /// # Caveats
     ///
     /// Due to [a bug in the rust compiler][abrc], the future returned by this method can not be
@@ -162,7 +181,9 @@ where
             connections,
         } = self;
         Service::set_up_listener(&listener);
-        let connections = Self::serve(&mut listener, &mut service, connections, stop).await?;
+        let limit = ConnectionLimit::new();
+        let connections =
+            Self::serve(&mut listener, &mut service, connections, limit, stop).await?;
 
         Ok(Stopped {
             listener,
@@ -171,13 +192,14 @@ where
         })
     }
 
-    /// Serve `connections`, along with those that `listener` accepts, with `service` until `stop`
-    /// completes or the listener and all of the connections are closed, and give back the
-    /// connections that are between two method calls by then.
+    /// Serve `connections`, along with those that `listener` accepts, up to `limit`, with `service`
+    /// until `stop` completes or the listener and all of the connections are closed, and give back
+    /// the connections that are between two method calls by then.
     async fn serve<Stop>(
         listener: &mut Listener,
         service: &mut Service,
         connections: Vec<Connection<Listener::Socket>>,
+        mut limit: ConnectionLimit,
         stop: Stop,
     ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
@@ -206,12 +228,20 @@ where
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
         }
-        let mut accepting = pin!(accept(listener).fuse());
+        let mut accepting = pin!(accept(listener));
         let mut listener_closed = false;
-        let mut reply_streams = Vec::<ReplyStream<Service::ReplyStream, Listener::Socket>>::new();
+        // The connection that the server accepted last, until it has room for it, and how many more
+        // turns the others get before the server closes it.
+        let mut accepted = None;
+        let mut turns_left = 0;
+        // The futures that wait for the next reply of each stream, and hold its connection
+        // meanwhile. They're kept as the reads are.
+        let mut reply_streams = Vec::new();
         // The read and the reply stream to poll first, so that they take turns.
         let mut next_read = 0;
         let mut next_reply_stream = 0;
+        // How many more reads can complete before what comes after them gets its turn.
+        let mut reads_left = MAX_READS_IN_A_ROW;
 
         while !stopped {
             // Take back the connections that the futures in the background are done with.
@@ -223,14 +253,24 @@ where
                     Some((conn, NextStep::Receive)) => {
                         reads.push(Box::pin(read_call(conn, &give_back)));
                     }
-                    Some((conn, NextStep::Stream(stream))) => {
-                        reply_streams.push(ReplyStream::new(stream, conn));
+                    Some((conn, NextStep::Stream(replies))) => {
+                        reply_streams.push(Box::pin(next_reply(replies, conn)));
                     }
                     Some((_, NextStep::Upgrade(_) | NextStep::Close)) | None => (),
                 }
 
                 false
             });
+            if let Some(conn) = accepted.take() {
+                if limit.has_room(reads.len() + reply_streams.len() + background.len()) {
+                    reads.push(Box::pin(read_call(conn, &give_back)));
+                } else if turns_left == 0 {
+                    limit.refuse(*conn);
+                } else {
+                    turns_left -= 1;
+                    accepted = Some(conn);
+                }
+            }
             if listener_closed
                 && reads.is_empty()
                 && reply_streams.is_empty()
@@ -239,12 +279,38 @@ where
                 break;
             }
 
-            let reading =
-                poll_fn(|cx| poll_in_turn(&mut reads, next_read, |read| read.as_mut().poll(cx)));
+            // The server accepts no other connection while it has no room for the last one.
+            let is_full = accepted.is_some();
+            let accepting_next = poll_fn(|cx| {
+                if is_full {
+                    return Poll::Pending;
+                }
+
+                accepting.as_mut().poll(cx)
+            });
+            let reading = poll_fn(|cx| {
+                if reads_left == 0 {
+                    // What comes after the reads gets its turn, even if more of them are ready. If
+                    // it has nothing to do, the wake-up has the server go on with them at once.
+                    reads_left = MAX_READS_IN_A_ROW;
+                    cx.waker().wake_by_ref();
+
+                    return Poll::Pending;
+                }
+
+                poll_in_turn(&mut reads, next_read, |read| read.as_mut().poll(cx))
+            });
             let replying = poll_fn(|cx| {
-                poll_in_turn(&mut reply_streams, next_reply_stream, |replies| {
-                    replies.stream.poll_next_unpin(cx)
+                poll_in_turn(&mut reply_streams, next_reply_stream, |reply| {
+                    reply.as_mut().poll(cx)
                 })
+            });
+            let idling = poll_fn(|_| {
+                if is_full {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
             });
 
             futures_util::select_biased! {
@@ -256,19 +322,26 @@ where
                 // to.
                 () = stop => stopped = true,
                 // 2. Accept a new connection.
-                (listener, conn) = accepting => {
+                (listener, conn) = accepting_next.fuse() => {
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            reads.push(Box::pin(read_call(Box::new(conn), &give_back)));
+                            accepted = Some(Box::new(conn));
+                            // That's one more than the reads get in a row, so that the reply
+                            // streams get one too.
+                            turns_left = MAX_READS_IN_A_ROW + 1;
                         }
                         None => listener_closed = true,
                     }
-                    accepting.set(accept(listener).fuse());
+                    accepting.set(accept(listener));
+                    // The other futures of the task get their turn too, even if the listener always
+                    // has a connection to accept.
+                    yield_now().await;
                 }
                 // 3. Handle the method calls read from the connections.
                 (idx, (mut conn, read)) = reading.fuse() => {
                     next_read = idx + 1;
+                    reads_left -= 1;
                     let next = match read {
                         Ok(()) => {
                             let handling = handle_next(&mut conn, service);
@@ -305,49 +378,48 @@ where
                     let _read = reads.swap_remove(idx);
                 }
                 // 4. Read replies from the reply streams and send them off.
-                (idx, item) = replying.fuse() => {
+                (idx, (replies, mut conn, item)) = replying.fuse() => {
                     next_reply_stream = idx + 1;
-                    let conn = &mut reply_streams[idx].conn;
+                    // The reads and the replies alternate as long as there are both.
+                    reads_left = 1;
                     let id = conn.id();
 
                     match item {
                         Some(Ok(item)) => {
                             let sending = async {
-                                enqueue_item(conn, item)?;
+                                enqueue_item(&mut conn, item)?;
 
                                 conn.flush().await
                             };
                             match sending.now_or_never() {
-                                Some(Ok(())) => (),
+                                Some(Ok(())) => {
+                                    reply_streams[idx].set(next_reply(replies, conn));
+                                    continue;
+                                }
                                 Some(Err(e)) => {
                                     warn!("Error writing to client {}: {:?}", id, e);
-                                    reply_streams.swap_remove(idx);
                                 }
                                 // The next reply waits until the client has made room for this
                                 // one.
                                 None => {
-                                    let ReplyStream { stream, conn } =
-                                        reply_streams.swap_remove(idx);
-                                    let next = NextStep::Stream(stream);
+                                    let next = NextStep::Stream(replies);
                                     let writing = write_rest(conn, next, &give_back);
                                     background.push(Box::pin(maybe_done(writing)));
                                 }
                             }
                         }
-                        Some(Err(Unfinished)) => {
-                            warn!(
-                                "The replies to client {} ended without the final one, closing it",
-                                id
-                            );
-                            reply_streams.swap_remove(idx);
-                        }
+                        // This closes the connection.
+                        Some(Err(Unfinished)) => (),
                         None => {
                             trace!("Stream closed for client {}", id);
-                            let ReplyStream { conn, .. } = reply_streams.swap_remove(idx);
                             reads.push(Box::pin(read_call(conn, &give_back)));
                         }
                     }
+                    let _reply = reply_streams.swap_remove(idx);
                 }
+                // 5. Nothing else is ready, except perhaps reads that sit out this poll. So the
+                // server closes the connection that it has no room for without waiting any longer.
+                () = idling.fuse() => turns_left = 0,
             }
         }
         let served = reads.len() + reply_streams.len() + background.len();
@@ -452,7 +524,22 @@ where
 {
 }
 
+/// How many reads, most of which give a method call, a server handles in a row before the rest of
+/// its work, such as sending the next reply of a stream, gets its turn.
+///
+/// While streams have replies ready, the rest gets its turn after each read. Otherwise, it waits
+/// for up to this many reads, as polling all the streams takes time too.
+///
+/// The number is odd because tokio and zruntime let a task do only 128 I/O operations before it
+/// yields. With a number that divides 128, such as 32, the turn could always come just when the
+/// task has no operations left.
+const MAX_READS_IN_A_ROW: usize = 31;
+
 /// Accept the next connection from `listener`, which comes back along with it.
+///
+/// This first yields three times, each of which lets the server serve one of the others, so that
+/// clients that keep connecting can't hold them up. Once wouldn't be enough, as the server also has
+/// to read from each connection that it accepted, if only to find out that the client closed it.
 async fn accept<Listener>(
     listener: &mut Listener,
 ) -> (
@@ -462,9 +549,27 @@ async fn accept<Listener>(
 where
     Listener: listener::Listener,
 {
+    for _ in 0..3 {
+        yield_now().await;
+    }
     let conn = listener.accept().await;
 
     (listener, conn)
+}
+
+/// Let the other futures of the task, and the runtime, run before going on.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+
+        Poll::Pending
+    })
+    .await
 }
 
 /// Read the next method call on `conn` into its buffer, and give `conn` back along with whether
@@ -483,6 +588,25 @@ where
     let read = unless_given_back(pin!(conn.read_mut().fill()), give_back).await;
 
     (conn, read.unwrap_or(Ok(())))
+}
+
+/// Wait for the next reply to send over `conn` (see [`Replies::next_for`]), and give it back along
+/// with `replies` and `conn`.
+async fn next_reply<St, Params, Error, Sock>(
+    mut replies: Replies<St>,
+    mut conn: Box<Connection<Sock>>,
+) -> (
+    Replies<St>,
+    Box<Connection<Sock>>,
+    Option<Result<ReplyStreamItem<Params, Error>, Unfinished>>,
+)
+where
+    St: Stream<Item = ReplyStreamItem<Params, Error>> + Unpin,
+    Sock: Socket,
+{
+    let reply = replies.next_for(&mut conn).await;
+
+    (replies, conn, reply)
 }
 
 /// Write what `conn` has left to write, however long its client takes to make room for it, and
@@ -761,22 +885,6 @@ where
     }
 
     polled
-}
-
-/// Method reply stream and connection pair.
-#[derive(Debug)]
-struct ReplyStream<St, Sock: Socket> {
-    stream: Replies<St>,
-    conn: Box<Connection<Sock>>,
-}
-
-impl<St, Sock> ReplyStream<St, Sock>
-where
-    Sock: Socket,
-{
-    fn new(stream: Replies<St>, conn: Box<Connection<Sock>>) -> Self {
-        Self { stream, conn }
-    }
 }
 
 /// What the server does with a connection after handling a method call received on it.

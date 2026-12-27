@@ -236,6 +236,26 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.socket.flush().await
     }
 
+    /// Whether the peer can still receive messages, as far as the socket can tell without sending
+    /// any.
+    #[cfg(feature = "server")]
+    pub(super) async fn is_peer_receiving(&mut self) -> bool {
+        #[cfg(feature = "std")]
+        let fds: &[Fd<'_>] = &[];
+
+        // An empty write sends nothing, but fails on a Unix domain socket that the peer closed.
+        self.socket
+            .write(
+                &[],
+                #[cfg(feature = "std")]
+                fds,
+                #[cfg(all(feature = "std", target_os = "linux"))]
+                None,
+            )
+            .await
+            .is_ok()
+    }
+
     /// The underlying write half of the socket.
     pub fn write_half(&self) -> &Write {
         &self.socket

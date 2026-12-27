@@ -3,14 +3,15 @@ use core::task::Poll;
 /// Poll `items` in turn with `poll`, from the one at the index `start` on, until one is ready,
 /// whose index comes with its output.
 ///
-/// An index past the last item wraps around, so a server that starts after the item that was ready
-/// last has them all take turns, in which none can hold up the others.
+/// An index past the last item stands for the first one. So a server that starts after the item
+/// that was ready last has all of them take turns, even if it removed that item since, and none
+/// can hold up the others.
 pub(super) fn poll_in_turn<Item, Output>(
     items: &mut [Item],
     start: usize,
     mut poll: impl FnMut(&mut Item) -> Poll<Output>,
 ) -> Poll<(usize, Output)> {
-    let start = start % items.len().max(1);
+    let start = if start < items.len() { start } else { 0 };
     for idx in (start..items.len()).chain(0..start) {
         if let Poll::Ready(output) = poll(&mut items[idx]) {
             return Poll::Ready((idx, output));
@@ -32,12 +33,13 @@ mod tests {
     }
 
     #[test]
-    fn index_past_the_last_item_wraps_around() {
+    fn index_past_the_last_item_stands_for_the_first() {
         // The items before the start get their turn after those from it on.
         assert_eq!(pick(1, [true, false]), Some(0));
         // So does a start past the last item, as when the last one was ready before.
         assert_eq!(pick(2, [true, true]), Some(0));
-        assert_eq!(pick(5, [true, true]), Some(1));
+        // The same goes if that one was removed since.
+        assert_eq!(pick(3, [true, true]), Some(0));
     }
 
     #[test]

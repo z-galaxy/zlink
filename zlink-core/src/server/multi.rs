@@ -9,11 +9,12 @@ use core::{
     task::Poll,
 };
 
-use futures_util::StreamExt;
-
 use super::{
-    NextStep, Replies, SetUp, enqueue_item, listener,
+    NextStep, Replies, SetUp,
+    connection_limit::ConnectionLimit,
+    enqueue_item, listener,
     service::{self, TakeOver, Upgraded},
+    yield_now,
 };
 use crate::{Connection, connection::Socket};
 
@@ -22,7 +23,7 @@ use crate::{Connection, connection::Socket};
 /// [`Server`] serves all its connections with one service, which handles one method call at a time
 /// so that its methods can take `&mut self` without any locks. A method that takes a while to reply
 /// therefore holds up the method calls of all the other clients as well. This server makes a
-/// service for each connection that it accepts instead, through a [`MakeService`], such as a
+/// service for each connection that it serves instead, through a [`MakeService`], such as a
 /// closure that it calls with the connection, and serves the connections concurrently: while the
 /// method handling a call on one connection waits, such as for a timer or for I/O, the calls on the
 /// other connections are handled and replied to. The calls on each connection are still handled one
@@ -69,13 +70,14 @@ where
     Listener: listener::Listener,
     Make: MakeService<Listener::Socket>,
 {
-    /// Create a new server that serves each connection that `listener` accepts with the service
-    /// that the closure `make_service` makes for it.
+    /// Create a new server that serves the connections from `listener`, each with the service that
+    /// the closure `make_service` makes for it.
     ///
-    /// `make_service` is called with each connection as it's accepted. A service that needs to know
-    /// more of the peer at the other end, such as its credentials, can find it out in its methods,
-    /// which are given a [`PeerInfo`], and keep it. [`MultiServer::from_make_service`] takes
-    /// anything else that makes the services.
+    /// The server calls `make_service` with each connection as it accepts it, but not with those
+    /// that it closes because it has no room for them (see [`MultiServer::run`]). A service that
+    /// needs to know more of the peer at the other end, such as its credentials, can find it out in
+    /// its methods, which are given a [`PeerInfo`], and keep it. [`MultiServer::from_make_service`]
+    /// takes anything else that makes the services.
     ///
     /// A closure that's bound to a variable before it's passed needs the type of its argument, as
     /// in `|_conn: &mut _| ...`, for the compiler to infer that it takes a reference of any
@@ -93,8 +95,8 @@ where
         Self::from_make_service(listener, make_service)
     }
 
-    /// Create a new server that serves each connection that `listener` accepts with the service
-    /// that `make_service` makes for it.
+    /// Create a new server that serves the connections from `listener`, each with the service that
+    /// `make_service` makes for it.
     ///
     /// This is [`MultiServer::new`] for anything else that makes the services, such as a type of
     /// your own that holds what they're made from, which also gives the server a type that can be
@@ -130,6 +132,10 @@ where
     /// The server serves each connection as [`Server::run`] does, until it's closed. If the
     /// listener stops accepting connections, the server returns once it's done with all of them.
     /// [`MultiServer::run_until`] stops it gracefully instead.
+    ///
+    /// The server limits the number of its connections as [`Server::run`] does, and makes no
+    /// service for a connection beyond the limit. A client that leaves during a method call counts
+    /// until the method returns.
     ///
     /// If the listener fails to accept a connection, the server stops serving its connections as it
     /// does once the future given to [`MultiServer::run_until`] completes, and then returns the
@@ -200,7 +206,11 @@ where
             })
             .collect();
         let mut stopped = false;
+        let mut limit = ConnectionLimit::new();
         let mut listener_closed = false;
+        // The connection that the next round starts with. Some runtimes let a task do only so much
+        // I/O before it yields, so a round may not get to all the connections.
+        let mut next_turn = 0;
         // The error of the listener, which the server returns once it has stopped.
         let mut listener_error = None;
 
@@ -257,19 +267,26 @@ where
                         accepted = Some(conn);
                     }
                     let mut turned = false;
-                    for (i, (_, turn)) in turns.iter_mut().enumerate() {
+                    let start = next_turn % turns.len().max(1);
+                    // Even if no turn completes, the first connections may use up the I/O that the
+                    // runtime allows for in this round, so the next round starts one connection
+                    // further.
+                    next_turn = start + 1;
+                    for i in (start..turns.len()).chain(0..start) {
+                        let (_, turn) = &mut turns[i];
                         let Some(serving) = turn else {
                             continue;
                         };
                         // A method call on the connection polled before this one may have
                         // completed `stop`, after which no call is to be handled.
-                        if i > 0 && !stopped && stop.as_mut().poll(cx).is_ready() {
+                        if i != start && !stopped && stop.as_mut().poll(cx).is_ready() {
                             return Poll::Ready(true);
                         }
                         let Poll::Ready(slot) = serving.as_mut().poll(cx) else {
                             continue;
                         };
                         turned = true;
+                        next_turn = i + 1;
                         if matches!(slot, Slot::Closed) || (stopped && !slot.is_busy()) {
                             *turn = None;
                             done = true;
@@ -299,12 +316,18 @@ where
             };
             stopped |= stops;
 
+            // The clients that left make room for the one that the round accepted.
+            slots.retain(|slot| !matches!(slot, Slot::Closed));
             // What the round accepted is taken care of whether `stop` cut it short or not.
             match accepted {
                 Some(Ok(Some(mut conn))) => {
-                    Make::Service::take_in(&mut conn);
-                    let service = make_service.make_service(&mut conn);
-                    slots.push(Slot::Reading { conn, service });
+                    if limit.has_room(slots.len()) {
+                        Make::Service::take_in(&mut conn);
+                        let service = make_service.make_service(&mut conn);
+                        slots.push(Slot::Reading { conn, service });
+                    } else {
+                        limit.refuse(conn);
+                    }
                     // The server yields once it has accepted a connection, as it does after a
                     // round in which a connection did something, so that a listener that always
                     // has a connection to accept can't keep the other futures of the task from
@@ -319,7 +342,6 @@ where
                 }
                 None => (),
             }
-            slots.retain(|slot| !matches!(slot, Slot::Closed));
         }
         if let Some(e) = listener_error {
             return Err(e);
@@ -389,16 +411,16 @@ where
     }
 }
 
-/// What makes the service of each connection that a [`MultiServer`] accepts, or takes over.
+/// What makes the services of the connections that a [`MultiServer`] accepts, or takes over.
 ///
-/// The server calls [`MakeService::make_service`] with each connection as it accepts it, and serves
-/// the connection with the service that it returns until the connection is closed or the server
-/// stops. A server that takes over the connections of the previous instance of the program (see
-/// `MultiServer::take_over`) has it resume first, from the state that it saved in the previous
-/// instance (see `service::Resume`), and then calls it with each of those connections too, before
-/// the service resumes from the state that the previous instance saved for it. What it counts or
-/// registers of the connections, in the state that it shares with the services, it counts or
-/// registers anew for those.
+/// The server calls [`MakeService::make_service`] with each connection that it accepts and has room
+/// for (see [`MultiServer::run`]), and serves the connection with the service that it returns until
+/// the connection is closed or the server stops. A server that takes over the connections of the
+/// previous instance of the program (see `MultiServer::take_over`) has it resume first, from the
+/// state that it saved in the previous instance (see `service::Resume`), and then calls it with
+/// each of those connections too, before the service resumes from the state that the previous
+/// instance saved for it. What it counts or registers of the connections, in the state that it
+/// shares with the services, it counts or registers anew for those.
 ///
 /// It's implemented for the closures and functions that take the connection and return its service,
 /// which [`MultiServer::new`] takes. A type of your own that implements it, which
@@ -612,7 +634,7 @@ where
                     return self;
                 }
                 Slot::Streaming { conn, stream, .. } => {
-                    let Some(item) = stream.next().await else {
+                    let Some(item) = stream.next_for(conn).await else {
                         trace!("Stream closed for client {}", conn.id());
                         let Slot::Streaming { conn, service, .. } =
                             mem::replace(self, Slot::Closed)
@@ -624,10 +646,6 @@ where
                         continue;
                     };
                     let Ok(item) = item else {
-                        warn!(
-                            "The replies to client {} ended without the final one, closing it",
-                            conn.id()
-                        );
                         *self = Slot::Closed;
 
                         return self;
@@ -714,21 +732,6 @@ where
     (conn, service, next)
 }
 
-/// Let the other futures of the task, and the runtime, run before going on.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
-    })
-    .await
-}
-
 /// The output of `future`, if it completes as soon as it's polled.
 async fn poll_once<Fut>(future: Fut) -> Option<Fut::Output>
 where
@@ -745,13 +748,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        collections::VecDeque, format, rc::Rc, string::String, sync::Arc, task::Wake, vec::Vec,
-    };
+    use alloc::{collections::VecDeque, format, rc::Rc, string::String, sync::Arc, vec::Vec};
     use core::{
         cell::{Cell, RefCell},
         pin::pin,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::Ordering,
         task::{Context, Poll, Waker},
     };
 
@@ -764,7 +765,7 @@ mod tests {
         server::{
             listener::Listener as _,
             service::{HandleResult, Infallible, MethodReply, ReplyStreamItem},
-            tests::{Calls, Echo, Flag, Sockets, Stopping, Transfer, Transferring},
+            tests::{Calls, Echo, Flag, Sockets, Stopping, Transfer, Transferring, Wakes},
         },
         test_utils::mock_socket::MockSocket,
         varlink_service,
@@ -835,26 +836,28 @@ mod tests {
 
     #[tokio::test]
     async fn make_service_is_called_with_each_accepted_connection() {
-        // Each connection makes a call, and the second call stops the server.
+        // Each connection makes a call and stays open, and the second call stops the server.
         let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Count\"}\0"];
+        let sockets = [(); 2].map(|()| socket(&reads).staying_open());
         let calls = Rc::new(Calls::stopping_after(2));
         let numbering = Numbering {
             ids: Vec::new(),
             calls: calls.clone(),
         };
-        let server: MultiServer<Sockets, Numbering> = MultiServer::from_make_service(
-            Sockets(Some([socket(&reads), socket(&reads)].into())),
-            numbering,
-        );
+        let server: MultiServer<Sockets, Numbering> =
+            MultiServer::from_make_service(Sockets(Some(sockets.into())), numbering);
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
 
-        // The stopped server gives back what made the services, which made one for each connection.
-        // The first connection was closed after its call, and the second one is given back.
-        let made = stopped.make_service.ids;
-        assert_eq!(made.len(), 2);
-        assert_ne!(made[0], made[1]);
-        let [(conn, _)] = <[_; 1]>::try_from(stopped.connections).unwrap();
-        assert_eq!(conn.id(), made[1]);
+        // The stopped server gives back both connections, and what made the services, which made
+        // one for each of them.
+        let ids: Vec<_> = stopped
+            .connections
+            .iter()
+            .map(|(conn, _)| conn.id())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(stopped.make_service.ids, ids);
     }
 
     #[test]
@@ -1451,20 +1454,6 @@ mod tests {
             #[cfg(feature = "std")]
             Vec::new(),
         )
-    }
-
-    // Counts how many times it's woken.
-    #[derive(Debug, Default)]
-    struct Wakes(AtomicUsize);
-
-    impl Wake for Wakes {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     // Hands out its socket, and then fails once the gate's stop is raised.

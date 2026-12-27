@@ -1,8 +1,9 @@
-use alloc::{collections::VecDeque, rc::Rc};
+use alloc::{collections::VecDeque, rc::Rc, sync::Arc, task::Wake};
 use core::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
     pin::{Pin, pin},
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -253,12 +254,69 @@ fn clients_that_never_read_hold_up_no_other() {
     }
 }
 
+#[tokio::test]
+async fn client_that_keeps_calling_holds_up_no_stream() {
+    // One client has a thousand calls for the server to handle, and the other one gets one reply of
+    // a stream after the other. The server stops after 200 calls.
+    let calling: Vec<&[u8]> = vec![b"{\"method\":\"org.example.Count\"}\0"; 1000];
+    let streaming: Vec<&[u8]> =
+        vec![b"{\"method\":\"org.example.StreamEndlessly\",\"more\":true}\0"];
+    let connections = [calling, streaming].map(|reads| {
+        Connection::new(MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        ))
+    });
+    let calls = Rc::new(Calls::stopping_after(200));
+    let server = Server::new(Sockets(None), Stopping(calls.clone())).with_connections(connections);
+    server.run_until(calls.stop.raised()).await.unwrap();
+
+    // Calls and replies alternate, once the server has found out that there are replies.
+    let num_streamed = calls.streamed.get();
+    assert!(
+        num_streamed >= 150,
+        "{num_streamed} replies during 200 calls"
+    );
+}
+
+#[test]
+fn server_wakes_itself_until_it_has_handled_all_calls() {
+    // One client has a thousand calls for the server to handle, and the listener has no connection
+    // to accept.
+    let calling: Vec<&[u8]> = vec![b"{\"method\":\"org.example.Count\"}\0"; 1000];
+    let conn = Connection::new(MockSocket::with_reads(
+        &calling,
+        #[cfg(feature = "std")]
+        Vec::new(),
+    ));
+    let calls = Rc::new(Calls::stopping_after(0));
+    let server = Server::new(Sockets(None), Stopping(calls.clone())).with_connections([conn]);
+
+    // The server lets the other futures of its task run in between, and wakes itself to go on. Once
+    // it's done, it waits for the listener without waking itself any more.
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut run = pin!(server.run());
+    for num_polls in 1..1000 {
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        if wakes.0.swap(0, Ordering::Relaxed) == 0 {
+            assert_eq!(calls.counted.get(), 1000);
+            assert!(num_polls > 30, "{num_polls} polls");
+
+            return;
+        }
+    }
+    panic!("the server kept waking itself");
+}
+
 // Each read starts with a system call on the sockets of some runtimes, so the server keeps
 // those that wait for a call while it accepts other connections and handles the calls on them.
 #[tokio::test]
 async fn waiting_connections_are_read_from_once() {
     let call: &[u8] = b"{\"method\":\"org.example.Count\"}\0";
-    let sockets = [&[][..], &[call; 3], &[]].map(|calls| {
+    let sockets = [&[][..], &[call; 10], &[]].map(|calls| {
         MockSocket::with_reads(
             calls,
             #[cfg(feature = "std")]
@@ -266,7 +324,7 @@ async fn waiting_connections_are_read_from_once() {
         )
         .staying_open()
     });
-    let calls = Rc::new(Calls::stopping_after(3));
+    let calls = Rc::new(Calls::stopping_after(10));
     let server = Server::new(Sockets(Some(sockets.into())), Stopping(calls.clone()));
     let stopped = server.run_until(calls.stop.raised()).await.unwrap();
 
@@ -275,7 +333,7 @@ async fn waiting_connections_are_read_from_once() {
         .iter()
         .map(|conn| conn.read().read_half().num_reads())
         .collect();
-    assert_eq!(num_reads, [1, 3, 1]);
+    assert_eq!(num_reads, [1, 10, 1]);
 }
 
 // A reply can borrow its call, which borrows the read buffer of the connection, so the server
@@ -478,6 +536,81 @@ async fn upgrade_is_taken_over_once_its_reply_went_in_full() {
     }
 }
 
+#[test]
+fn clients_that_come_and_go_hold_up_no_other() {
+    let count: &[u8] = b"{\"method\":\"org.example.Count\"}\0";
+    // A call that the service handles too, but doesn't count.
+    let other: &[u8] = b"{\"method\":\"org.example.Stream\",\"oneway\":true}\0";
+    let stream: &[u8] = b"{\"method\":\"org.example.StreamAndStop\",\"more\":true}\0";
+
+    // Two clients that keep calling get their turns, and as many of them.
+    let served = serve_while_others_come_and_go([vec![count; 1000], vec![other; 1000]], 200);
+    let num_accepted = served.num_accepted;
+    assert!(num_accepted <= 200, "{num_accepted} connections accepted");
+    let num_counted = served.calls.counted.get();
+    assert!(
+        (90..=110).contains(&num_counted),
+        "{num_counted} of 200 calls"
+    );
+
+    // So does a client that waits for a streamed reply, which stops the server.
+    let num_accepted = serve_while_others_come_and_go([vec![stream]], 0).num_accepted;
+    assert!(num_accepted <= 50, "{num_accepted} connections accepted");
+}
+
+#[test]
+fn listener_with_a_backlog_lets_the_task_run_its_other_futures() {
+    // The server always has a call to handle and a streamed reply to send too. It yields after each
+    // connection that it accepts, rather than do all of that in one poll, which would keep the
+    // other futures of its task from running meanwhile.
+    let count: &[u8] = b"{\"method\":\"org.example.Count\"}\0";
+    let stream: &[u8] = b"{\"method\":\"org.example.StreamEndlessly\",\"more\":true}\0";
+    let served = serve_while_others_come_and_go([vec![count; 1000], vec![stream]], 200);
+    let (num_accepted, num_polls) = (served.num_accepted, served.num_polls);
+    assert!(num_accepted >= 50, "{num_accepted} connections accepted");
+    assert!(
+        num_polls > num_accepted,
+        "{num_accepted} connections accepted in {num_polls} polls"
+    );
+}
+
+#[tokio::test]
+async fn full_server_with_replies_to_send_closes_further_connections() {
+    // The server has room for one client, which has a stream that always has the next reply ready.
+    let stream: &[u8] = b"{\"method\":\"org.example.StreamEndlessly\",\"more\":true}\0";
+    let [streaming, further] = [&[stream][..], &[]].map(|reads| {
+        MockSocket::with_reads(
+            reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        )
+        .staying_open()
+    });
+    let calls = Rc::new(Calls::stopping_after(0));
+    let stop = poll_fn(|_| {
+        if calls.streamed.get() < 100 {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    });
+    let mut listener = Sockets(Some([further].into()));
+    let given_back = Server::serve(
+        &mut listener,
+        &mut Stopping(calls.clone()),
+        vec![Connection::new(streaming)],
+        ConnectionLimit::with_max_fds(0),
+        stop,
+    )
+    .await
+    .unwrap();
+
+    // The server serves no other client, but goes on to accept connections, so it closed that of
+    // the other client.
+    assert!(given_back.is_empty(), "{given_back:?}");
+    assert!(listener.0.is_none());
+}
+
 #[tokio::test]
 async fn server_stopped_at_once_accepts_nothing() {
     let socket = MockSocket::with_responses(&[]);
@@ -491,6 +624,50 @@ async fn server_stopped_at_once_accepts_nothing() {
     let mut listener = stopped.listener;
     let accepted = listener::Listener::accept(&mut listener).await.unwrap();
     assert!(accepted.is_some());
+}
+
+// Serves a connection for each of `reads`, while the listener always has another one to accept,
+// whose client closed it already, until the service has handled `stop_after` calls or a stream
+// stops the server.
+fn serve_while_others_come_and_go<const N: usize>(
+    reads: [Vec<&[u8]>; N],
+    stop_after: usize,
+) -> Served {
+    let connections = reads.map(|reads| {
+        Connection::new(MockSocket::with_reads(
+            &reads,
+            #[cfg(feature = "std")]
+            Vec::new(),
+        ))
+    });
+    let others: VecDeque<_> = (0..1000).map(|_| MockSocket::with_responses(&[])).collect();
+    let calls = Rc::new(Calls::stopping_after(stop_after));
+    let server =
+        Server::new(Sockets(Some(others)), Stopping(calls.clone())).with_connections(connections);
+
+    let mut run = pin!(server.run_until(calls.stop.raised()));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut num_polls = 1;
+    let stopped = loop {
+        match run.as_mut().poll(&mut cx) {
+            Poll::Ready(stopped) => break stopped.unwrap(),
+            Poll::Pending => num_polls += 1,
+        }
+    };
+    let num_left = stopped.listener.0.map_or(0, |others| others.len());
+
+    Served {
+        calls: calls.clone(),
+        num_accepted: 1000 - num_left,
+        num_polls,
+    }
+}
+
+// What a server did until it stopped, and in how many polls.
+struct Served {
+    calls: Rc<Calls>,
+    num_accepted: usize,
+    num_polls: usize,
 }
 
 // Serves a connection that reads `reads` until the end or until it's handed over, with the
@@ -868,6 +1045,20 @@ impl Flag {
             Poll::Pending
         })
         .await
+    }
+}
+
+// Counts how many times it's woken.
+#[derive(Debug, Default)]
+pub(super) struct Wakes(pub(super) AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 

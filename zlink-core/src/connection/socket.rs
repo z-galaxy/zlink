@@ -108,6 +108,9 @@ pub trait WriteHalf: core::fmt::Debug {
     ///   operation, such as one `sendmsg` call.
     /// * It waits until the socket accepts some of `buf`, and then writes at least one byte of it,
     ///   unless `buf` is empty or the write fails.
+    /// * If `buf` is empty, it sends nothing, and doesn't fail while the peer can still receive. It
+    ///   fails if the socket can tell that the peer closed the connection. The servers use this to
+    ///   find out whether a client is still there.
     /// * The file descriptors must be sent along with the first byte of `buf`. When there are file
     ///   descriptors to pass, `buf` starts with the first byte of the message they belong to, in
     ///   line with the [file descriptor passing] convention. Implementations for Unix domain

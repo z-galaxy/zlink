@@ -206,6 +206,13 @@ pub enum MethodReply<Params, ReplyStream, ReplyError, Upgrade = ()> {
     /// the final reply, and closes the connection if the stream ends before then, as the client
     /// would wait for the final reply forever.
     ///
+    /// The server also drops the stream if the client leaves before the final reply. Over a Unix
+    /// domain socket, it finds that out at once, unless the client sent its next call or shut down
+    /// its writing half before. In these cases, it finds that out when it sends the next reply, or
+    /// when something else wakes it, such as another client: it then looks for the client again,
+    /// but at most once a second. Over other transports, it may find that out only when it sends
+    /// the next reply.
+    ///
     /// If the call asked for an upgrade, the server closes the connection without a reply, as the
     /// first one would confirm the upgrade: confirm it with [`MethodReply::Upgrade`] instead.
     Multi(ReplyStream),

@@ -410,6 +410,23 @@ pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
     Ok(credentials)
 }
 
+/// The number of file descriptors that the process can have open at once (`RLIMIT_NOFILE`).
+#[cfg(feature = "server")]
+pub(crate) fn max_open_fds() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is an `rlimit` for the call to fill.
+    let ret = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if ret != 0 {
+        // Only a sandbox that forbids the call makes it fail. This is the usual limit on Linux.
+        return 1024;
+    }
+
+    usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX)
+}
+
 /// Whether `fd` is a Unix domain stream socket.
 #[cfg(all(feature = "handover", target_os = "linux"))]
 pub(crate) fn is_unix_stream(fd: impl AsFd) -> bool {
