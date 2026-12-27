@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.0 - 2026-12-27
+
+### ✨ Added
+- Let sockets refuse file descriptors, on Linux 6.16 and later.
+- Read sockets without file descriptors.
+
+### 💥 Breaking
+- Depend on zlink-core 0.11.
+- Move to zruntime 0.3, so a program that uses zruntime along with this crate needs 0.3 too.
+
+### 📦 Dependencies
+- Bump the MSRV to 1.89.
+- Drop futures-core and pin-project-lite.
+
+### 🐛 Fixed
+- Touch the inode of a socket bound to an absolute path once it listens on Linux, for clients that watch it. #389
+
 ## 0.10.2 - 2026-12-20
 
 ### 📦 Dependencies

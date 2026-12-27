@@ -5,6 +5,81 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.0 - 2026-12-27
+
+### ✨ Added
+- Point errors about arguments of proxy methods at the method.
+- Implement `FromStr` for the owned names, such as `names::OwnedInterfaceName`.
+- Let `#[interface]` find the custom types itself. `types = [...]` is now only needed for types that no method uses.
+- Make the names, error fields and enum variants of `idl` definitions readable in constants.
+- Add `introspect::ReplyError::INTERFACE`.
+- Implement `introspect::ReplyError` for `Infallible`.
+- Let service methods return `org.varlink.service` errors, through a variant of their error type that holds a `varlink_service::Error`, marked with `#[zlink(varlink_service)]`.
+- Let service methods take a fixed number of file descriptors, as an array such as `[OwnedFd; 2]`. Mark at least one parameter that refers to them by index with `#[zlink(fd_index)]`. #395
+- Let sockets refuse file descriptors on Linux 6.16 and later, through `Listener::set_pass_fds` and `ReadHalf::set_pass_fds`.
+- Read sockets without file descriptors, through `ReadHalf::read_without_fds`.
+
+### 💥 Breaking
+- Drop the deprecated `service` attribute macro. Use `interface` and the `Service` derive instead.
+- Let `idl::Type::Custom` lead to the definition. It now holds an `idl::CustomTypeRef` rather than a `TypeName`.
+- Move the `handover` feature to zoter 0.3, so a service that calls zoter itself needs 0.3 too.
+- Move `zlink::zruntime` to zruntime 0.3, so a program that uses zruntime along with it needs 0.3 too.
+- Make receiving file descriptors opt-in. The macros opt in for the methods that take or return some. Services written by hand do so through `Service::RECEIVES_FDS` or `Interface::RECEIVES_FDS`, and calls made with `Connection::call_method` or in a chain through `Call::set_return_fds`. `receive_reply` and `receive_call` can't tell which messages should come with some, so call `ReadConnection::set_receive_fds` before you first use them. On Linux 6.16 and later, clients now fail to send some to a service that takes none. #395
+- Require `introspect::ReplyError` of every error type of an interface, as its description now lists all errors.
+
+### 📦 Dependencies
+- Bump the MSRV to 1.89.
+
+### 🐛 Fixed
+- Limit the connections that each `Server` and `MultiServer` serves at once, so that clients can't use up the file descriptors of a service by connecting. The limit is three eighths of `RLIMIT_NOFILE`, which is 384 with the 1024 that is usual on Linux. At the limit, the servers now close the connections of new clients until others leave, and `MultiServer` makes no services for these. The connections that you give to a server, such as those handed over at a restart, count too, but it serves all of them. If your service has more clients at once, raise `RLIMIT_NOFILE` before you run the server.
+- Let all clients of a busy `Server` or `MultiServer` take turns.
+- Drop a stream of replies once its client leaves, rather than with the next reply. On Unix sockets, the server finds that out at once, unless the client sent its next call or shut down its writing half before. The server now also closes the connection if it can't receive the client's next call meanwhile. A `WriteHalf` of your own now has to accept a write of no bytes. It must not fail while the peer can still receive, but has to fail if the socket can tell that the peer closed the connection.
+- Accept types that `macro_rules` macros pass on in interfaces, and as those of optional parameters in proxies.
+- Let service methods take types such as `Cow<'static, str>`.
+- Reply without parameters from methods that return `()`.
+- Let proxy methods take arguments of any type and name.
+- Receive errors of any type, such as ones with a `u128` or a map whose keys are numbers.
+- Stop large chains of calls from hanging. `Chain::send` may now return before all calls are sent. The stream of the replies sends the rest, so poll it to its end.
+- Stop mixing up replies after a cancelled call. `Connection::call_method` and proxies now wait for the replies to earlier calls, and discard them, before they send a call. Chains and streaming proxy methods still send theirs at once, and now discard those replies before they return their own. `oneway` calls leave them alone.
+- Receive all replies in `Chain::send_ignore_replies` before failing with an `org.varlink.service` error.
+- Stop leaking the file descriptors of calls on macOS. Only sockets now stay open once they're sent, until `Connection::call_method` next gets a reply or the connection is dropped.
+- Accept `Self` in the fields of custom types.
+- Refuse file descriptors that come in the middle of a message, when the receiver can tell.
+- Refuse method parameters given as an array.
+- Stop breaking descriptions with multi-line doc comments.
+- Stop waiting for a reply to a oneway call in `call_method`.
+- Refuse to send calls with conflicting flags or without a method.
+- Stop method-level `types` from replacing interface-level ones. #356
+- Stop leaving errors out of interface descriptions.
+- Stop listing errors of other interfaces in descriptions.
+- Refuse interfaces with duplicate names, or with conflicting definitions of an error or a custom type.
+- Refuse unknown and malformed `#[zlink]` attributes on the parameters of interface methods, and ones without arguments on the methods.
+- Refuse duplicate `#[zlink]` attributes in the derives.
+- Fail to send NaN and infinite floats rather than `null`. #399
+- Answer invalid and unknown parameters with `InvalidParameter`. #392
+- Leave `None` parameters out of chained calls.
+- Reply `InterfaceNotFound` for unknown interfaces. #394
+- Reject continuing replies to calls without `more`, in `Connection::call_method`, proxies and chains. `receive_reply` can't tell which call a reply is to, so check `Reply::continues` yourself there. #401
+- Refuse to go on after a message that breaks the protocol. Later sends and receives on the `Connection` now fail with the new `Error::ProtocolViolation`, so drop it. #393
+- Suppress streaming replies to oneway calls. #391
+- Reply to calls without `more` once, without `continues`. #397
+- Reject messages with unknown unprefixed members. #393
+- Reject calls that set more than one flag. #393
+- Treat `null` call flags as absent. #398
+- Reject messages that aren't valid UTF-8 as a whole. #400
+- Touch the inode of a socket bound to an absolute path once it listens on Linux, for clients that watch it. #389
+
+### ⚡️ Performance
+- Format floats the way serde_json does. From 1e16 on, their exponent now has a `+`.
+- Serialize messages in one pass.
+- Receive large messages in fewer reads.
+- Deserialize error replies straight from their JSON.
+- Share one call type across proxy methods, so that crates with many of them compile faster.
+- Keep the reads that wait for calls while serving others, so that idle clients cost a server less.
+
+### 🔒️ Security
+- Stop unread replies from holding up the other clients of a `Server`.
+
 ## 0.10.2 - 2026-12-20
 
 ### 📝 Documentation

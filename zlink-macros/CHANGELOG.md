@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.0 - 2026-12-27
+
+### ✨ Added
+- Point errors about arguments of proxy methods at the method.
+- Let `#[interface]` find the custom types itself. `types = [...]` is now only needed for types that no method uses.
+- Have the derive of `introspect::ReplyError` set the new `INTERFACE`.
+- Let service methods return `org.varlink.service` errors, through a variant of their error type that holds a `varlink_service::Error`, marked with `#[zlink(varlink_service)]`.
+- Let service methods take a fixed number of file descriptors, as an array such as `[OwnedFd; 2]`. Mark at least one parameter that refers to them by index with `#[zlink(fd_index)]`. #395
+
+### 💥 Breaking
+- Drop the deprecated `service` attribute macro. Use `interface` and the `Service` derive instead.
+- Let `idl::Type::Custom` lead to the definition.
+- Make receiving file descriptors opt-in. The macros opt in for the methods that take or return some. #395
+- Require `introspect::ReplyError` of every error type of an interface, as its description now lists all errors.
+
+### 📦 Dependencies
+- Bump the MSRV to 1.89.
+
+### 📝 Documentation
+- Name the methods in the docs of those that extend chains.
+
+### 🐛 Fixed
+- Describe types that have a field named `refs`.
+- Accept types that `macro_rules` macros pass on in interfaces, and as those of optional parameters in proxies.
+- Let service methods take types such as `Cow<'static, str>`.
+- Let methods spell an error type in different ways.
+- Let methods that take the peer info have mutable parameters.
+- Reply without parameters from methods that return `()`.
+- Let proxy methods take arguments of any type and name.
+- Accept errors that have fields named `map` or `serializer`, or empty braces.
+- Accept `Self` in the fields of custom types.
+- Accept streaming methods whose reply types share a name.
+- Remove the extra space after `#` in interface comments.
+- Stop breaking descriptions with multi-line doc comments.
+- Stop method-level `types` from replacing interface-level ones. #356
+- Stop leaving errors out of interface descriptions.
+- Stop listing errors of other interfaces in descriptions.
+- Refuse interfaces with duplicate names, or with conflicting definitions of an error or a custom type.
+- Refuse unknown and malformed `#[zlink]` attributes on the parameters of interface methods, and ones without arguments on the methods.
+- Refuse duplicate `#[zlink]` attributes in the derives.
+- Answer invalid and unknown parameters with `InvalidParameter`. #392
+- Leave `None` parameters out of chained calls.
+- Reply `InterfaceNotFound` for unknown interfaces. #394
+
+### ⚡️ Performance
+- Share one call type across proxy methods, so that crates with many of them compile faster.
+
+### 🔥 Removed
+- Don't take `#[doc("...")]` for a doc comment.
+
 ## 0.10.2 - 2026-12-20
 
 ### 📝 Documentation
