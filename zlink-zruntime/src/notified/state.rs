@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{Reply, notified::traits::Replies};
-use zruntime::broadcast::{
+use zruntime::sync::broadcast::{
     InactiveReceiver, Receiver as BroadcastReceiver, Sender as BroadcastSender, channel,
 };
 
