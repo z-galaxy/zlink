@@ -23,7 +23,7 @@ defmt = ["zlink-core/defmt"]
 zlink-core = { path = "../zlink-core", version = "=0.11.0", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.31", default-features = false, features = ["io"] }
 async-io = "2.3"
-async-broadcast = "0.7"
+async-broadcast = "0.7.2"
 
 [dev-dependencies]
 smol = { version = "2.0" }

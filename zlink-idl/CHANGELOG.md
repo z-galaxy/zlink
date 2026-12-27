@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.0 - 2026-12-27
+
+### ✨ Added
+- Make names and enum variants readable in constants. The `name` methods of the definitions are now `const`, as is the new `CustomEnum::variants_as_slice`.
+- Make error definitions readable in constants, through the new `Error::fields_as_slice`.
+
+### 💥 Breaking
+- Let `Type::Custom` lead to the definition. It now holds a `CustomTypeRef` rather than a `TypeName`, and `Type::as_custom` returns one.
+
+### 📦 Dependencies
+- Bump the MSRV to 1.89.
+- Update winnow to 1.0.
+
+### ⚡️ Performance
+- Write types and variant names straight to the given formatter.
+
 ## 0.10.0 - 2026-12-10
 
 ### 📝 Documentation

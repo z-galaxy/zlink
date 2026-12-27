@@ -114,7 +114,7 @@ features = ["testing"]
 # And take a connection over on a local zruntime runtime. The examples of the book's chapter on
 # restarts time out on `SharedRuntime::current`, which the `helper` feature provides.
 [target.'cfg(target_os = "linux")'.dev-dependencies.zruntime]
-version = "0.2.3"
+version = "0.3.0"
 default-features = false
 features = ["runtime", "helper"]
 

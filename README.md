@@ -269,7 +269,7 @@ under its module:
 
 ```toml
 [dependencies]
-zlink = { version = "0.10", default-features = false, features = [
+zlink = { version = "0.11", default-features = false, features = [
     "tokio",
     "service",
     "proxy",

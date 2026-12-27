@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.0 - 2026-12-27
+
+### ✨ Added
+- Let sockets refuse file descriptors, on Linux 6.16 and later.
+- Read sockets without file descriptors.
+
+### 💥 Breaking
+- Depend on zlink-core 0.11.
+
+### 📦 Dependencies
+- Bump the MSRV to 1.89.
+- Drop pin-project-lite.
+- Require async-broadcast 0.7.2, as zlink-smol doesn't build with older releases.
+- Turn off the features of futures-util that nothing uses.
+
+### 🐛 Fixed
+- Touch the inode of a socket bound to an absolute path once it listens on Linux, for clients that watch it. #389
+
+### ⚡️ Performance
+- Wait for sockets to turn writable before writing again.
+- Wait for sockets to turn readable before reading again.
+
 ## 0.10.2 - 2026-12-20
 
 ### 📦 Dependencies

@@ -2139,7 +2139,7 @@ dependencies = [
  "zlink-macros",
  "zlink-names",
  "zmij",
- "zocket 0.2.1 (git+https://github.com/z-galaxy/zocket?rev=f2995cc6c49b933ec2e4656cbb7cd0b80c83212f)",
+ "zocket",
  "zoter",
 ]
 
@@ -2222,18 +2222,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "zocket"
-version = "0.2.1"
-source = "git+https://github.com/z-galaxy/zocket?rev=f2995cc6c49b933ec2e4656cbb7cd0b80c83212f#f2995cc6c49b933ec2e4656cbb7cd0b80c83212f"
+checksum = "17f93525a9098423fbb5e6106aec63a65c00ef72ead7e25b8c494b68ba6ce66c"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -2247,19 +2238,19 @@ checksum = "f443372a23cd604c033c0ada0ac496fab76f72d77bc994ab6a25b71a293bb71b"
 dependencies = [
  "libc",
  "tracing",
- "zocket 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "zocket",
 ]
 
 [[package]]
 name = "zruntime"
-version = "0.2.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
+checksum = "1b214ddfea2e1470ce2df7c276e778b459c2b5421da8d5164e30b19ebb8d3a9b"
 dependencies = [
  "futures-core",
  "futures-io",
  "libc",
  "tracing",
- "windows-sys 0.61.2",
- "zocket 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "windows-sys 0.101.0",
+ "zocket",
 ]
