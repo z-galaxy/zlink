@@ -214,6 +214,8 @@ where
         // The read and the reply stream to poll first, so that they take turns.
         let mut next_read = 0;
         let mut next_reply_stream = 0;
+        // How many more reads can complete before what comes after them gets its turn.
+        let mut reads_left = MAX_READS_IN_A_ROW;
 
         while !stopped {
             // Take back the connections that the futures in the background are done with.
@@ -241,8 +243,18 @@ where
                 break;
             }
 
-            let reading =
-                poll_fn(|cx| poll_in_turn(&mut reads, next_read, |read| read.as_mut().poll(cx)));
+            let reading = poll_fn(|cx| {
+                if reads_left == 0 {
+                    // What comes after the reads gets its turn, even if more of them are ready. If
+                    // it has nothing to do, the wake-up has the server go on with them at once.
+                    reads_left = MAX_READS_IN_A_ROW;
+                    cx.waker().wake_by_ref();
+
+                    return Poll::Pending;
+                }
+
+                poll_in_turn(&mut reads, next_read, |read| read.as_mut().poll(cx))
+            });
             let replying = poll_fn(|cx| {
                 poll_in_turn(&mut reply_streams, next_reply_stream, |reply| {
                     reply.as_mut().poll(cx)
@@ -267,10 +279,14 @@ where
                         None => listener_closed = true,
                     }
                     accepting.set(accept(listener).fuse());
+                    // The other futures of the task get their turn too, even if the listener always
+                    // has a connection to accept.
+                    yield_now().await;
                 }
                 // 3. Handle the method calls read from the connections.
                 (idx, (mut conn, read)) = reading.fuse() => {
                     next_read = idx + 1;
+                    reads_left -= 1;
                     let next = match read {
                         Ok(()) => {
                             let handling = handle_next(&mut conn, service);
@@ -309,6 +325,8 @@ where
                 // 4. Read replies from the reply streams and send them off.
                 (idx, (replies, mut conn, item)) = replying.fuse() => {
                     next_reply_stream = idx + 1;
+                    // The reads and the replies alternate as long as there are both.
+                    reads_left = 1;
                     let id = conn.id();
 
                     match item {
@@ -448,7 +466,22 @@ where
 {
 }
 
+/// How many reads, most of which give a method call, a server handles in a row before the rest of
+/// its work, such as sending the next reply of a stream, gets its turn.
+///
+/// While streams have replies ready, the rest gets its turn after each read. Otherwise, it waits
+/// for up to this many reads, as polling all the streams takes time too.
+///
+/// The number is odd because tokio and zruntime let a task do only 128 I/O operations before it
+/// yields. With a number that divides 128, such as 32, the turn could always come just when the
+/// task has no operations left.
+const MAX_READS_IN_A_ROW: usize = 31;
+
 /// Accept the next connection from `listener`, which comes back along with it.
+///
+/// This first yields three times, each of which lets the server serve one of the others, so that
+/// clients that keep connecting can't hold them up. Once wouldn't be enough, as the server also has
+/// to read from each connection that it accepted, if only to find out that the client closed it.
 async fn accept<Listener>(
     listener: &mut Listener,
 ) -> (
@@ -458,9 +491,27 @@ async fn accept<Listener>(
 where
     Listener: listener::Listener,
 {
+    for _ in 0..3 {
+        yield_now().await;
+    }
     let conn = listener.accept().await;
 
     (listener, conn)
+}
+
+/// Let the other futures of the task, and the runtime, run before going on.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+
+        Poll::Pending
+    })
+    .await
 }
 
 /// Read the next method call on `conn` into its buffer, and give `conn` back along with whether

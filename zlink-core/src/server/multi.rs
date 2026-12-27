@@ -12,6 +12,7 @@ use core::{
 use super::{
     NextStep, Replies, SetUp, enqueue_item, listener,
     service::{self, TakeOver, Upgraded},
+    yield_now,
 };
 use crate::{Connection, connection::Socket};
 
@@ -718,21 +719,6 @@ where
     (conn, service, next)
 }
 
-/// Let the other futures of the task, and the runtime, run before going on.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
-    })
-    .await
-}
-
 /// The output of `future`, if it completes as soon as it's polled.
 async fn poll_once<Fut>(future: Fut) -> Option<Fut::Output>
 where
@@ -749,13 +735,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        collections::VecDeque, format, rc::Rc, string::String, sync::Arc, task::Wake, vec::Vec,
-    };
+    use alloc::{collections::VecDeque, format, rc::Rc, string::String, sync::Arc, vec::Vec};
     use core::{
         cell::{Cell, RefCell},
         pin::pin,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::Ordering,
         task::{Context, Poll, Waker},
     };
 
@@ -768,7 +752,7 @@ mod tests {
         server::{
             listener::Listener as _,
             service::{HandleResult, Infallible, MethodReply, ReplyStreamItem},
-            tests::{Calls, Echo, Flag, Sockets, Stopping, Transfer, Transferring},
+            tests::{Calls, Echo, Flag, Sockets, Stopping, Transfer, Transferring, Wakes},
         },
         test_utils::mock_socket::MockSocket,
         varlink_service,
@@ -1457,20 +1441,6 @@ mod tests {
             #[cfg(feature = "std")]
             Vec::new(),
         )
-    }
-
-    // Counts how many times it's woken.
-    #[derive(Debug, Default)]
-    struct Wakes(AtomicUsize);
-
-    impl Wake for Wakes {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     // Hands out its socket, and then fails once the gate's stop is raised.
