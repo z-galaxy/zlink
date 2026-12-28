@@ -123,12 +123,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", idl.display());
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("generated.rs");
-    zlink_codegen::generate_files(&zlink_codegen::CodegenOptions {
-        files: vec![idl],
-        output: Some(out),
-        rustfmt: true,
-        ..Default::default()
-    })
+    zlink_codegen::generate_files(
+        &zlink_codegen::CodegenOptions::new([idl])
+            .with_output(out)
+            .with_rustfmt(true),
+    )
     .expect("Failed to generate code");
 }
 ```

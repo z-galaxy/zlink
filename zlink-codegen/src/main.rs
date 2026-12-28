@@ -25,12 +25,12 @@ fn main() -> Result<(), Error> {
     }
 
     // Create configuration from command-line arguments
-    let config = CodegenOptions {
-        files,
-        output,
-        multiple_files,
-        rustfmt,
-    };
+    let mut config = CodegenOptions::new(files)
+        .with_multiple_files(multiple_files)
+        .with_rustfmt(rustfmt);
+    if let Some(output) = output {
+        config = config.with_output(output);
+    }
 
     // Generate the files
     zlink_codegen::generate_files(&config)?;

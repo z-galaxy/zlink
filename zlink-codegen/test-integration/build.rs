@@ -32,11 +32,10 @@ fn main() {
     let output_file = PathBuf::from(out_dir).join("generated.rs");
 
     // Generate code from all interface files.
-    zlink_codegen::generate_files(&zlink_codegen::CodegenOptions {
-        files: idl_paths,
-        output: Some(output_file),
-        rustfmt: true,
-        ..Default::default()
-    })
+    zlink_codegen::generate_files(
+        &zlink_codegen::CodegenOptions::new(idl_paths)
+            .with_output(output_file)
+            .with_rustfmt(true),
+    )
     .expect("Failed to generate code");
 }
