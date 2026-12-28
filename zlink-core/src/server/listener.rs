@@ -11,6 +11,10 @@ pub trait Listener: core::fmt::Debug {
     ///
     /// Returns `Ok(None)` to signal that no more connections will be produced. Once `Ok(None)`
     /// has been returned, subsequent calls must pend forever — the listener is considered closed.
+    ///
+    /// If the socket supports it, call `Connection::peer_credentials` on each connection before you
+    /// return it. The servers use the credentials to limit what the clients of one user can take up
+    /// (see `Server::run`). The Unix domain socket listeners of the runtime crates do this.
     fn accept(&mut self) -> impl Future<Output = Result<Option<Connection<Self::Socket>>>>;
 
     /// Set an extended attribute on the socket inode this listener is bound to.

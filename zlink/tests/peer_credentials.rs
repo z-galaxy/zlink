@@ -8,7 +8,7 @@ mod creds_utils;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use tempfile::TempDir;
-use zlink::Listener;
+use zlink::{Listener, connection::socket::FetchPeerCredentials};
 
 #[cfg(all(feature = "smol", not(feature = "tokio")))]
 use zlink::smol::unix;
@@ -76,8 +76,8 @@ async fn peer_credentials_unix_socket() {
     let _stream = connect_task.await.unwrap();
 }
 
-/// The credentials of a peer that closed its end are those that it had as it connected, but for
-/// its process ID on Apple's platforms, which tell it only while the peer is connected.
+/// The credentials of a peer that closed its end are those that it had when it connected. On
+/// Apple's platforms, a lookup after that doesn't tell the process ID any more.
 #[tokio::test]
 async fn peer_credentials_of_a_peer_that_closed_its_end() {
     let temp_dir = TempDir::new().unwrap();
@@ -93,14 +93,18 @@ async fn peer_credentials_of_a_peer_that_closed_its_end() {
     // The client closes its end.
     let _ = connect_task.await.unwrap();
 
+    // The listener looked these up while the client was connected.
     let creds = connection.peer_credentials().await.unwrap();
+    creds_utils::verify_credentials(creds).unwrap();
 
-    creds_utils::verify_uid(creds).unwrap();
-    creds_utils::verify_gid(creds).unwrap();
+    let read = connection.read().read_half();
+    let creds = read.fetch_peer_credentials().await.unwrap();
+    creds_utils::verify_uid(&creds).unwrap();
+    creds_utils::verify_gid(&creds).unwrap();
     #[cfg(target_vendor = "apple")]
     assert_eq!(creds.process_id(), None);
     #[cfg(not(target_vendor = "apple"))]
-    creds_utils::verify_pid(creds).unwrap();
+    creds_utils::verify_pid(&creds).unwrap();
 }
 
 /// Verify that explicitly-set credentials are sent via `SCM_CREDENTIALS` and received on the peer.

@@ -814,9 +814,11 @@ where
         iter.try_fold(chain, |chain, (call, fds)| chain.append(&call, fds))
     }
 
-    /// Get the peer credentials.
+    /// The credentials of the peer.
     ///
-    /// This method caches the credentials on the first call.
+    /// The connection fetches them from its socket once and keeps them. This method only fetches
+    /// them if the connection doesn't have them yet. The Unix domain socket listeners of the
+    /// runtime crates fetch them when they accept a connection.
     #[cfg(feature = "std")]
     pub async fn peer_credentials(&mut self) -> std::io::Result<&std::sync::Arc<Credentials>>
     where
@@ -847,6 +849,22 @@ where
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub fn set_credentials(&mut self, credentials: Option<PassedCredentials>) {
         self.write.set_credentials(credentials);
+    }
+
+    /// The ID of the user that the client at the other end runs as. It's `None` if the connection
+    /// doesn't have the credentials of the client.
+    ///
+    /// A server limits what the clients of one user can take up (see [`FdUsage`]).
+    #[cfg(feature = "server")]
+    pub(crate) fn peer_user(&self) -> Option<u32> {
+        #[cfg(feature = "std")]
+        return self
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.unix_user_id().as_raw());
+        // Only the connections of `std` have credentials.
+        #[cfg(not(feature = "std"))]
+        return None;
     }
 
     /// What is known of the peer at the other end of the connection.

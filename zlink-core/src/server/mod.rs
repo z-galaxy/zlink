@@ -118,9 +118,17 @@ where
     /// descriptors that the process can have open. The server reads `RLIMIT_NOFILE` when it starts
     /// to run.
     ///
+    /// The clients of one user can take up three quarters of what the clients of the other users
+    /// leave. A single user can thus not shut the others out. The server knows the user of a client
+    /// by the credentials that the connection has. The Unix domain socket listeners of the runtime
+    /// crates fetch these (see [`Listener::accept`](crate::Listener::accept)). A client without
+    /// known credentials only counts towards the limit for all clients. A user with several user
+    /// IDs, such as subordinate ones, counts as several users.
+    ///
     /// `RLIMIT_NOFILE` is usually 1024 on Linux. That makes 384 connections if the clients send no
-    /// file descriptors. If your service has more clients at once, or gets many file descriptors
-    /// from them, raise `RLIMIT_NOFILE` before you run the server.
+    /// file descriptors, or 288 if all clients are of one user. If your service has more clients at
+    /// once, or gets many file descriptors from them, raise `RLIMIT_NOFILE` before you run the
+    /// server.
     ///
     /// The server closes the connections that go over the limit. These are the connections of:
     ///
@@ -229,7 +237,7 @@ where
         listener: &mut Listener,
         service: &mut Service,
         connections: Vec<Connection<Listener::Socket>>,
-        limit: FdLimit,
+        mut limit: FdLimit,
         stop: Stop,
     ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
@@ -255,7 +263,8 @@ where
         for mut conn in connections {
             Service::take_in(&mut conn);
             // The server serves these even if they go over the limit.
-            conn.read_mut().set_fd_usage(limit.new_usage());
+            let usage = limit.new_usage(conn.peer_user());
+            conn.read_mut().set_fd_usage(usage);
             // What the connection still has to write goes before its next method call.
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
@@ -363,7 +372,8 @@ where
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            accepted = Some((Box::new(conn), limit.new_usage()));
+                            let usage = limit.new_usage(conn.peer_user());
+                            accepted = Some((Box::new(conn), usage));
                             // That's one more than the reads get in a row, so that the reply
                             // streams get one too.
                             turns_left = MAX_READS_IN_A_ROW + 1;

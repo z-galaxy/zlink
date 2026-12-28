@@ -3,9 +3,10 @@ use std::{
     path::Path,
 };
 
-#[cfg(target_os = "linux")]
-use crate::unix_utils::{self, SocketRole};
-use crate::{Connection, Result, unix_utils::BoundListener};
+use crate::{
+    Connection, Result,
+    unix_utils::{self, BoundListener},
+};
 
 /// Create a new unix domain socket listener and bind it to `path`.
 ///
@@ -47,10 +48,10 @@ impl crate::Listener for Listener {
 
     async fn accept(&mut self) -> Result<Option<Connection<Self::Socket>>> {
         let (stream, _) = self.0.listener().accept().await?;
-        #[cfg(target_os = "linux")]
-        unix_utils::tag_socket(&stream, SocketRole::Server);
 
-        Ok(Some(super::Stream::try_from(stream)?.into()))
+        Ok(Some(
+            unix_utils::accepted(super::Stream::try_from(stream)?).await,
+        ))
     }
 
     #[cfg(target_os = "linux")]

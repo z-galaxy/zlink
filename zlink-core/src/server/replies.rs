@@ -248,8 +248,8 @@ mod tests {
         let mut conn = Connection::new(MockSocket::with_reads(&reads, fds).staying_open());
         conn.read_mut().set_receive_fds(true);
         // This has room for 12. The connection takes up 2 of them.
-        let limit = FdLimit::with_max_fds(16);
-        conn.read_mut().set_fd_usage(limit.new_usage());
+        let mut limit = FdLimit::with_max_fds(16);
+        conn.read_mut().set_fd_usage(limit.new_usage(None));
         conn.receive_call::<IgnoredAny>().await.unwrap();
 
         let replies = [Some(true), None].map(|continues| {

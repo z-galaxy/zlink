@@ -48,9 +48,9 @@ where
 
     /// The credentials of the peer.
     ///
-    /// They're fetched from the socket on the first call, and kept for the connection, as
-    /// [`Connection::peer_credentials`] does, with which they're shared. They're borrowed from the
-    /// connection rather than from `self`, so `self` can still be used while they're held.
+    /// The connection fetches them once and keeps them (see [`Connection::peer_credentials`]).
+    /// They're borrowed from the connection rather than from `self`, so `self` can still be used
+    /// while they're held.
     ///
     /// [`Connection::peer_credentials`]: super::Connection::peer_credentials
     #[cfg(feature = "std")]

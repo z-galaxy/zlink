@@ -515,6 +515,37 @@ async fn unwritten_messages_with_no_fds_go() {
     check_written_fd(write, read_b);
 }
 
+/// A connection has the credentials of its peer as soon as it's taken over. A server tells the user
+/// of the client by them.
+#[cfg(feature = "server")]
+#[test]
+fn taken_over_connections_have_the_credentials_of_their_peers() {
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let handover = Handover {
+        socket,
+        unreceived: Vec::new(),
+        unreceived_fds: VecDeque::new(),
+        received_credentials: None,
+        unwritten: Vec::new(),
+        unwritten_fds: VecDeque::new(),
+        unanswered_calls: Vec::new(),
+        service: None,
+    };
+    let conn = Connection::<MockSocket>::take_over(handover).unwrap();
+    // The peer is this process, which made the pair.
+    let pid = conn.credentials.unwrap().process_id().unwrap();
+    assert_eq!(pid.as_raw(), std::process::id());
+}
+
+#[cfg(feature = "server")]
+impl TryFrom<UnixStream> for MockSocket {
+    type Error = Error;
+
+    fn try_from(_socket: UnixStream) -> crate::Result<Self> {
+        Ok(Self::with_responses(&[]))
+    }
+}
+
 #[derive(Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(tag = "method")]
 enum Method {

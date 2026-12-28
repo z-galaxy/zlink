@@ -96,6 +96,8 @@ impl MockSocket {
                 reads_without_fds: Vec::new(),
                 waits: false,
                 stays_open: false,
+                #[cfg(feature = "std")]
+                peer_uid: None,
             },
             write: MockWriteHalf::new(),
         }
@@ -113,6 +115,15 @@ impl MockSocket {
     /// nothing more, rather than report that the peer closed it.
     pub fn staying_open(mut self) -> Self {
         self.read.stays_open = true;
+
+        self
+    }
+
+    /// Have the credentials of the peer name `uid` as its user (std only). By default, they name
+    /// the user of the current process.
+    #[cfg(feature = "std")]
+    pub fn with_peer_uid(mut self, uid: connection::Uid) -> Self {
+        self.read.peer_uid = Some(uid);
 
         self
     }
@@ -171,6 +182,8 @@ pub struct MockReadHalf {
     waits: bool,
     /// Whether the reads after the last message wait forever.
     stays_open: bool,
+    #[cfg(feature = "std")]
+    peer_uid: Option<connection::Uid>,
 }
 
 impl MockReadHalf {
@@ -249,9 +262,12 @@ impl ReadHalf for MockReadHalf {
 #[cfg(feature = "std")]
 impl connection::socket::FetchPeerCredentials for MockReadHalf {
     async fn fetch_peer_credentials(&self) -> std::io::Result<connection::Credentials> {
-        // For mock sockets, return credentials of the current process.
-        // SAFETY: The call takes nothing, and always succeeds.
-        let uid = connection::Uid::from_raw(unsafe { libc::getuid() });
+        // For mock sockets, return credentials of the current process. The test may set another
+        // user.
+        let uid = self.peer_uid.unwrap_or_else(|| {
+            // SAFETY: The call takes nothing, and always succeeds.
+            connection::Uid::from_raw(unsafe { libc::getuid() })
+        });
         let pid = connection::Pid::from_raw(std::process::id());
         // SAFETY: The call takes nothing, and always succeeds.
         let gid = connection::Gid::from_raw(unsafe { libc::getgid() });

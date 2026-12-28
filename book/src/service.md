@@ -166,9 +166,14 @@ go over the limit. Further clients can connect again once others leave.
 
 All clients together can take up three quarters of `RLIMIT_NOFILE`, the number of file descriptors
 that the process can have open. It's usually 1024 on Linux. That makes 768 file descriptors, or 384
-connections if the clients send no file descriptors. If your service has more clients at once, or
-gets many file descriptors from them, raise `RLIMIT_NOFILE` before you run the server. In a systemd
-unit, `LimitNOFILE=` does that.
+connections if the clients send no file descriptors.
+
+The clients of one user can take up three quarters of what the clients of the other users leave. A
+single user can thus not shut the others out. If there are no other users, that makes 288
+connections. The server knows the users of the clients that connect over Unix domain sockets.
+
+If your service has more clients at once, or gets many file descriptors from them, raise
+`RLIMIT_NOFILE` before you run the server. In a systemd unit, `LimitNOFILE=` does that.
 
 ## Service state: mutable, without locks
 

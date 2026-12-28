@@ -147,6 +147,11 @@ where
             unanswered_calls,
             service: _,
         } = handover;
+        // A server needs them to limit what each user can take up.
+        #[cfg(feature = "server")]
+        let credentials = unix_utils::get_peer_credentials(&socket).ok().map(Arc::new);
+        #[cfg(not(feature = "server"))]
+        let credentials = None;
         let (read, write) = S::try_from(socket)?.split();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let read = ReadConnection::with_unreceived(
@@ -164,7 +169,7 @@ where
         Ok(Self {
             read,
             write,
-            credentials: None,
+            credentials,
         })
     }
 }

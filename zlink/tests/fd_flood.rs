@@ -44,11 +44,13 @@ use zlink::zruntime::unix;
 
 #[test_log::test(tokio::test)]
 async fn clients_cant_use_up_the_fds_of_a_service() -> Result<(), Box<dyn Error>> {
-    // The clients can take up three quarters of the limit. The rest is for the file descriptors
-    // that the process has open already, the ends of the connections that the clients have, and a
-    // few more.
+    // The clients can take up less than three quarters of the limit. The rest is for the file
+    // descriptors that the process has open already, the ends of the connections that the clients
+    // have, and a few more.
     let limit = 4 * (lowest_free_fd() + 48);
+    // The clients are of a single user, so the server keeps a quarter of its room for others.
     let room = (limit * 3 / 4) as usize;
+    let room = room - room / 4;
     set_fd_limit(limit);
     let dir = tempfile::tempdir()?;
 

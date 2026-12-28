@@ -10,7 +10,7 @@ impl FdLimit {
         Self
     }
 
-    pub(crate) fn new_usage(&self) -> FdUsage {
+    pub(crate) fn new_usage(&mut self, _user: Option<u32>) -> FdUsage {
         FdUsage
     }
 }
