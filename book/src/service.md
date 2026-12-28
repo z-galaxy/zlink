@@ -180,6 +180,13 @@ user.
 If your service has more clients at once, or gets many file descriptors from them, raise
 `RLIMIT_NOFILE` before you run the server. In a systemd unit, `LimitNOFILE=` does that.
 
+### How large a method call can be
+
+A method call can take up 16 MiB at most. Services that use systemd's `sd-varlink` have the same
+limit. The server closes the connection of a client that sends a larger one. If a method takes more
+data than that, have it take a [file descriptor](#passing-file-descriptors) instead, such as that of
+a pipe or of a memory file.
+
 ## Service state: mutable, without locks
 
 Here's something that tends to raise eyebrows when people first see it. Let's give our service some

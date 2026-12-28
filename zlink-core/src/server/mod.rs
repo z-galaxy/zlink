@@ -158,6 +158,11 @@ where
     /// If these use up the rest, the server fails to accept the next connection, and returns the
     /// error.
     ///
+    /// # Limit on the size of method calls
+    ///
+    /// A method call can take up 16 MiB at most. Services that use systemd's `sd-varlink` have the
+    /// same limit. The server closes the connection of a client that sends a larger one.
+    ///
     /// # Caveats
     ///
     /// Due to [a bug in the rust compiler][abrc], the future returned by this method can not be

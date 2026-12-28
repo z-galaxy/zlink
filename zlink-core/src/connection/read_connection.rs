@@ -10,8 +10,6 @@ use crate::call::Incoming;
 use crate::connection::PassedCredentials;
 use crate::{Result, varlink_service, yield_now::yield_now};
 
-#[cfg(feature = "server")]
-use super::Usage;
 use super::{
     BUFFER_SIZE, Call, MAX_BUFFER_SIZE, RecvResult,
     reply::{self, Received, Reply},
@@ -19,6 +17,8 @@ use super::{
     socket::ReadHalf,
     write_connection::QueuedCalls,
 };
+#[cfg(feature = "server")]
+use super::{MAX_CALL_SIZE, Usage};
 #[cfg(feature = "std")]
 use alloc::collections::VecDeque;
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
@@ -435,6 +435,9 @@ impl<Read: ReadHalf> ReadConnection<Read> {
 
         let start = self.msg_pos;
         let null_index = self.null_index_from(start);
+        // The connection can have read a larger message before the server got the connection, such
+        // as in an earlier instance of the service.
+        self.check_message_size(null_index + 1 - start)?;
         #[cfg(feature = "std")]
         let mut fds = take_fds(&mut self.pending_fds, start..=null_index);
         #[cfg(feature = "std")]
@@ -527,13 +530,11 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         }
 
         loop {
+            // What we've read so far belongs to a single message. It has at least one more byte.
+            self.check_message_size(self.read_pos + 1)?;
             if self.read_pos == self.buffer.len() {
-                if self.read_pos >= MAX_BUFFER_SIZE {
-                    return Err(crate::Error::BufferOverflow);
-                }
-
                 // Doubled, so that a large message takes few reads.
-                let len = (self.buffer.len() * 2).min(MAX_BUFFER_SIZE);
+                let len = (self.buffer.len() * 2).min(self.max_message_size());
                 self.buffer.resize(len, 0);
             }
 
@@ -618,6 +619,32 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                 yield_now().await;
             }
         }
+    }
+
+    // Fails if a message of `size` bytes is larger than those that the connection receives.
+    fn check_message_size(&self, size: usize) -> Result<()> {
+        let max_size = self.max_message_size();
+        if size > max_size {
+            debug!(
+                "connection {}: received a message of more than {} bytes",
+                self.id, max_size
+            );
+
+            return Err(crate::Error::BufferOverflow);
+        }
+
+        Ok(())
+    }
+
+    // The size of the largest message that the connection receives.
+    fn max_message_size(&self) -> usize {
+        // Only the connections of a server count what they take up.
+        #[cfg(feature = "server")]
+        if self.usage.is_some() {
+            return MAX_CALL_SIZE;
+        }
+
+        MAX_BUFFER_SIZE
     }
 
     // Moves the pending file descriptors along with the data they came with, as the data that was
