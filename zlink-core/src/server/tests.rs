@@ -7,7 +7,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 #[cfg(feature = "std")]
-use std::os::unix::net::UnixStream;
+use std::{io::ErrorKind, os::unix::net::UnixStream};
 
 use serde::Deserialize;
 
@@ -580,6 +580,40 @@ fn listener_with_a_backlog_lets_the_task_run_its_other_futures() {
     assert!(
         num_polls > num_accepted,
         "{num_accepted} connections accepted in {num_polls} polls"
+    );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn clients_that_leave_before_they_are_accepted_end_no_server() {
+    let calls = Rc::new(Calls::stopping_after(1));
+    let listener = FailingAtFirst::to_accept_a_thousand_clients();
+    let server = Server::new(listener, Stopping(calls.clone()));
+
+    let mut run = pin!(server.run());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 1;
+    while run.as_mut().poll(&mut cx).is_pending() {
+        polls += 1;
+    }
+    // The client that comes after them is served.
+    assert_eq!(calls.counted.get(), 1);
+    // The server yields after each of them, so that the other futures of its task can run.
+    assert!(polls > 1000, "a thousand clients in {polls} polls");
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn error_that_is_about_no_connection_ends_the_server() {
+    let listener = FailingAtFirst {
+        errors: [ErrorKind::ConnectionReset, ErrorKind::OutOfMemory].into(),
+        sockets: Sockets(None),
+    };
+    let server = Server::new(listener, Echo(Rc::new(Cell::new(0))));
+    let error = server.run().await.unwrap_err();
+    assert!(
+        matches!(&error, crate::Error::Io(e) if e.kind() == ErrorKind::OutOfMemory),
+        "{error:?}"
     );
 }
 
@@ -1364,5 +1398,45 @@ impl listener::Listener for Users {
         }
 
         Ok(conn)
+    }
+}
+
+// Fails with each of its errors first. After that, it hands out its sockets.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub(super) struct FailingAtFirst {
+    errors: VecDeque<ErrorKind>,
+    sockets: Sockets,
+}
+
+#[cfg(feature = "std")]
+impl FailingAtFirst {
+    // A thousand clients leave before they're accepted. The one that comes after them makes a
+    // `Count` call.
+    pub(super) fn to_accept_a_thousand_clients() -> Self {
+        let kinds = [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+        ];
+        let read: &[u8] = b"{\"method\":\"org.example.Count\"}\0";
+        let socket = MockSocket::with_reads(&[read], Vec::new());
+
+        Self {
+            errors: kinds.into_iter().cycle().take(1000).collect(),
+            sockets: Sockets(Some([socket].into())),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl listener::Listener for FailingAtFirst {
+    type Socket = MockSocket;
+
+    async fn accept(&mut self) -> crate::Result<Option<Connection<MockSocket>>> {
+        match self.errors.pop_front() {
+            Some(kind) => Err(std::io::Error::from(kind).into()),
+            None => self.sockets.accept().await,
+        }
     }
 }

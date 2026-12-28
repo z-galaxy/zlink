@@ -620,7 +620,7 @@ where
     for _ in 0..3 {
         yield_now().await;
     }
-    let conn = listener.accept().await;
+    let conn = listener::next_connection(listener).await;
 
     (listener, conn)
 }

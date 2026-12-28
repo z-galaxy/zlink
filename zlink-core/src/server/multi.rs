@@ -138,14 +138,15 @@ where
     /// [`Server::run`]). It makes no service for a connection that it has no room for. The
     /// connection of a client that leaves during a method call counts until the method returns.
     ///
-    /// If the listener fails to accept a connection, the server stops serving its connections as it
-    /// does once the future given to [`MultiServer::run_until`] completes, and then returns the
-    /// error, dropping the connections.
+    /// If the listener fails with an error that ends the servers (see [`Listener::accept`]), the
+    /// server stops serving its connections as it does once the future given to
+    /// [`MultiServer::run_until`] completes. It then drops the connections and returns the error.
     ///
     /// # Caveats
     ///
     /// As for [`Server::run`], the returned future can't be treated as `Send`.
     ///
+    /// [`Listener::accept`]: listener::Listener::accept
     /// [`Server::run`]: super::Server::run
     pub async fn run(self) -> crate::Result<()> {
         self.run_until(core::future::pending()).await?;
@@ -244,7 +245,10 @@ where
             // that what they wait for wakes the server, and each poll is a round, in which each
             // connection takes a turn.
             let (stops, accepted) = {
-                let mut accept = pin!((!stopped && !listener_closed).then(|| listener.accept()));
+                let mut accept = pin!(
+                    (!stopped && !listener_closed)
+                        .then(|| listener::next_connection(&mut listener))
+                );
                 // Once stopped, the server only takes turns on the connections that it still has to
                 // finish something on, and on those that were upgraded, which a call in progress
                 // may wait for. Each turn comes with whether its connection was upgraded.
@@ -800,7 +804,7 @@ mod tests {
     };
     #[cfg(feature = "std")]
     use crate::{
-        server::tests::{Users, never_reading, sending_fds},
+        server::tests::{FailingAtFirst, Users, never_reading, sending_fds},
         test_utils::fds::file,
     };
 
@@ -1035,6 +1039,25 @@ mod tests {
             polls > 1000,
             "the server accepted a thousand connections in {polls} polls"
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clients_that_leave_before_they_are_accepted_end_no_server() {
+        let calls = Rc::new(Calls::stopping_after(1));
+        let listener = FailingAtFirst::to_accept_a_thousand_clients();
+        let server = MultiServer::new(listener, |_| Stopping(calls.clone()));
+
+        let mut run = pin!(server.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polls = 1;
+        while run.as_mut().poll(&mut cx).is_pending() {
+            polls += 1;
+        }
+        // The client that comes after them is served.
+        assert_eq!(calls.counted.get(), 1);
+        // The server yields after each of them, so that the other futures of its task can run.
+        assert!(polls > 1000, "a thousand clients in {polls} polls");
     }
 
     #[test]

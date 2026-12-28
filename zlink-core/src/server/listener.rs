@@ -1,6 +1,6 @@
 use core::future::Future;
 
-use crate::{Connection, Result, connection::Socket};
+use crate::{Connection, Error, Result, connection::Socket, yield_now::yield_now};
 
 /// A listener is a server that listens for incoming connections.
 pub trait Listener: core::fmt::Debug {
@@ -15,6 +15,13 @@ pub trait Listener: core::fmt::Debug {
     /// If the socket supports it, call `Connection::peer_credentials` on each connection before you
     /// return it. The servers use the credentials to limit what the clients of one user can take up
     /// (see `Server::run`). The Unix domain socket listeners of the runtime crates do this.
+    ///
+    /// # Errors
+    ///
+    /// An error ends the servers, unless it's about one connection only. For example, a client can
+    /// leave before its connection is accepted. The servers then accept the next connection. They
+    /// take an `Error::Io` (`std` only) of the kind `ConnectionAborted`, `ConnectionRefused` or
+    /// `ConnectionReset` for such an error.
     fn accept(&mut self) -> impl Future<Output = Result<Option<Connection<Self::Socket>>>>;
 
     /// Set an extended attribute on the socket inode this listener is bound to.
@@ -115,6 +122,47 @@ where
             }
         }
     }
+}
+
+/// Accept the next connection from `listener`.
+///
+/// This skips the errors that are about one connection only (see [`Listener::accept`]).
+pub(super) async fn next_connection<L>(listener: &mut L) -> Result<Option<Connection<L::Socket>>>
+where
+    L: Listener,
+{
+    loop {
+        match listener.accept().await {
+            Err(e) if is_about_one_connection(&e) => {
+                debug!(
+                    "Error accepting a connection, going on to the next one: {:?}",
+                    e
+                );
+                // Many connections can fail in a row. The other futures of the task can run now.
+                yield_now().await;
+            }
+            accepted => return accepted,
+        }
+    }
+}
+
+/// Whether an error of a listener is about one connection only.
+fn is_about_one_connection(error: &Error) -> bool {
+    #[cfg(feature = "std")]
+    if let Error::Io(e) = error {
+        use std::io::ErrorKind;
+
+        return matches!(
+            e.kind(),
+            ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+        );
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = error;
+
+    false
 }
 
 #[cfg(test)]
