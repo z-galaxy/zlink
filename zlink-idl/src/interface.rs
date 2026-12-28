@@ -120,6 +120,8 @@ impl<'a> fmt::Display for Interface<'a> {
     }
 }
 
+/// Parses an interface description. This fails if a type in it is more than 64 levels deep. Each
+/// array, map and inline type that a type is inside of is one level.
 #[cfg(feature = "parse")]
 impl<'a> TryFrom<&'a str> for Interface<'a> {
     type Error = super::parse::Error;
