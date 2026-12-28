@@ -15,9 +15,9 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use serde::Serialize;
 
-#[cfg(all(feature = "std", feature = "server"))]
-use super::FdUsage;
 use super::{BUFFER_SIZE, Call, MAX_BUFFER_SIZE, Reply, socket::WriteHalf};
+#[cfg(all(feature = "std", feature = "server"))]
+use super::{SMALL_BUFFER_SIZE, Usage};
 use crate::{
     call::{NO_METHOD, has_method},
     json_ser,
@@ -53,12 +53,12 @@ pub struct WriteConnection<Write: WriteHalf> {
     id: usize,
     #[cfg(feature = "std")]
     pending_fds: VecDeque<MessageFds>,
-    // Counts the first of `pending_fds`: those that wait for the peer to make room. It leaves out
-    // those that were queued since, because they may go at once. On macOS, it also counts
-    // `held_sockets`, and the sockets that a flush is about to add to these. Only the connections
-    // of a server have one.
+    // Counts `buffer`, and the first of `pending_fds`: those that wait for the peer to make room.
+    // It leaves out the messages that were queued since. On macOS, it also counts `held_sockets`,
+    // and the sockets that a flush is about to add to these. Only the connections of a server have
+    // one.
     #[cfg(all(feature = "std", feature = "server"))]
-    fd_usage: Option<FdUsage>,
+    usage: Option<Usage>,
     #[cfg(all(feature = "std", target_os = "linux"))]
     credentials: Option<crate::connection::PassedCredentials>,
     // The sockets sent that the peer may not have received yet. The kernel of macOS takes a socket
@@ -69,7 +69,7 @@ pub struct WriteConnection<Write: WriteHalf> {
     // received them. The keys are the numbers of their file descriptors. A socket that several
     // messages share is thus here only once.
     #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) held_sockets: BTreeMap<RawFd, Fd<'static>>,
+    pub(super) held_sockets: HeldSockets,
     // The calls queued that get replies (see `ReadConnection::num_answered_calls`).
     pub(super) calls: QueuedCalls,
 }
@@ -85,11 +85,11 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             #[cfg(feature = "std")]
             pending_fds: VecDeque::new(),
             #[cfg(all(feature = "std", feature = "server"))]
-            fd_usage: None,
+            usage: None,
             #[cfg(all(feature = "std", target_os = "linux"))]
             credentials: None,
             #[cfg(all(feature = "std", target_os = "macos"))]
-            held_sockets: BTreeMap::new(),
+            held_sockets: HeldSockets::new(),
             calls: QueuedCalls::default(),
         }
     }
@@ -245,13 +245,13 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     /// the next flush or send writes it first. The same goes for the bytes the socket has buffered
     /// (see [`WriteHalf::flush`]): the next flush or send sends them out.
     pub async fn flush(&mut self) -> crate::Result<()> {
-        #[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
-        self.count_sockets()?;
         while self.written < self.buffer.len() {
             self.write_next(true).await?;
         }
         self.buffer.clear();
         self.written = 0;
+        #[cfg(all(feature = "std", feature = "server"))]
+        self.shrink_buffer();
 
         // Even with nothing queued: an earlier flush may have been dropped right here.
         self.socket.flush().await
@@ -301,15 +301,17 @@ impl<Write: WriteHalf> WriteConnection<Write> {
 
     /// Flush the connection for the server that serves it.
     ///
-    /// If the client has no room for the file descriptors that are left to write, they count
-    /// towards the limit of the server until they're written. The flush fails if they go over the
+    /// The messages count towards the limits of the server until they're written: their memory, and
+    /// the file descriptors that the client has no room for. The flush fails if they go over a
     /// limit. If the returned future is dropped, they count until a later flush writes them.
     #[cfg(feature = "server")]
     pub(super) async fn flush_to_client(&mut self) -> crate::Result<()> {
         #[cfg(feature = "std")]
         {
+            self.count_buffer()?;
+            // We keep the sockets open once they're sent, so they have to count before that.
             #[cfg(target_os = "macos")]
-            self.count_sockets()?;
+            self.count_fds(self.num_fds(Fd::is_socket))?;
             // The file descriptors that go at once don't count.
             while !self.pending_fds.is_empty() && self.write_next(false).await? {}
             self.count_fds(self.num_fds(|_| true))?;
@@ -318,20 +320,27 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.flush().await
     }
 
-    /// Count the file descriptors of the messages with `usage` from now on (see
+    /// Count what the messages take up with `usage` from now on (see
     /// [`WriteConnection::flush_to_client`]).
     ///
-    /// Those that the connection has already count at once, even if they go over the limit.
+    /// What the connection has already counts at once, even if it goes over the limits.
     #[cfg(all(feature = "std", feature = "server"))]
-    pub(super) fn set_fd_usage(&mut self, mut usage: FdUsage) {
-        usage.set(self.num_fds(|_| true));
-        self.fd_usage = Some(usage);
+    pub(super) fn set_usage(&mut self, mut usage: Usage) {
+        usage.fds.set(self.num_fds(|_| true));
+        usage.set_buffer(self.buffer.capacity());
+        self.usage = Some(usage);
     }
 
-    /// Take the counter of the messages. Their file descriptors have no limit then.
+    /// Take the counters of the messages. They have no limits then.
     #[cfg(all(feature = "std", feature = "server"))]
-    pub(super) fn take_fd_usage(&mut self) -> Option<FdUsage> {
-        self.fd_usage.take()
+    pub(super) fn take_usage(&mut self) -> Option<Usage> {
+        self.usage.take()
+    }
+
+    /// Take the sockets that the connection keeps open, and their counters.
+    #[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
+    pub(super) fn take_held_sockets(&mut self) -> (HeldSockets, Option<Usage>) {
+        (core::mem::take(&mut self.held_sockets), self.usage.take())
     }
 
     /// A connection that writes `data` first, along with `fds`, the file descriptors of its
@@ -499,26 +508,13 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         Ok(true)
     }
 
-    // Counts the sockets that are left to write towards the limit of the server. We keep them open
-    // once they're sent, so they have to count before that. This fails if they go over the limit.
-    #[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
-    fn count_sockets(&mut self) -> crate::Result<()> {
-        if self.fd_usage.is_none() {
-            return Ok(());
-        }
-
-        self.count_fds(self.num_fds(Fd::is_socket))
-    }
-
     // Makes sure that this many file descriptors of the messages count towards the limit of the
     // server. This fails if they go over it.
     #[cfg(all(feature = "std", feature = "server"))]
     fn count_fds(&mut self, num_fds: usize) -> crate::Result<()> {
-        let Some(usage) = &mut self.fd_usage else {
-            return Ok(());
-        };
-        // Those that count already keep their room, even if the share of the user has shrunk since.
-        if num_fds > usage.num_fds() && !usage.add(num_fds - usage.num_fds()) {
+        if let Some(usage) = &mut self.usage
+            && !usage.fds.raise_to(num_fds)
+        {
             debug!(
                 "connection {}: there's no room for the {} file descriptors of its replies",
                 self.id, num_fds
@@ -530,16 +526,49 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         Ok(())
     }
 
+    // Makes sure that the messages count towards the limit on memory of the server. This fails if
+    // they go over it.
+    #[cfg(all(feature = "std", feature = "server"))]
+    fn count_buffer(&mut self) -> crate::Result<()> {
+        let Some(usage) = &mut self.usage else {
+            return Ok(());
+        };
+        // The buffer can be twice as large as the messages.
+        self.buffer.shrink_to(SMALL_BUFFER_SIZE);
+        let size = self.buffer.capacity();
+        if !usage.add_buffer(size) {
+            debug!(
+                "connection {}: there's no room for the {} bytes of its replies",
+                self.id, size
+            );
+
+            return Err(crate::Error::BufferOverflow);
+        }
+
+        Ok(())
+    }
+
+    // Frees the memory that the messages took up, but for a small buffer. Only the connections of a
+    // server do that. Those of a client keep the buffer for their next calls.
+    #[cfg(all(feature = "std", feature = "server"))]
+    fn shrink_buffer(&mut self) {
+        if let Some(usage) = &mut self.usage {
+            self.buffer.shrink_to(SMALL_BUFFER_SIZE);
+            usage.set_buffer(self.buffer.capacity());
+        }
+    }
+
     // Stops counting the file descriptors that were just written. On macOS, the sockets among them
     // go on counting.
     #[cfg(all(feature = "std", feature = "server"))]
     fn uncount_sent_fds(&mut self) {
         // Most file descriptors go at once and never count.
-        let Some(mut usage) = self.fd_usage.take_if(|usage| usage.num_fds() > 0) else {
+        let Some(mut usage) = self.usage.take_if(|usage| usage.fds.amount() > 0) else {
             return;
         };
-        usage.set(usage.num_fds().min(self.num_fds(|_| true)));
-        self.fd_usage = Some(usage);
+        let num_fds = usage.fds.amount().min(self.num_fds(|_| true));
+        usage.fds.set(num_fds);
+        self.usage = Some(usage);
     }
 
     // The number of file descriptors that the messages take up. Of those that are left to write, it
@@ -561,6 +590,11 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         num_fds
     }
 }
+
+/// The sockets that a connection keeps open (see `WriteConnection::held_sockets`). The keys are the
+/// numbers of their file descriptors.
+#[cfg(all(feature = "std", target_os = "macos"))]
+pub(super) type HeldSockets = BTreeMap<RawFd, Fd<'static>>;
 
 /// Information about file descriptors pending to be sent with a message.
 #[cfg(feature = "std")]

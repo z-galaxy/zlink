@@ -34,8 +34,9 @@ use service::{MethodReply, ReplyStreamItem, TakeOver, Upgraded};
 use crate::{
     Connection, Reply,
     call::Incoming,
-    connection::{FdLimit, FdUsage, Socket},
+    connection::{Limits, Socket, Usage},
     varlink_service,
+    yield_now::yield_now,
 };
 
 /// A server.
@@ -157,6 +158,26 @@ where
     /// If these use up the rest, the server fails to accept the next connection, and returns the
     /// error.
     ///
+    /// # Limits on memory
+    ///
+    /// A method call can take up 16 MiB at most. Services that use systemd's `sd-varlink` have the
+    /// same limit. The server closes the connection of a client that sends a larger one.
+    ///
+    /// The server also limits the memory that the messages of its clients take up (`std` only).
+    /// This is what counts:
+    ///
+    /// * Each method call of more than 64 KiB counts from when the server starts to receive it
+    ///   until its method returns. It counts as the next power of two: one of 5 MiB counts as 8
+    ///   MiB.
+    /// * Each reply of more than 64 KiB counts until the server has written it.
+    ///
+    /// All clients together can take up 512 MiB. The clients of one user can take up three quarters
+    /// of what the clients of the other users leave. The server closes the connections that go over
+    /// the limit.
+    ///
+    /// The limit doesn't count the memory that your service takes up, such as for the parameters
+    /// of a method call.
+    ///
     /// # Caveats
     ///
     /// Due to [a bug in the rust compiler][abrc], the future returned by this method can not be
@@ -221,12 +242,12 @@ where
             connections,
         } = self;
         Service::set_up_listener(&listener);
-        let limit = FdLimit::new();
+        let limits = Limits::new();
         let mut connections =
-            Self::serve(&mut listener, &mut service, connections, limit, stop).await?;
+            Self::serve(&mut listener, &mut service, connections, limits, stop).await?;
         for conn in &mut connections {
-            // The limit is only for connections of this server.
-            conn.take_fd_usage();
+            // The limits are only for connections of this server.
+            conn.take_usage();
         }
 
         Ok(Stopped {
@@ -236,8 +257,8 @@ where
         })
     }
 
-    /// Serve `connections`, along with those that `listener` accepts, with `service`. `limit`
-    /// applies to all of them.
+    /// Serve `connections`, along with those that `listener` accepts, with `service`. `limits`
+    /// apply to all of them.
     ///
     /// This ends once `stop` completes, or once the listener and all of the connections are closed.
     /// The output is the connections that are between two method calls by then.
@@ -245,7 +266,7 @@ where
         listener: &mut Listener,
         service: &mut Service,
         connections: Vec<Connection<Listener::Socket>>,
-        mut limit: FdLimit,
+        mut limits: Limits,
         stop: Stop,
     ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
@@ -270,18 +291,18 @@ where
         let mut background = Vec::with_capacity(connections.len());
         for mut conn in connections {
             Service::take_in(&mut conn);
-            // The server serves these even if they go over the limit.
-            conn.set_fd_usage(limit.new_usage(conn.peer_user()));
+            // The server serves these even if they go over the limits.
+            conn.set_usage(limits.new_usage(conn.peer_user()));
             // What the connection still has to write goes before its next method call.
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
         }
         let mut accepting = pin!(accept(listener));
         let mut listener_closed = false;
-        // The connection that the server accepted last, and the counter for its file descriptors.
-        // It stays here until there's room for it. The server closes it if there's still no room
-        // once the others had `turns_left` more turns.
-        let mut accepted: Option<(Box<Connection<_>>, FdUsage)> = None;
+        // The connection that the server accepted last, and its counters. It stays here until
+        // there's room for it. The server closes it if there's still no room once the others had
+        // `turns_left` more turns.
+        let mut accepted: Option<(Box<Connection<_>>, Usage)> = None;
         let mut turns_left = 0;
         // The futures that wait for the next reply of each stream, and hold its connection
         // meanwhile. They're kept as the reads are.
@@ -317,8 +338,8 @@ where
                 false
             });
             if let Some((mut conn, mut usage)) = accepted.take() {
-                if usage.add(FdUsage::FDS_PER_CONNECTION) {
-                    conn.set_fd_usage(usage);
+                if usage.add_connection() {
+                    conn.set_usage(usage);
                     reads.push(Box::pin(read_call(conn, &give_back)));
                 } else if turns_left == 0 {
                     debug!(
@@ -385,7 +406,7 @@ where
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            let usage = limit.new_usage(conn.peer_user());
+                            let usage = limits.new_usage(conn.peer_user());
                             accepted = Some((Box::new(conn), usage));
                             // That's one more than the reads get in a row, so that the reply
                             // streams get one too.
@@ -416,7 +437,7 @@ where
                     // Most replies go at once, and the server then reads the next call. Before any
                     // other step, only `write_rest` flushes, as another flush may have to wait.
                     let written = match next {
-                        Some(NextStep::Receive) => conn.flush().now_or_never(),
+                        Some(NextStep::Receive) => conn.flush_to_client().now_or_never(),
                         _ => None,
                     };
                     match (written, next) {
@@ -425,7 +446,7 @@ where
                             continue;
                         }
                         (Some(Err(e)), _) => {
-                            warn!("Error writing to client {}: {:?}", conn.id(), e);
+                            debug!("Error writing to client {}: {:?}", conn.id(), e);
                         }
                         // What the connection has left to write goes before its next step.
                         (None, Some(next)) => {
@@ -449,7 +470,7 @@ where
                             let sending = async {
                                 enqueue_item(&mut conn, item)?;
 
-                                conn.flush().await
+                                conn.flush_to_client().await
                             };
                             match sending.now_or_never() {
                                 Some(Ok(())) => {
@@ -457,7 +478,7 @@ where
                                     continue;
                                 }
                                 Some(Err(e)) => {
-                                    warn!("Error writing to client {}: {:?}", id, e);
+                                    debug!("Error writing to client {}: {:?}", id, e);
                                 }
                                 // The next reply waits until the client has made room for this
                                 // one.
@@ -619,24 +640,9 @@ where
     for _ in 0..3 {
         yield_now().await;
     }
-    let conn = listener.accept().await;
+    let conn = listener::next_connection(listener).await;
 
     (listener, conn)
-}
-
-/// Let the other futures of the task, and the runtime, run before going on.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
-    })
-    .await
 }
 
 /// Read the next method call on `conn` into its buffer, and give `conn` back along with whether
@@ -699,7 +705,7 @@ where
 
     match (flushed, next) {
         (Some(Err(e)), _) => {
-            warn!("Error writing to client {}: {:?}", id, e);
+            debug!("Error writing to client {}: {:?}", id, e);
 
             None
         }
@@ -707,9 +713,8 @@ where
         // full.
         (Some(Ok(())), NextStep::Upgrade(state)) => {
             trace!("Client {} upgraded, handing over its socket", id);
-            // The file descriptors of the connection count until the state is done with it.
-            let _usage = conn.take_fd_usage();
-            let serving = pin!(state.take_over(Upgraded::new(*conn)));
+            let (socket, _held) = Upgraded::new(*conn);
+            let serving = pin!(state.take_over(socket));
             unless_given_back(serving, give_back).await;
             trace!("Done serving upgraded client {}", id);
 
@@ -775,13 +780,15 @@ where
             return None;
         }
     };
+    // Nothing borrows the call any more, not even the stream that its method may have returned.
+    conn.read_mut().shrink_buffer();
     if !matches!(handled, Ok(NextStep::Stream(_) | NextStep::Upgrade(_))) {
         // The service is done with the call and with the file descriptors that came with it.
         conn.read_mut().count_fds();
     }
 
     handled
-        .inspect_err(|e| warn!("Error writing to client {}: {:?}", id, e))
+        .inspect_err(|e| warn!("Error enqueuing the reply to client {}: {:?}", id, e))
         .ok()
 }
 
@@ -887,6 +894,8 @@ where
 }
 
 /// Enqueue `item`, which a stream of replies gave, on `conn`, for the server to write.
+///
+/// This logs its errors. The caller has to close the connection then.
 fn enqueue_item<Sock, Params, Error>(
     conn: &mut Connection<Sock>,
     item: ReplyStreamItem<Params, Error>,
@@ -899,7 +908,7 @@ where
     #[cfg(feature = "std")]
     let (item, fds) = item;
 
-    match item {
+    let enqueued = match item {
         Ok(reply) => conn.enqueue(
             &reply,
             #[cfg(feature = "std")]
@@ -910,7 +919,9 @@ where
             #[cfg(feature = "std")]
             fds,
         ),
-    }
+    };
+
+    enqueued.inspect_err(|e| warn!("Error enqueuing a reply to client {}: {:?}", conn.id(), e))
 }
 
 /// Drive `future` to completion, along with the futures in the `background`.

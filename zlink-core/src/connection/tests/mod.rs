@@ -1,5 +1,7 @@
 mod earlier_calls_tests;
 mod large_chain_tests;
+#[cfg(feature = "server")]
+mod memory_tests;
 mod read_connection_tests;
 mod write_connection_tests;
 

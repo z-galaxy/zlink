@@ -6,7 +6,7 @@
 use winnow::{
     ModalResult, Parser,
     ascii::{multispace0, multispace1},
-    combinator::{alt, delimited, opt, preceded, repeat, separated},
+    combinator::{alt, cut_err, delimited, fail, opt, preceded, repeat, separated},
     error::{ErrMode, InputError},
     token::{literal, take_while},
 };
@@ -20,7 +20,7 @@ use super::{
     Type, TypeRef,
 };
 
-use alloc::{string::ToString, vec::Vec};
+use alloc::{format, string::ToString, vec::Vec};
 
 /// Parse a `# ... eol` comment as inter-token whitespace, discarding its
 /// content. Used by [`ws`].
@@ -58,12 +58,12 @@ fn primitive_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<
     .parse_next(input)
 }
 
-/// Parse a field in a struct or parameter list.
-fn field<'a>(input: &mut &'a [u8]) -> ModalResult<Field<'a>, InputError<&'a [u8]>> {
+/// Parse a field in a struct or parameter list. Its type is `depth` levels deep.
+fn field<'a>(depth: usize) -> impl Parser<&'a [u8], Field<'a>, ErrMode<InputError<&'a [u8]>>> {
     (
         parse_preceding_comments,
         field_name,
-        preceded((ws, literal(":"), ws), varlink_type),
+        preceded((ws, literal(":"), ws), varlink_type(depth)),
     )
         .map(|(comments, name, ty)| {
             // The name is a `FieldName` already, so there is no conversion that can fail.
@@ -71,7 +71,6 @@ fn field<'a>(input: &mut &'a [u8]) -> ModalResult<Field<'a>, InputError<&'a [u8]
 
             field
         })
-        .parse_next(input)
 }
 
 /// Parse an enum variant: any preceding comments followed by the variant name.
@@ -85,60 +84,79 @@ fn enum_variant<'a>(input: &mut &'a [u8]) -> ModalResult<EnumVariant<'a>, InputE
         .parse_next(input)
 }
 
-/// Parse an inline type (struct or enum).
-fn inline_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    members
-        .map(|members| match members {
-            Members::Fields(fields) => Type::Object(List::from(fields)),
-            Members::Variants(variants) => Type::Enum(List::from(variants)),
-        })
-        .parse_next(input)
+/// Parse an inline type (struct or enum) that is `depth` levels deep.
+fn inline_type<'a>(depth: usize) -> impl Parser<&'a [u8], Type<'a>, ErrMode<InputError<&'a [u8]>>> {
+    members(depth + 1).map(|members| match members {
+        Members::Fields(fields) => Type::Object(List::from(fields)),
+        Members::Variants(variants) => Type::Enum(List::from(variants)),
+    })
 }
 
-/// Parse an element type (primitive, custom, or inline).
-fn element_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
+/// Parse an element type (primitive, custom, or inline) that is `depth` levels deep.
+fn element_type<'a>(
+    depth: usize,
+) -> impl Parser<&'a [u8], Type<'a>, ErrMode<InputError<&'a [u8]>>> {
     let custom_type = type_name.map(|name| Type::Custom(name.into()));
 
-    alt((primitive_type, custom_type, inline_type)).parse_next(input)
+    alt((primitive_type, custom_type, inline_type(depth)))
 }
 
-/// Parse an optional type: ?type.
-fn optional_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    preceded(literal("?"), non_optional_type)
+/// Parse an optional type, `?type`, that is `depth` levels deep.
+fn optional_type<'a>(
+    depth: usize,
+) -> impl Parser<&'a [u8], Type<'a>, ErrMode<InputError<&'a [u8]>>> {
+    preceded(literal("?"), non_optional_type(depth))
         .map(|inner| Type::Optional(TypeRef::new_owned(inner)))
-        .parse_next(input)
 }
 
-/// Parse any type except optional (to avoid recursion).
-fn non_optional_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    alt((array_type, map_type, element_type)).parse_next(input)
+/// Parse any type except optional that is `depth` levels deep. An optional type can't be optional
+/// again.
+fn non_optional_type<'a>(
+    depth: usize,
+) -> impl Parser<&'a [u8], Type<'a>, ErrMode<InputError<&'a [u8]>>> {
+    alt((array_type(depth), map_type(depth), element_type(depth)))
 }
 
-/// Parse an array type: []type.
-fn array_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    preceded(literal("[]"), varlink_type)
+/// Parse an array type, `[]type`, that is `depth` levels deep.
+fn array_type<'a>(depth: usize) -> impl Parser<&'a [u8], Type<'a>, ErrMode<InputError<&'a [u8]>>> {
+    preceded(literal("[]"), varlink_type(depth + 1))
         .map(|inner| Type::Array(TypeRef::new_owned(inner)))
-        .parse_next(input)
 }
 
-/// Parse a map type: [string]type.
-fn map_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    preceded(literal("[string]"), varlink_type)
+/// Parse a map type, `[string]type`, that is `depth` levels deep.
+fn map_type<'a>(depth: usize) -> impl Parser<&'a [u8], Type<'a>, ErrMode<InputError<&'a [u8]>>> {
+    preceded(literal("[string]"), varlink_type(depth + 1))
         .map(|inner| Type::Map(TypeRef::new_owned(inner)))
-        .parse_next(input)
 }
 
-/// Parse any Varlink type.
-fn varlink_type<'a>(input: &mut &'a [u8]) -> ModalResult<Type<'a>, InputError<&'a [u8]>> {
-    alt((optional_type, non_optional_type)).parse_next(input)
+/// Parse any Varlink type that is `depth` levels deep. Each array, map and inline type that it's
+/// inside of is one level.
+fn varlink_type<'a>(
+    depth: usize,
+) -> impl Parser<&'a [u8], Type<'a>, ErrMode<InputError<&'a [u8]>>> {
+    move |input: &mut &'a [u8]| {
+        if depth > MAX_DEPTH {
+            return cut_err(fail).parse_next(input);
+        }
+
+        // This closure builds the parser each time it runs. A parser that holds itself can't be
+        // built.
+        alt((optional_type(depth), non_optional_type(depth))).parse_next(input)
+    }
 }
+
+/// How many levels deep a type can be (see [`varlink_type`]).
+///
+/// Each level takes up some of the stack, both while it's parsed and while the parsed type is used
+/// or dropped. sd-varlink allows 64 levels too, but only inline types are levels there.
+const MAX_DEPTH: usize = 64;
 
 /// Parse a method definition: method Name(inputs) -> (outputs).
 fn method_def<'a>(input: &mut &'a [u8]) -> ModalResult<Method<'a>, InputError<&'a [u8]>> {
     (
         definition("method", type_name),
-        preceded(ws, list(field)),
-        preceded((ws, literal("->"), ws), list(field)),
+        preceded(ws, list(field(0))),
+        preceded((ws, literal("->"), ws), list(field(0))),
     )
         .map(|((comments, name), input_params, output_params)| {
             // The name is a `TypeName` already, so there is no conversion that can fail.
@@ -151,7 +169,7 @@ fn method_def<'a>(input: &mut &'a [u8]) -> ModalResult<Method<'a>, InputError<&'
 
 /// Parse an error definition: error Name (fields).
 fn error_def<'a>(input: &mut &'a [u8]) -> ModalResult<super::Error<'a>, InputError<&'a [u8]>> {
-    (definition("error", type_name), preceded(ws, list(field)))
+    (definition("error", type_name), preceded(ws, list(field(0))))
         .map(|((comments, name), params)| {
             let Ok(error) = super::Error::new_owned(name, params, comments);
 
@@ -162,7 +180,7 @@ fn error_def<'a>(input: &mut &'a [u8]) -> ModalResult<super::Error<'a>, InputErr
 
 /// Parse a type definition: type Name <definition>.
 fn type_def<'a>(input: &mut &'a [u8]) -> ModalResult<CustomType<'a>, InputError<&'a [u8]>> {
-    (definition("type", type_name), preceded(ws, members))
+    (definition("type", type_name), preceded(ws, members(0)))
         .map(|((comments, name), members)| match members {
             Members::Fields(fields) => {
                 let Ok(custom_object) = CustomObject::new_owned(name, fields, comments);
@@ -271,17 +289,16 @@ enum Members<'a> {
 }
 
 /// Parse the members of a struct, `(field1: type1, field2: type2)`, or those of an enum,
-/// `(variant1, variant2, variant3)`.
+/// `(variant1, variant2, variant3)`. The types of the fields are `depth` levels deep.
 ///
 /// The ones of a struct are tried first: `()` (and any whitespace- or comment-only body) is an
 /// empty struct, per the Varlink grammar (`struct = "(" struct_fields ")" | "(" ")"` — an empty
 /// enum cannot be instantiated). Bare names fall through to an enum via `alt`'s backtracking.
-fn members<'a>(input: &mut &'a [u8]) -> ModalResult<Members<'a>, InputError<&'a [u8]>> {
+fn members<'a>(depth: usize) -> impl Parser<&'a [u8], Members<'a>, ErrMode<InputError<&'a [u8]>>> {
     alt((
-        list(field).map(Members::Fields),
+        list(field(depth)).map(Members::Fields),
         list(enum_variant).map(Members::Variants),
     ))
-    .parse_next(input)
 }
 
 /// Parse a list in parentheses, whose items are separated by commas.
@@ -311,7 +328,7 @@ pub(super) fn parse_interface(input: &str) -> Result<Interface<'_>, Error> {
 /// Helper function to parse from string using byte-based parsers.
 fn parse_from_str<'a, T>(
     input: &'a str,
-    parser: impl Fn(&mut &'a [u8]) -> ModalResult<T, InputError<&'a [u8]>>,
+    mut parser: impl Parser<&'a [u8], T, ErrMode<InputError<&'a [u8]>>>,
 ) -> Result<T, Error> {
     let input_bytes = input.trim().as_bytes();
     if input_bytes.is_empty() {
@@ -319,7 +336,7 @@ fn parse_from_str<'a, T>(
     }
 
     let mut input_mut = input_bytes;
-    match parser(&mut input_mut) {
+    match parser.parse_next(&mut input_mut) {
         Ok(result) => {
             let _ = ws(&mut input_mut);
             if input_mut.is_empty() {
@@ -332,6 +349,10 @@ fn parse_from_str<'a, T>(
                 ))
             }
         }
+        // The parsers only cut for a type that is nested too deep.
+        Err(ErrMode::Cut(_)) => Err(Error::Parse(format!(
+            "types are nested more than {MAX_DEPTH} levels deep"
+        ))),
         Err(err) => Err(Error::Parse(err.to_string())),
     }
 }

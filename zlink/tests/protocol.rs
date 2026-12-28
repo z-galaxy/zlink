@@ -195,6 +195,18 @@ async fn malformed_calls_close_the_connection() {
 }
 
 #[test_log::test(tokio::test)]
+async fn calls_of_more_than_16_mib_close_the_connection() {
+    let add = r#"{"method":"org.example.probe.Add","parameters":{"a":3,"b":4}}"#;
+    let max_size = 16 * 1024 * 1024;
+    for (size, num_replies) in [(max_size, 3), (max_size + 1, 1)] {
+        // The rest is whitespace, and the NUL byte that ends the call.
+        let large = add.to_string() + &" ".repeat(size - add.len() - 1);
+        let replies = replies(&[add, &large, add]).await;
+        assert_eq!(replies, vec![r#"{"parameters":{"sum":7}}"#; num_replies]);
+    }
+}
+
+#[test_log::test(tokio::test)]
 async fn replies_with_non_finite_floats_close_the_connection() {
     // JSON can't represent such a float, which the service is to send no `null` for either.
     let replies = replies(&[
@@ -231,8 +243,9 @@ where
         .collect();
     let client = tokio::task::spawn_blocking(move || {
         let mut stream = UnixStream::connect(&socket_path).unwrap();
-        stream.write_all(&calls).unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
+        // These fail if the service closes the connection before it read all of the calls.
+        let _ = stream.write_all(&calls);
+        let _ = stream.shutdown(Shutdown::Write);
         read_to_close(&mut stream)
     });
     let replies = select! {

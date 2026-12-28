@@ -26,7 +26,8 @@ impl<'a> InterfaceDescription<'a> {
     /// Parse the interface description as an [`Interface`].
     ///
     /// If the description is already parsed, it is returned as is. If the description is a raw
-    /// string, it is parsed as an [`Interface`] and returned.
+    /// string, it is parsed as an [`Interface`] and returned. Parsing fails if a type in it is more
+    /// than 64 levels deep.
     pub fn parse(&self) -> crate::Result<Interface<'_>> {
         match &self.description {
             Description::Parsed(interface) => Ok(interface.clone()),

@@ -69,6 +69,25 @@ fn parse_nested_types() {
 }
 
 #[test]
+fn types_nest_up_to_a_limit() {
+    // What comes before and after the type inside.
+    for (start, end) in [("[]", ""), ("[string]", ""), ("?[]", ""), ("(a: ", ")")] {
+        let nested = |depth| format!("{}int{}", start.repeat(depth), end.repeat(depth));
+        let input = nested(MAX_DEPTH);
+        assert_eq!(parse_type(&input).unwrap().to_string(), input);
+
+        // One more level is too much. Many more levels don't use up the stack.
+        for depth in [MAX_DEPTH + 1, 100_000] {
+            let error = parse_type(&nested(depth)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Parse error: types are nested more than 64 levels deep"
+            );
+        }
+    }
+}
+
+#[test]
 fn parse_inline_enum() {
     match parse_type("(one, two, three)").unwrap() {
         Type::Enum(variants) => {
@@ -444,7 +463,7 @@ fn ws_with_comments() {
 fn parse_simple_enum() {
     let input = "(one, two, three)";
     let mut input_bytes = input.as_bytes();
-    if let Err(e) = inline_type(&mut input_bytes) {
+    if let Err(e) = inline_type(0).parse_next(&mut input_bytes) {
         panic!("Should be able to parse simple enum: {:?}", e);
     }
 }
@@ -461,7 +480,7 @@ fn parse_acquiremetadata_enum_directly() {
 )"#;
 
     let mut input_bytes = input.as_bytes();
-    if let Err(e) = inline_type(&mut input_bytes) {
+    if let Err(e) = inline_type(0).parse_next(&mut input_bytes) {
         panic!(
             "Should be able to parse AcquireMetadata enum: {:?}. Remaining input: {:?}",
             e,
@@ -856,7 +875,7 @@ method GetData() -> (items: []any, map: [string]any)
 
 /// Parse a Varlink type from a string.
 fn parse_type(input: &str) -> Result<Type<'_>, Error> {
-    parse_from_str(input, varlink_type)
+    parse_from_str(input, varlink_type(0))
 }
 
 /// Parse a method from a string.
@@ -876,7 +895,7 @@ fn parse_custom_type(input: &str) -> Result<CustomType<'_>, Error> {
 
 /// Parse a field from a string.
 fn parse_field(input: &str) -> Result<Field<'_>, Error> {
-    parse_from_str(input, field)
+    parse_from_str(input, field(0))
 }
 
 #[test]

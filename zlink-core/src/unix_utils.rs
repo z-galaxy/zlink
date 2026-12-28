@@ -10,14 +10,14 @@ use core::ffi::CStr;
 use std::{
     ffi::CString,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::PathBuf,
 };
 use std::{
     io::{self, IoSlice},
-    os::fd::{AsFd, BorrowedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
     path::Path,
 };
 
@@ -47,7 +47,7 @@ use crate::log::debug2format;
 /// instead, and the next read takes its bytes, without the file descriptors.
 #[doc(hidden)]
 pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
-    let received = zocket::recvmsg(fd, buf)?;
+    let received = zocket::recvmsg(&fd, up_to_queued(fd.as_fd(), buf))?;
     let mut fds = received.fds;
     if received.control_truncated {
         warn!(
@@ -71,7 +71,7 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
 /// `recvmsg`, this doesn't warn of the file descriptors that it closes, as any peer can send some.
 #[doc(hidden)]
 pub fn recvmsg_without_fds(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
-    let received = zocket::recvmsg_without_fds(fd, buf)?;
+    let received = zocket::recvmsg_without_fds(&fd, up_to_queued(fd.as_fd(), buf))?;
     if received.control_truncated {
         trace!("Closed the file descriptors of a read that expected none");
     }
@@ -493,6 +493,29 @@ pub(crate) fn is_unix_stream(fd: impl AsFd) -> bool {
         && zocket::socket_domain(&fd).is_ok_and(|domain| domain == zocket::Domain::UNIX)
 }
 
+/// The part of `buf` that a read of a Unix socket should fill. It's as long as what the socket
+/// holds right now, but at least [`SHORT_READ`] long.
+///
+/// While the peer keeps writing, a read only ends once `buf` is full. With a large buffer, that
+/// could take long.
+fn up_to_queued<'b>(fd: BorrowedFd<'_>, buf: &'b mut [u8]) -> &'b mut [u8] {
+    if buf.len() <= SHORT_READ {
+        return buf;
+    }
+    let mut queued: libc::c_int = 0;
+    // SAFETY: The call writes an `int` to `queued`, and nothing else.
+    let ret = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut queued) };
+    if ret != 0 {
+        // Only a sandbox that forbids the call makes it fail.
+        return buf;
+    }
+    let queued = usize::try_from(queued).unwrap_or(0);
+    // At the end of the input, the socket holds nothing. Only a read can tell that it's the end.
+    let len = queued.clamp(SHORT_READ, buf.len());
+
+    &mut buf[..len]
+}
+
 /// The credentials of a process that came along with a message.
 #[cfg(target_os = "linux")]
 fn passed_credentials(credentials: zocket::Credentials) -> PassedCredentials {
@@ -601,6 +624,9 @@ fn touch(path: &Path) -> io::Result<()> {
 
     Ok(())
 }
+
+/// The length of the reads that don't check first how much the socket holds.
+const SHORT_READ: usize = 256;
 
 /// The extended attribute holding a Varlink socket's role or entrypoint marker.
 #[cfg(target_os = "linux")]
@@ -781,6 +807,39 @@ mod tests {
         // The read that Linux fails with `ECONNRESET`, and the one after it.
         for _ in 0..2 {
             assert_eq!(recvmsg(&ours, &mut buf).unwrap().bytes_read(), 0);
+        }
+    }
+
+    /// A read takes what the socket holds as it starts, and leaves what the peer writes meanwhile
+    /// to the next one. So it ends soon, even if the peer keeps writing and the buffer has a lot of
+    /// room.
+    #[test]
+    fn a_read_leaves_what_comes_meanwhile_to_the_next_one() {
+        /// A socket whose peer writes a message each time that something is about to use it.
+        struct Busy {
+            socket: UnixStream,
+            peer: UnixStream,
+        }
+
+        impl AsFd for Busy {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                sendmsg(&self.peer, &[b'x'; MESSAGE_LEN], &[], None).unwrap();
+
+                self.socket.as_fd()
+            }
+        }
+
+        type Read = fn(Busy, &mut [u8]) -> io::Result<ReadResult>;
+
+        const MESSAGE_LEN: usize = SHORT_READ + 1;
+
+        let reads: [Read; 2] = [recvmsg, recvmsg_without_fds];
+        for read in reads {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let mut buf = [0; 10 * MESSAGE_LEN];
+            // The first message comes before the read looks at what there is, and the second after.
+            let received = read(Busy { socket, peer }, &mut buf).unwrap();
+            assert_eq!(received.bytes_read(), MESSAGE_LEN);
         }
     }
 

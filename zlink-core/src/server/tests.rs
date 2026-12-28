@@ -6,6 +6,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
+#[cfg(feature = "std")]
+use std::{io::ErrorKind, os::unix::net::UnixStream};
 
 use serde::Deserialize;
 
@@ -18,7 +20,7 @@ use crate::{
 };
 #[cfg(feature = "std")]
 use crate::{
-    connection::Uid,
+    connection::{SMALL_BUFFER_SIZE, Uid},
     test_utils::fds::{fd, file},
 };
 
@@ -394,8 +396,8 @@ async fn stopped_server_gives_back_its_connections() {
     let [mut conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
     // The call under way got its reply before the server stopped.
     assert_eq!(conn.write().write_half().written_data(), b"{}\0");
-    // The limit of the server doesn't apply to the connection any more.
-    assert!(conn.take_fd_usage().is_none());
+    // The limits of the server don't apply to the connection any more.
+    assert!(conn.take_usage().is_none());
 
     // Another server serves the connection on, starting with the call that the first one read.
     Server::new(Sockets(Some(VecDeque::new())), stopped.service)
@@ -581,6 +583,40 @@ fn listener_with_a_backlog_lets_the_task_run_its_other_futures() {
     );
 }
 
+#[cfg(feature = "std")]
+#[test]
+fn clients_that_leave_before_they_are_accepted_end_no_server() {
+    let calls = Rc::new(Calls::stopping_after(1));
+    let listener = FailingAtFirst::to_accept_a_thousand_clients();
+    let server = Server::new(listener, Stopping(calls.clone()));
+
+    let mut run = pin!(server.run());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 1;
+    while run.as_mut().poll(&mut cx).is_pending() {
+        polls += 1;
+    }
+    // The client that comes after them is served.
+    assert_eq!(calls.counted.get(), 1);
+    // The server yields after each of them, so that the other futures of its task can run.
+    assert!(polls > 1000, "a thousand clients in {polls} polls");
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn error_that_is_about_no_connection_ends_the_server() {
+    let listener = FailingAtFirst {
+        errors: [ErrorKind::ConnectionReset, ErrorKind::OutOfMemory].into(),
+        sockets: Sockets(None),
+    };
+    let server = Server::new(listener, Echo(Rc::new(Cell::new(0))));
+    let error = server.run().await.unwrap_err();
+    assert!(
+        matches!(&error, crate::Error::Io(e) if e.kind() == ErrorKind::OutOfMemory),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn endless_streams_let_the_task_run_its_other_futures() {
     // The server always has a reply to send to each of two clients. Their sockets take all of them
@@ -618,7 +654,7 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
         &mut listener,
         &mut Stopping(calls.clone()),
         vec![Connection::new(streaming)],
-        FdLimit::with_max_fds(0),
+        Limits::with_max_fds(0),
         calls.have_streamed(100),
     )
     .await
@@ -628,6 +664,20 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
     // the other client.
     assert!(given_back.is_empty(), "{given_back:?}");
     assert!(listener.0.is_none());
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn sockets_sent_before_an_upgrade_stay_open_on_their_way_on_macos() {
+    // macOS shuts down a socket that is on its way and open in no process.
+    let calls = Rc::new(Calls::stopping_after(0));
+    let server = Server::new(
+        Sockets::of_an_upgrade_with_a_socket(),
+        Stopping(calls.clone()),
+    );
+
+    server.run_until(calls.took_over_a_socket()).await.unwrap();
+    assert_eq!(Arc::strong_count(&calls.socket), 1);
 }
 
 #[cfg(feature = "std")]
@@ -641,7 +691,7 @@ fn clients_of_one_user_leave_room_for_those_of_others() {
         &mut service,
         Vec::new(),
         // This has room for six connections.
-        FdLimit::with_max_fds(16),
+        Limits::with_max_fds(16),
         calls.stop.raised(),
     ));
     let mut cx = Context::from_waker(Waker::noop());
@@ -666,12 +716,50 @@ async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
         // All of the calls are there at once.
         (0..3).map(|_| sending_fds()).collect(),
         // Besides the connections, this has room for the file descriptors of a single call.
-        FdLimit::with_max_fds(16),
+        Limits::with_max_fds(16),
         core::future::pending(),
     )
     .await
     .unwrap();
     assert_eq!(calls.counted.get(), 3);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn large_calls_make_room_for_those_of_the_next_client() {
+    let calls = Rc::new(Calls::stopping_after(3));
+    let mut listener = Sockets(None);
+    let mut service = Stopping(calls.clone());
+    let mut run = pin!(Server::serve(
+        &mut listener,
+        &mut service,
+        making_large_calls().into(),
+        // This has room for a single call.
+        Limits::with_max_memory(8 * SMALL_BUFFER_SIZE),
+        calls.stop.raised(),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let stopped = (0..100).any(|_| run.as_mut().poll(&mut cx).is_ready());
+    assert!(stopped, "the server handled {} calls", calls.handled.get());
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn replies_without_room_are_not_sent_even_in_part() {
+    for method in ["Large", "StreamLarge"] {
+        let (conn, num_written) = getting_a_large_reply(method);
+        Server::serve(
+            &mut Sockets(Some(VecDeque::new())),
+            &mut Stopping(Rc::new(Calls::stopping_after(0))),
+            Vec::from([conn]),
+            // This has no room for the reply.
+            Limits::with_max_memory(SMALL_BUFFER_SIZE),
+            core::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(num_written.load(Ordering::Relaxed), 0, "{method}");
+    }
 }
 
 #[cfg(feature = "std")]
@@ -683,7 +771,7 @@ async fn fds_that_clients_dont_read_take_the_room_of_connections() {
         &mut Stopping(calls.clone()),
         (0..3).map(|_| never_reading()).collect(),
         // Besides the connections, this has room for the file descriptors of two replies.
-        FdLimit::with_max_fds(16),
+        Limits::with_max_fds(16),
         calls.stop.raised(),
     )
     .await
@@ -963,7 +1051,7 @@ impl TakeOver<MockSocket> for Transferred {
 
 // How many calls `Stopping` handled, and the flag that it raises once it handled as many as it
 // was told to, how many replies its endless streams gave, and how many upgraded connections it
-// took over.
+// took over. `socket` is the one that it confirms an upgrade with.
 #[derive(Debug)]
 pub(super) struct Calls {
     pub(super) handled: Cell<usize>,
@@ -972,6 +1060,8 @@ pub(super) struct Calls {
     pub(super) taken_over: Cell<usize>,
     stop_after: usize,
     pub(super) stop: Flag,
+    #[cfg(feature = "std")]
+    pub(super) socket: Arc<UnixStream>,
 }
 
 impl Calls {
@@ -983,6 +1073,8 @@ impl Calls {
             taken_over: Cell::new(0),
             stop_after,
             stop: Flag::default(),
+            #[cfg(feature = "std")]
+            socket: Arc::new(UnixStream::pair().unwrap().0),
         }
     }
 
@@ -997,6 +1089,18 @@ impl Calls {
         })
         .await
     }
+
+    // Wait until a connection is taken over whose upgrade was confirmed along with the socket. On
+    // macOS, the server must still have the socket open then. Elsewhere, it must have closed it.
+    #[cfg(feature = "std")]
+    pub(super) async fn took_over_a_socket(&self) {
+        while self.taken_over.get() == 0 {
+            yield_now().await;
+        }
+
+        let num_held = if cfg!(target_os = "macos") { 1 } else { 0 };
+        assert_eq!(Arc::strong_count(&self.socket), 1 + num_held);
+    }
 }
 
 // The connection of a client that makes a `Count` call along with five file descriptors, and
@@ -1007,6 +1111,31 @@ pub(super) fn sending_fds() -> Connection<MockSocket> {
     let fds = (0..5).map(|_| fd()).collect();
 
     Connection::new(MockSocket::with_reads(reads, vec![fds]))
+}
+
+// The connections of three clients that make a call each, which takes a buffer of eight times the
+// size of a small one. The first client waits for a stream of replies that never come.
+#[cfg(feature = "std")]
+pub(super) fn making_large_calls() -> [Connection<MockSocket>; 3] {
+    ["Stream", "Count", "Count"].map(|method| {
+        let call = format!(r#"{{"method":"org.example.{method}","more":true}}"#);
+        let read = [call.as_bytes(), &[b' '; 5 * SMALL_BUFFER_SIZE], b"\0"].concat();
+
+        Connection::new(MockSocket::with_reads(&[&read], Vec::new()).staying_open())
+    })
+}
+
+// The connection of a client that calls `method`, which gives a large reply, and the number of
+// bytes written to it. The client makes room for the start of the reply only.
+#[cfg(feature = "std")]
+pub(super) fn getting_a_large_reply(method: &str) -> (Connection<MockSocket>, Arc<AtomicUsize>) {
+    let call = format!("{{\"method\":\"org.example.{method}\",\"more\":true}}\0");
+    let socket = MockSocket::with_reads(&[call.as_bytes()], Vec::new())
+        .staying_open()
+        .stalling_after(100);
+    let num_written = socket.num_written();
+
+    (Connection::new(socket), num_written)
 }
 
 // The connection of a client that makes a `Files` call and never reads the reply.
@@ -1020,9 +1149,10 @@ pub(super) fn never_reading() -> Connection<MockSocket> {
     Connection::new(socket)
 }
 
-// Counts the calls that it handles, replies with three file descriptors, streams replies that never
-// come, a single one that raises the stop, or one after the other without end, and parks the
-// upgraded connections. It closes the file descriptors that come with the calls.
+// Counts the calls that it handles, replies with three file descriptors or a large text, streams
+// replies that never come, a single one that raises the stop or has that text, or one after the
+// other without end, and parks the upgraded connections. It closes the file descriptors that come
+// with the calls. It confirms the upgrade of `UpgradeWithSocket` along with its socket.
 #[derive(Debug)]
 pub(super) struct Stopping(pub(super) Rc<Calls>);
 
@@ -1034,14 +1164,23 @@ pub(super) enum StoppingMethod {
     #[cfg(feature = "std")]
     #[serde(rename = "org.example.Files")]
     Files,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.Large")]
+    Large,
     #[serde(rename = "org.example.Stream")]
     Stream,
     #[serde(rename = "org.example.StreamAndStop")]
     StreamAndStop,
     #[serde(rename = "org.example.StreamEndlessly")]
     StreamEndlessly,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.StreamLarge")]
+    StreamLarge,
     #[serde(rename = "org.example.Upgrade")]
     Upgrade,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.UpgradeWithSocket")]
+    UpgradeWithSocket,
 }
 
 impl Service<MockSocket> for Stopping {
@@ -1050,10 +1189,10 @@ impl Service<MockSocket> for Stopping {
 
     type MethodCall<'de> = StoppingMethod;
     type ReplyParams<'ser>
-        = ()
+        = String
     where
         Self: 'ser;
-    type ReplyStreamParams = ();
+    type ReplyStreamParams = String;
     type ReplyStreamError = Infallible;
     type ReplyStream = Replies;
     type ReplyError<'ser>
@@ -1067,7 +1206,7 @@ impl Service<MockSocket> for Stopping {
         method: &'ser Call<Self::MethodCall<'_>>,
         _peer_info: PeerInfo<'_, MockSocket>,
         #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-    ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, Parked> {
+    ) -> HandleResult<'ser, String, Self::ReplyStream, varlink_service::Error<'ser>, Parked> {
         let calls = &self.0;
         calls.handled.set(calls.handled.get() + 1);
         if calls.handled.get() == calls.stop_after {
@@ -1085,10 +1224,20 @@ impl Service<MockSocket> for Stopping {
 
                 return (MethodReply::Single(None), files);
             }
+            #[cfg(feature = "std")]
+            StoppingMethod::Large => MethodReply::Single(Some(large_text())),
             StoppingMethod::Stream => MethodReply::Multi(Replies::None),
             StoppingMethod::StreamAndStop => MethodReply::Multi(Replies::Stop(calls.clone())),
             StoppingMethod::StreamEndlessly => MethodReply::Multi(Replies::Endless(calls.clone())),
+            #[cfg(feature = "std")]
+            StoppingMethod::StreamLarge => MethodReply::Multi(Replies::Large),
             StoppingMethod::Upgrade => MethodReply::Upgrade(None, Parked(calls.clone())),
+            #[cfg(feature = "std")]
+            StoppingMethod::UpgradeWithSocket => {
+                let reply = MethodReply::Upgrade(None, Parked(calls.clone()));
+
+                return (reply, Vec::from([calls.socket.clone().into()]));
+            }
         };
 
         #[cfg(feature = "std")]
@@ -1107,27 +1256,48 @@ pub(super) enum Replies {
     Stop(Rc<Calls>),
     // One whenever the stream is polled, which the calls count.
     Endless(Rc<Calls>),
+    // A single one with a large text, and then none, ever.
+    #[cfg(feature = "std")]
+    Large,
 }
 
 impl futures_util::Stream for Replies {
-    type Item = ReplyStreamItem<(), Infallible>;
+    type Item = ReplyStreamItem<String, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &*self {
+        let text = match &*self {
             Self::None => return Poll::Pending,
             Self::Stop(calls) => {
                 calls.stop.raise();
                 *self = Self::None;
+
+                None
             }
-            Self::Endless(calls) => calls.streamed.set(calls.streamed.get() + 1),
-        }
-        let reply = Ok(Reply::new(None).set_continues(Some(true)));
+            Self::Endless(calls) => {
+                calls.streamed.set(calls.streamed.get() + 1);
+
+                None
+            }
+            #[cfg(feature = "std")]
+            Self::Large => {
+                *self = Self::None;
+
+                Some(large_text())
+            }
+        };
+        let reply = Ok(Reply::new(text).set_continues(Some(true)));
 
         #[cfg(feature = "std")]
         return Poll::Ready(Some((reply, Vec::new())));
         #[cfg(not(feature = "std"))]
         return Poll::Ready(Some(reply));
     }
+}
+
+// A text that a small buffer has no room for.
+#[cfg(feature = "std")]
+fn large_text() -> String {
+    "a".repeat(SMALL_BUFFER_SIZE)
 }
 
 // Takes over an upgraded connection, counting it among those of the calls, and keeps it until
@@ -1260,6 +1430,17 @@ impl Service<MockSocket> for Echo {
 #[derive(Debug)]
 pub(super) struct Sockets(pub(super) Option<VecDeque<MockSocket>>);
 
+#[cfg(feature = "std")]
+impl Sockets {
+    // The socket of a client that calls `UpgradeWithSocket` and stays connected.
+    pub(super) fn of_an_upgrade_with_a_socket() -> Self {
+        let read: &[u8] = b"{\"method\":\"org.example.UpgradeWithSocket\",\"upgrade\":true}\0";
+        let socket = MockSocket::with_reads(&[read], Vec::new()).staying_open();
+
+        Self(Some([socket].into()))
+    }
+}
+
 impl listener::Listener for Sockets {
     type Socket = MockSocket;
 
@@ -1311,5 +1492,45 @@ impl listener::Listener for Users {
         }
 
         Ok(conn)
+    }
+}
+
+// Fails with each of its errors first. After that, it hands out its sockets.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub(super) struct FailingAtFirst {
+    errors: VecDeque<ErrorKind>,
+    sockets: Sockets,
+}
+
+#[cfg(feature = "std")]
+impl FailingAtFirst {
+    // A thousand clients leave before they're accepted. The one that comes after them makes a
+    // `Count` call.
+    pub(super) fn to_accept_a_thousand_clients() -> Self {
+        let kinds = [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+        ];
+        let read: &[u8] = b"{\"method\":\"org.example.Count\"}\0";
+        let socket = MockSocket::with_reads(&[read], Vec::new());
+
+        Self {
+            errors: kinds.into_iter().cycle().take(1000).collect(),
+            sockets: Sockets(Some([socket].into())),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl listener::Listener for FailingAtFirst {
+    type Socket = MockSocket;
+
+    async fn accept(&mut self) -> crate::Result<Option<Connection<MockSocket>>> {
+        match self.errors.pop_front() {
+            Some(kind) => Err(std::io::Error::from(kind).into()),
+            None => self.sockets.accept().await,
+        }
     }
 }

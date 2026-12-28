@@ -1,6 +1,10 @@
 #![cfg(test)]
 
-use core::fmt::Debug;
+use core::{
+    fmt::Debug,
+    pin::pin,
+    task::{Context, Waker},
+};
 
 use crate::{
     ReplyError,
@@ -544,6 +548,28 @@ async fn messages_split_across_reads() {
         let call = result;
         assert_eq!(call.method, TestMethod::Test { value });
     }
+}
+
+#[test]
+fn message_in_small_pieces_lets_others_run_in_between() {
+    // The peer always has the next byte of its call ready for us.
+    let call = call(1);
+    let reads: Vec<_> = call.chunks(1).collect();
+    let socket = MockSocket::with_reads(
+        &reads,
+        #[cfg(feature = "std")]
+        vec![],
+    );
+    let (read, _write) = socket.split();
+    let mut conn = ReadConnection::new(read, 0);
+
+    let mut receive = pin!(conn.receive_call::<TestMethod>());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut num_polls = 1;
+    while receive.as_mut().poll(&mut cx).is_pending() {
+        num_polls += 1;
+    }
+    assert_eq!(num_polls, reads.len());
 }
 
 #[tokio::test]
