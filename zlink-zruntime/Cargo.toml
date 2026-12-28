@@ -1,6 +1,6 @@
 [package]
 name = "zlink-zruntime"
-version = "0.11.0"
+version = "0.11.1"
 description = "zlink library for the zruntime runtime"
 edition.workspace = true
 rust-version.workspace = true
@@ -21,7 +21,7 @@ defmt = ["zlink-core/defmt"]
 
 [dependencies]
 futures-util = { version = "0.3.31", default-features = false, features = ["io"] }
-zlink-core = { path = "../zlink-core", version = "=0.11.0", default-features = false, features = ["std"] }
+zlink-core = { path = "../zlink-core", version = "=0.11.1", default-features = false, features = ["std"] }
 zruntime = { version = "0.3.0", default-features = false, features = [
     "runtime",
     "helper",
