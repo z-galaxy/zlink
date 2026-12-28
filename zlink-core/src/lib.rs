@@ -101,6 +101,7 @@ pub use zlink_macros::ReplyError;
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub mod unix_utils;
+mod yield_now;
 
 #[doc(hidden)]
 pub mod test_utils;

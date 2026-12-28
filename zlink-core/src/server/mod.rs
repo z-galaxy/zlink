@@ -36,6 +36,7 @@ use crate::{
     call::Incoming,
     connection::{FdLimit, FdUsage, Socket},
     varlink_service,
+    yield_now::yield_now,
 };
 
 /// A server.
@@ -622,21 +623,6 @@ where
     let conn = listener.accept().await;
 
     (listener, conn)
-}
-
-/// Let the other futures of the task, and the runtime, run before going on.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-
-        Poll::Pending
-    })
-    .await
 }
 
 /// Read the next method call on `conn` into its buffer, and give `conn` back along with whether

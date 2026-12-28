@@ -8,7 +8,7 @@ use core::{ffi::CStr, fmt::Debug, str::from_utf8};
 use crate::call::Incoming;
 #[cfg(all(feature = "std", target_os = "linux"))]
 use crate::connection::PassedCredentials;
-use crate::{Result, varlink_service};
+use crate::{Result, varlink_service, yield_now::yield_now};
 
 #[cfg(feature = "server")]
 use super::FdUsage;
@@ -608,6 +608,13 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                 self.msgs_end = read_start + i + 1;
 
                 return Ok(());
+            }
+
+            // A peer that writes its message in small pieces can always have the next one ready.
+            // Let others run between these reads. Only a few reads fill the buffer, because it
+            // grows after each of them.
+            if self.read_pos < self.buffer.len() {
+                yield_now().await;
             }
         }
     }

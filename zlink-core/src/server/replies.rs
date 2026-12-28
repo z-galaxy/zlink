@@ -232,8 +232,11 @@ mod tests {
         conn.read_mut().set_receive_fds(true);
         let mut replies = Replies::new(stream::pending::<ReplyStreamItem<(), ()>>(), true);
 
-        let next = pin!(replies.next_for(&mut conn));
-        let next = next.poll(&mut Context::from_waker(Waker::noop()));
+        let mut next = pin!(replies.next_for(&mut conn));
+        let mut cx = Context::from_waker(Waker::noop());
+        // The connection lets others run between the two reads.
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        let next = next.poll(&mut cx);
         assert!(
             matches!(next, Poll::Ready(Some(Err(Unfinished)))),
             "{next:?}"
