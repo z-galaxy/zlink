@@ -112,7 +112,7 @@ pub fn file() -> OwnedFd {
 #[cfg(target_os = "linux")]
 fn can_refuse_fds() -> bool {
     let (socket, _) = UnixStream::pair().unwrap();
-    match zocket::set_pass_rights(&socket, true) {
+    match zocket::Socket::new(&socket).set_pass_fds(true) {
         Ok(()) => true,
         Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => false,
         Err(e) => panic!("failed to set `SO_PASSRIGHTS`: {e}"),
