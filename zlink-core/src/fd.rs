@@ -69,7 +69,7 @@ impl Fd<'_> {
     /// Whether this is the file descriptor of a socket.
     #[cfg(target_os = "macos")]
     pub(crate) fn is_socket(&self) -> bool {
-        zocket::socket_type(self).is_ok()
+        zocket::Socket::new(self).socket_type().is_ok()
     }
 }
 
