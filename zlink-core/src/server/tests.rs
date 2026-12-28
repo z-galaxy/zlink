@@ -578,6 +578,30 @@ fn listener_with_a_backlog_lets_the_task_run_its_other_futures() {
     );
 }
 
+#[test]
+fn endless_streams_let_the_task_run_its_other_futures() {
+    // The server always has a reply to send to each of two clients. Their sockets take all of them
+    // at once. The server yields now and then, even if the runtime doesn't make it.
+    let stream: &[u8] = b"{\"method\":\"org.example.StreamEndlessly\",\"more\":true}\0";
+    let connections = [stream; 2].map(|stream| {
+        Connection::new(MockSocket::with_reads(
+            &[stream],
+            #[cfg(feature = "std")]
+            Vec::new(),
+        ))
+    });
+    let calls = Rc::new(Calls::stopping_after(0));
+    let server = Server::new(Sockets(None), Stopping(calls.clone())).with_connections(connections);
+
+    let mut run = pin!(server.run_until(calls.have_streamed(2000)));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut num_polls = 1;
+    while run.as_mut().poll(&mut cx).is_pending() {
+        num_polls += 1;
+    }
+    assert!(num_polls >= 10, "2000 replies in {num_polls} polls");
+}
+
 #[cfg(feature = "std")]
 #[tokio::test]
 async fn full_server_with_replies_to_send_closes_further_connections() {
@@ -586,20 +610,13 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
     let [streaming, further] =
         [&[stream][..], &[]].map(|reads| MockSocket::with_reads(reads, Vec::new()).staying_open());
     let calls = Rc::new(Calls::stopping_after(0));
-    let stop = poll_fn(|_| {
-        if calls.streamed.get() < 100 {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
-    });
     let mut listener = Sockets(Some([further].into()));
     let given_back = Server::serve(
         &mut listener,
         &mut Stopping(calls.clone()),
         vec![Connection::new(streaming)],
         FdLimit::with_max_fds(0),
-        stop,
+        calls.have_streamed(100),
     )
     .await
     .unwrap();
@@ -946,6 +963,18 @@ impl Calls {
             stop_after,
             stop: Flag::default(),
         }
+    }
+
+    // Wait until the endless streams gave `num_replies` replies. Only another poll notices that.
+    async fn have_streamed(&self, num_replies: usize) {
+        poll_fn(|_| {
+            if self.streamed.get() < num_replies {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await
     }
 }
 

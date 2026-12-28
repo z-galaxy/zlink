@@ -284,8 +284,14 @@ where
         let mut next_reply_stream = 0;
         // How many more reads can complete before what comes after them gets its turn.
         let mut reads_left = MAX_READS_IN_A_ROW;
+        let mut num_turns = 0;
 
         while !stopped {
+            if num_turns == MAX_TURNS_IN_A_ROW {
+                num_turns = 0;
+                yield_now().await;
+            }
+            num_turns += 1;
             // Take back the connections that the futures in the background are done with.
             background.retain_mut(|writing| {
                 let Some(done) = writing.as_mut().take_output() else {
@@ -581,6 +587,12 @@ where
 /// yields. With a number that divides 128, such as 32, the turn could always come just when the
 /// task has no operations left.
 const MAX_READS_IN_A_ROW: usize = 31;
+
+/// How many turns a server takes in a row before it lets the other tasks of its runtime run.
+///
+/// A few busy clients are enough for the server to always have another turn to take. Tokio and
+/// zruntime make a task yield once it did 128 I/O operations, but not all runtimes do.
+const MAX_TURNS_IN_A_ROW: usize = 128;
 
 /// Accept the next connection from `listener`, which comes back along with it.
 ///
