@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
 };
 use std::{
-    io::{self, IoSlice},
+    io,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
     path::Path,
 };
@@ -47,20 +47,20 @@ use crate::log::debug2format;
 /// instead, and the next read takes its bytes, without the file descriptors.
 #[doc(hidden)]
 pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
-    let received = zocket::recvmsg(&fd, up_to_queued(fd.as_fd(), buf))?;
-    let mut fds = received.fds;
-    if received.control_truncated {
+    let message = zocket::Socket::new(&fd).recv(up_to_queued(fd.as_fd(), buf))?;
+    let result = ReadResult::new(message.bytes().len());
+    #[cfg(target_os = "linux")]
+    let result = result.set_credentials(message.credentials().map(passed_credentials));
+    if message.is_control_truncated() {
         warn!(
             "The kernel dropped some of the file descriptors of a message, which is received \
              without any"
         );
-        fds.clear();
-    }
-    let result = ReadResult::new(received.len).set_fds(fds);
-    #[cfg(target_os = "linux")]
-    let result = result.set_credentials(received.credentials.map(passed_credentials));
 
-    Ok(result)
+        return Ok(result);
+    }
+
+    Ok(result.set_fds(message.into_fds()))
 }
 
 /// Receive a message from a Unix socket, without the file descriptors that come along.
@@ -71,13 +71,13 @@ pub fn recvmsg(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
 /// `recvmsg`, this doesn't warn of the file descriptors that it closes, as any peer can send some.
 #[doc(hidden)]
 pub fn recvmsg_without_fds(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResult> {
-    let received = zocket::recvmsg_without_fds(&fd, up_to_queued(fd.as_fd(), buf))?;
-    if received.control_truncated {
+    let message = zocket::Socket::new(&fd).recv_without_fds(up_to_queued(fd.as_fd(), buf))?;
+    if message.is_control_truncated() {
         trace!("Closed the file descriptors of a read that expected none");
     }
-    let result = ReadResult::new(received.len);
+    let result = ReadResult::new(message.bytes().len());
     #[cfg(target_os = "linux")]
-    let result = result.set_credentials(received.credentials.map(passed_credentials));
+    let result = result.set_credentials(message.credentials().map(passed_credentials));
 
     Ok(result)
 }
@@ -91,7 +91,7 @@ pub fn recvmsg_without_fds(fd: impl AsFd, buf: &mut [u8]) -> io::Result<ReadResu
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn set_pass_fds(fd: impl AsFd, pass: bool) -> io::Result<()> {
-    match zocket::set_pass_rights(fd, pass) {
+    match zocket::Socket::new(fd).set_pass_fds(pass) {
         Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
         result => result,
     }
@@ -103,7 +103,7 @@ pub fn set_pass_fds(fd: impl AsFd, pass: bool) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn enable_passcred(fd: impl AsFd) -> io::Result<()> {
-    zocket::set_pass_credentials(fd, true)
+    zocket::Socket::new(fd).set_pass_credentials(true)
 }
 
 /// Create the connection for a socket that a listener accepted.
@@ -438,27 +438,25 @@ pub fn sendmsg(
     fds: &[BorrowedFd<'_>],
     #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
 ) -> io::Result<usize> {
-    let buffers = [IoSlice::new(buf)];
+    let message = zocket::Message::new(buf).with_fds(fds);
     #[cfg(target_os = "linux")]
-    if let Some(creds) = creds {
-        let credentials = zocket::Credentials {
+    let message = match creds {
+        Some(creds) => message.with_credentials(zocket::Credentials {
             pid: creds.process_id(),
             uid: creds.unix_user_id(),
             gid: creds.unix_primary_group_id(),
-        };
+        }),
+        None => message,
+    };
 
-        return zocket::sendmsg_with_credentials(fd, &buffers, fds, &credentials);
-    }
-
-    zocket::sendmsg(fd, &buffers, fds)
+    zocket::Socket::new(fd).send(&message)
 }
 
 /// Get the peer credentials from a Unix socket.
 ///
-/// This is a low-level helper that fetches the credentials that [`zocket::peer_credentials`]
-/// tells.
+/// This converts the result of [`zocket::Socket::peer_credentials`] to zlink's [`Credentials`].
 pub(crate) fn get_peer_credentials(fd: impl AsFd) -> io::Result<Credentials> {
-    let peer = zocket::peer_credentials(fd)?;
+    let peer = zocket::Socket::new(fd).peer_credentials()?;
     let basic = PassedCredentials::new(peer.uid, peer.gid, peer.pid);
 
     #[cfg(target_os = "linux")]
@@ -489,8 +487,10 @@ pub(crate) fn max_open_fds() -> usize {
 /// Whether `fd` is a Unix domain stream socket.
 #[cfg(all(feature = "handover", target_os = "linux"))]
 pub(crate) fn is_unix_stream(fd: impl AsFd) -> bool {
-    zocket::socket_type(&fd).is_ok_and(|kind| kind == zocket::SocketType::STREAM)
-        && zocket::socket_domain(&fd).is_ok_and(|domain| domain == zocket::Domain::UNIX)
+    let socket = zocket::Socket::new(fd);
+
+    socket.socket_type().ok() == Some(zocket::SocketType::STREAM)
+        && socket.domain().ok() == Some(zocket::Domain::UNIX)
 }
 
 /// The part of `buf` that a read of a Unix socket should fill. It's as long as what the socket
