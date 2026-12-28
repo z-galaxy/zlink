@@ -1,7 +1,12 @@
 //! Test the `#[interface]` attribute macro and the `Service` derive with the FTL (faster-than-light
 //! drive) example.
 
-#![cfg(all(feature = "service", feature = "introspection", feature = "idl-parse"))]
+#![cfg(all(
+    feature = "service",
+    feature = "proxy",
+    feature = "introspection",
+    feature = "idl-parse"
+))]
 
 use std::{pin::pin, time::Duration};
 

@@ -100,7 +100,7 @@ libc = "0.2.191"
 
 [[example]]
 name = "varlink-inspect"
-required-features = ["introspection", "idl-parse", "zruntime"]
+required-features = ["proxy", "introspection", "idl-parse", "zruntime"]
 
 [[example]]
 name = "resolved"
