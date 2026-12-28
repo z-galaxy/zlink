@@ -3,6 +3,7 @@
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
+use super::SMALL_BUFFER_SIZE;
 use crate::unix_utils::max_open_fds;
 
 /// The limits on what the connections of a server take up.
@@ -14,6 +15,8 @@ use crate::unix_utils::max_open_fds;
 pub(crate) struct Limits {
     /// The limit on the file descriptors of the process.
     fds: Limit,
+    /// The limit on the memory that messages take up, in bytes.
+    memory: Limit,
 }
 
 impl Limits {
@@ -31,6 +34,7 @@ impl Limits {
     pub(crate) fn new_usage(&mut self, user: Option<u32>) -> Usage {
         Usage {
             fds: self.fds.new_count(user),
+            memory: self.memory.new_count(user),
         }
     }
 
@@ -41,6 +45,16 @@ impl Limits {
 
         Self {
             fds: Limit::new("file descriptors (see `RLIMIT_NOFILE`)", fds),
+            memory: Limit::new("bytes of memory", MAX_MEMORY),
+        }
+    }
+
+    /// The limits of a server whose clients can take up `max_memory` bytes with their messages.
+    #[cfg(test)]
+    pub(crate) fn with_max_memory(max_memory: usize) -> Self {
+        Self {
+            memory: Limit::new("bytes of memory", max_memory),
+            ..Self::new()
         }
     }
 
@@ -48,6 +62,12 @@ impl Limits {
     #[cfg(test)]
     pub(crate) fn room(&self) -> usize {
         self.fds.total.room()
+    }
+
+    /// How many more bytes of memory the messages of all clients together can take up.
+    #[cfg(test)]
+    pub(crate) fn room_for_messages(&self) -> usize {
+        self.memory.total.room()
     }
 }
 
@@ -65,6 +85,11 @@ pub(crate) struct Usage {
     /// it also counts the sockets that it sent, because it keeps them open until the connection
     /// ends.
     pub(super) fds: Count,
+    /// The size of the buffer, if it's larger than [`SMALL_BUFFER_SIZE`].
+    ///
+    /// The read half counts its buffer all the time. The write half counts its buffer from when a
+    /// flush starts to write the messages in it until they're written.
+    memory: Count,
 }
 
 impl Usage {
@@ -74,11 +99,29 @@ impl Usage {
         self.fds.add(Self::FDS_PER_CONNECTION)
     }
 
+    /// Make sure that a buffer of `size` bytes counts, unless there's no room for it. The output
+    /// tells whether there is.
+    pub(super) fn add_buffer(&mut self, size: usize) -> bool {
+        self.memory.raise_to(Self::memory_of_buffer(size))
+    }
+
+    /// Set the size of the buffer that counts, even if that goes over the limit.
+    pub(super) fn set_buffer(&mut self, size: usize) {
+        self.memory.set(Self::memory_of_buffer(size));
+    }
+
     /// The counters for the other half of the connection. They start at zero.
     pub(super) fn of_other_half(&self) -> Self {
         Self {
             fds: self.fds.of_other_half(),
+            memory: self.memory.of_other_half(),
         }
+    }
+
+    /// How many bytes a buffer of `size` bytes counts as.
+    fn memory_of_buffer(size: usize) -> usize {
+        // There's always room for small messages.
+        if size <= SMALL_BUFFER_SIZE { 0 } else { size }
     }
 
     /// The number of file descriptors that a connection itself takes up: its socket, and the pidfd
@@ -86,7 +129,7 @@ impl Usage {
     pub(super) const FDS_PER_CONNECTION: usize = 2;
 }
 
-/// The number of file descriptors that one half of a connection takes up.
+/// The number of file descriptors, or of bytes of memory, that one half of a connection takes up.
 #[derive(Debug)]
 pub(super) struct Count {
     amount: usize,
@@ -96,6 +139,14 @@ pub(super) struct Count {
 }
 
 impl Count {
+    /// Make sure that at least this amount counts, unless there's no room for it. The output tells
+    /// whether there is.
+    ///
+    /// What counts already keeps its room, even if the share of the user has shrunk since.
+    pub(super) fn raise_to(&mut self, amount: usize) -> bool {
+        self.add(amount.saturating_sub(self.amount))
+    }
+
     /// Count more, unless there's no room for all of it. The output tells whether it counts now.
     pub(super) fn add(&mut self, amount: usize) -> bool {
         // A server is a single task, so nothing else takes up the room before `set` does.
@@ -165,7 +216,8 @@ impl Drop for Count {
     }
 }
 
-/// The limit on the file descriptors that all connections of a server take up.
+/// The limit on the file descriptors, or on the bytes of memory, that all connections of a server
+/// take up.
 #[derive(Debug)]
 struct Limit {
     total: Arc<Total>,
@@ -201,10 +253,10 @@ impl Limit {
     }
 }
 
-/// The number of file descriptors that all connections of a server take up.
+/// The number of file descriptors, or of bytes of memory, that all connections of a server take up.
 #[derive(Debug)]
 struct Total {
-    /// What the limit is on, for the log.
+    /// Which of the two this is, for the log.
     name: &'static str,
     limit: usize,
     amount: AtomicUsize,
@@ -218,6 +270,9 @@ impl Total {
         self.limit.saturating_sub(self.amount.load(Relaxed))
     }
 }
+
+/// How many bytes of memory the messages of all clients of a server can take up.
+const MAX_MEMORY: usize = 512 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

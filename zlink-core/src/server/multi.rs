@@ -134,7 +134,7 @@ where
     /// listener stops accepting connections, the server returns once it's done with all of them.
     /// [`MultiServer::run_until`] stops it gracefully instead.
     ///
-    /// The server limits the number of file descriptors that its clients take up (see
+    /// The server limits the file descriptors and the memory that its clients take up (see
     /// [`Server::run`]). It makes no service for a connection that it has no room for. The
     /// connection of a client that leaves during a method call counts until the method returns.
     ///
@@ -803,7 +803,11 @@ mod tests {
     };
     #[cfg(feature = "std")]
     use crate::{
-        server::tests::{FailingAtFirst, Users, never_reading, sending_fds},
+        connection::SMALL_BUFFER_SIZE,
+        server::tests::{
+            FailingAtFirst, Users, getting_a_large_reply, making_large_calls, never_reading,
+            sending_fds,
+        },
         test_utils::fds::file,
     };
 
@@ -1142,6 +1146,41 @@ mod tests {
         let limits = Limits::with_max_fds(16);
         server.serve(limits, core::future::pending()).await.unwrap();
         assert_eq!(calls.counted.get(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn large_calls_make_room_for_those_of_the_next_client() {
+        let calls = Rc::new(Calls::stopping_after(3));
+        let connections = making_large_calls().map(|conn| (conn, Stopping(calls.clone())));
+        let server = MultiServer::new(Sockets(None), |_: &mut Connection<MockSocket>| {
+            Stopping(calls.clone())
+        })
+        .with_connections(connections);
+        // This has room for a single call.
+        let limits = Limits::with_max_memory(8 * SMALL_BUFFER_SIZE);
+        let mut run = pin!(server.serve(limits, calls.stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let stopped = (0..100).any(|_| run.as_mut().poll(&mut cx).is_ready());
+        assert!(stopped, "the server handled {} calls", calls.handled.get());
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn replies_without_room_are_not_sent_even_in_part() {
+        for method in ["Large", "StreamLarge"] {
+            let calls = Rc::new(Calls::stopping_after(0));
+            let (conn, num_written) = getting_a_large_reply(method);
+            let server = MultiServer::new(
+                Sockets(Some(VecDeque::new())),
+                |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+            )
+            .with_connections([(conn, Stopping(calls.clone()))]);
+            // This has no room for the reply.
+            let limits = Limits::with_max_memory(SMALL_BUFFER_SIZE);
+            server.serve(limits, core::future::pending()).await.unwrap();
+            assert_eq!(num_written.load(Ordering::Relaxed), 0, "{method}");
+        }
     }
 
     #[cfg(feature = "std")]

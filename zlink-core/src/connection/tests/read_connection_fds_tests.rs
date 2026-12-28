@@ -177,6 +177,29 @@ async fn receive_partially_read_call_with_fds() {
     }
 }
 
+/// File descriptors stay with their call if the server frees the memory of a large call that came
+/// before it. Only Linux returns them in a read that starts with other calls.
+#[cfg(all(feature = "server", any(target_os = "linux", target_os = "android")))]
+#[tokio::test]
+async fn fds_stay_with_their_call_as_the_buffer_shrinks() {
+    use crate::connection::SMALL_BUFFER_SIZE;
+
+    let mut large = call(1);
+    large.splice(..0, vec![b' '; 2 * SMALL_BUFFER_SIZE]);
+    let calls = [large, call(2), call(3)].concat();
+    let (first, rest) = calls.split_at(calls.len() - 10);
+    let fds = vec![vec![fd(), fd()]];
+    let (read, _write) = MockSocket::with_reads(&[first, rest], fds).split();
+    let mut conn = receiving(read);
+
+    for (value, num_fds) in [(1, 0), (2, 0), (3, 2)] {
+        let (call, fds) = conn.receive_call::<TestMethod>().await.unwrap();
+        assert_eq!(call.method(), &TestMethod::Test { value });
+        assert_eq!(fds.len(), num_fds, "file descriptors of call {value}");
+        conn.shrink_buffer();
+    }
+}
+
 /// File descriptors that come in the middle of a call, or with its end, are closed, and the
 /// connection receives nothing after them.
 #[tokio::test]

@@ -130,7 +130,7 @@ fn sockets_are_sent_only_if_there_is_room_to_hold_them() {
     let mut num_sent = 0;
     for _ in 0..5 {
         enqueue_reply(&mut conn, (0..3).map(|_| fd().into()).collect());
-        if conn.flush().now_or_never().unwrap().is_err() {
+        if conn.flush_to_client().now_or_never().unwrap().is_err() {
             break;
         }
         num_sent += 1;

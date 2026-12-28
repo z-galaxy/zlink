@@ -20,7 +20,7 @@ use crate::{
 };
 #[cfg(feature = "std")]
 use crate::{
-    connection::Uid,
+    connection::{SMALL_BUFFER_SIZE, Uid},
     test_utils::fds::{fd, file},
 };
 
@@ -725,6 +725,44 @@ async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
 }
 
 #[cfg(feature = "std")]
+#[test]
+fn large_calls_make_room_for_those_of_the_next_client() {
+    let calls = Rc::new(Calls::stopping_after(3));
+    let mut listener = Sockets(None);
+    let mut service = Stopping(calls.clone());
+    let mut run = pin!(Server::serve(
+        &mut listener,
+        &mut service,
+        making_large_calls().into(),
+        // This has room for a single call.
+        Limits::with_max_memory(8 * SMALL_BUFFER_SIZE),
+        calls.stop.raised(),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let stopped = (0..100).any(|_| run.as_mut().poll(&mut cx).is_ready());
+    assert!(stopped, "the server handled {} calls", calls.handled.get());
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn replies_without_room_are_not_sent_even_in_part() {
+    for method in ["Large", "StreamLarge"] {
+        let (conn, num_written) = getting_a_large_reply(method);
+        Server::serve(
+            &mut Sockets(Some(VecDeque::new())),
+            &mut Stopping(Rc::new(Calls::stopping_after(0))),
+            Vec::from([conn]),
+            // This has no room for the reply.
+            Limits::with_max_memory(SMALL_BUFFER_SIZE),
+            core::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(num_written.load(Ordering::Relaxed), 0, "{method}");
+    }
+}
+
+#[cfg(feature = "std")]
 #[tokio::test]
 async fn fds_that_clients_dont_read_take_the_room_of_connections() {
     let calls = Rc::new(Calls::stopping_after(3));
@@ -1075,6 +1113,31 @@ pub(super) fn sending_fds() -> Connection<MockSocket> {
     Connection::new(MockSocket::with_reads(reads, vec![fds]))
 }
 
+// The connections of three clients that make a call each, which takes a buffer of eight times the
+// size of a small one. The first client waits for a stream of replies that never come.
+#[cfg(feature = "std")]
+pub(super) fn making_large_calls() -> [Connection<MockSocket>; 3] {
+    ["Stream", "Count", "Count"].map(|method| {
+        let call = format!(r#"{{"method":"org.example.{method}","more":true}}"#);
+        let read = [call.as_bytes(), &[b' '; 5 * SMALL_BUFFER_SIZE], b"\0"].concat();
+
+        Connection::new(MockSocket::with_reads(&[&read], Vec::new()).staying_open())
+    })
+}
+
+// The connection of a client that calls `method`, which gives a large reply, and the number of
+// bytes written to it. The client makes room for the start of the reply only.
+#[cfg(feature = "std")]
+pub(super) fn getting_a_large_reply(method: &str) -> (Connection<MockSocket>, Arc<AtomicUsize>) {
+    let call = format!("{{\"method\":\"org.example.{method}\",\"more\":true}}\0");
+    let socket = MockSocket::with_reads(&[call.as_bytes()], Vec::new())
+        .staying_open()
+        .stalling_after(100);
+    let num_written = socket.num_written();
+
+    (Connection::new(socket), num_written)
+}
+
 // The connection of a client that makes a `Files` call and never reads the reply.
 #[cfg(feature = "std")]
 pub(super) fn never_reading() -> Connection<MockSocket> {
@@ -1086,10 +1149,10 @@ pub(super) fn never_reading() -> Connection<MockSocket> {
     Connection::new(socket)
 }
 
-// Counts the calls that it handles, replies with three file descriptors, streams replies that never
-// come, a single one that raises the stop, or one after the other without end, and parks the
-// upgraded connections. It closes the file descriptors that come with the calls. It confirms the
-// upgrade of `UpgradeWithSocket` along with its socket.
+// Counts the calls that it handles, replies with three file descriptors or a large text, streams
+// replies that never come, a single one that raises the stop or has that text, or one after the
+// other without end, and parks the upgraded connections. It closes the file descriptors that come
+// with the calls. It confirms the upgrade of `UpgradeWithSocket` along with its socket.
 #[derive(Debug)]
 pub(super) struct Stopping(pub(super) Rc<Calls>);
 
@@ -1101,12 +1164,18 @@ pub(super) enum StoppingMethod {
     #[cfg(feature = "std")]
     #[serde(rename = "org.example.Files")]
     Files,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.Large")]
+    Large,
     #[serde(rename = "org.example.Stream")]
     Stream,
     #[serde(rename = "org.example.StreamAndStop")]
     StreamAndStop,
     #[serde(rename = "org.example.StreamEndlessly")]
     StreamEndlessly,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.StreamLarge")]
+    StreamLarge,
     #[serde(rename = "org.example.Upgrade")]
     Upgrade,
     #[cfg(feature = "std")]
@@ -1120,10 +1189,10 @@ impl Service<MockSocket> for Stopping {
 
     type MethodCall<'de> = StoppingMethod;
     type ReplyParams<'ser>
-        = ()
+        = String
     where
         Self: 'ser;
-    type ReplyStreamParams = ();
+    type ReplyStreamParams = String;
     type ReplyStreamError = Infallible;
     type ReplyStream = Replies;
     type ReplyError<'ser>
@@ -1137,7 +1206,7 @@ impl Service<MockSocket> for Stopping {
         method: &'ser Call<Self::MethodCall<'_>>,
         _peer_info: PeerInfo<'_, MockSocket>,
         #[cfg(feature = "std")] _fds: Vec<std::os::fd::OwnedFd>,
-    ) -> HandleResult<'ser, (), Self::ReplyStream, varlink_service::Error<'ser>, Parked> {
+    ) -> HandleResult<'ser, String, Self::ReplyStream, varlink_service::Error<'ser>, Parked> {
         let calls = &self.0;
         calls.handled.set(calls.handled.get() + 1);
         if calls.handled.get() == calls.stop_after {
@@ -1155,9 +1224,13 @@ impl Service<MockSocket> for Stopping {
 
                 return (MethodReply::Single(None), files);
             }
+            #[cfg(feature = "std")]
+            StoppingMethod::Large => MethodReply::Single(Some(large_text())),
             StoppingMethod::Stream => MethodReply::Multi(Replies::None),
             StoppingMethod::StreamAndStop => MethodReply::Multi(Replies::Stop(calls.clone())),
             StoppingMethod::StreamEndlessly => MethodReply::Multi(Replies::Endless(calls.clone())),
+            #[cfg(feature = "std")]
+            StoppingMethod::StreamLarge => MethodReply::Multi(Replies::Large),
             StoppingMethod::Upgrade => MethodReply::Upgrade(None, Parked(calls.clone())),
             #[cfg(feature = "std")]
             StoppingMethod::UpgradeWithSocket => {
@@ -1183,27 +1256,48 @@ pub(super) enum Replies {
     Stop(Rc<Calls>),
     // One whenever the stream is polled, which the calls count.
     Endless(Rc<Calls>),
+    // A single one with a large text, and then none, ever.
+    #[cfg(feature = "std")]
+    Large,
 }
 
 impl futures_util::Stream for Replies {
-    type Item = ReplyStreamItem<(), Infallible>;
+    type Item = ReplyStreamItem<String, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &*self {
+        let text = match &*self {
             Self::None => return Poll::Pending,
             Self::Stop(calls) => {
                 calls.stop.raise();
                 *self = Self::None;
+
+                None
             }
-            Self::Endless(calls) => calls.streamed.set(calls.streamed.get() + 1),
-        }
-        let reply = Ok(Reply::new(None).set_continues(Some(true)));
+            Self::Endless(calls) => {
+                calls.streamed.set(calls.streamed.get() + 1);
+
+                None
+            }
+            #[cfg(feature = "std")]
+            Self::Large => {
+                *self = Self::None;
+
+                Some(large_text())
+            }
+        };
+        let reply = Ok(Reply::new(text).set_continues(Some(true)));
 
         #[cfg(feature = "std")]
         return Poll::Ready(Some((reply, Vec::new())));
         #[cfg(not(feature = "std"))]
         return Poll::Ready(Some(reply));
     }
+}
+
+// A text that a small buffer has no room for.
+#[cfg(feature = "std")]
+fn large_text() -> String {
+    "a".repeat(SMALL_BUFFER_SIZE)
 }
 
 // Takes over an upgraded connection, counting it among those of the calls, and keeps it until

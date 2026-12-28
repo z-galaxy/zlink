@@ -1,5 +1,5 @@
 //! The counterpart of `limits.rs` for builds without `std`. Connections have no file descriptors
-//! there, so nothing counts them.
+//! there, and nothing limits their memory.
 
 /// No limits.
 #[derive(Debug)]
@@ -23,4 +23,10 @@ impl Usage {
     pub(crate) fn add_connection(&mut self) -> bool {
         true
     }
+
+    pub(super) fn add_buffer(&mut self, _size: usize) -> bool {
+        true
+    }
+
+    pub(super) fn set_buffer(&mut self, _size: usize) {}
 }

@@ -1051,5 +1051,9 @@ const MAX_BUFFER_SIZE: usize = 100 * 1024 * 1024; // Don't allow buffers over 10
 /// The size of the largest method call that a server receives. `sd-varlink` has the same limit.
 #[cfg(feature = "server")]
 const MAX_CALL_SIZE: usize = 16 * 1024 * 1024;
+/// The size of the largest buffer that a connection of a server keeps between two messages. Buffers
+/// of up to this size don't count towards the limit on memory.
+#[cfg(feature = "server")]
+pub(crate) const SMALL_BUFFER_SIZE: usize = 64 * 1024;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);

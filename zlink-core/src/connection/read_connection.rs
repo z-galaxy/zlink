@@ -18,7 +18,7 @@ use super::{
     write_connection::QueuedCalls,
 };
 #[cfg(feature = "server")]
-use super::{MAX_CALL_SIZE, Usage};
+use super::{MAX_CALL_SIZE, SMALL_BUFFER_SIZE, Usage};
 #[cfg(feature = "std")]
 use alloc::collections::VecDeque;
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
@@ -62,7 +62,7 @@ pub struct ReadConnection<Read: ReadHalf> {
     read_pos: usize,
     msg_pos: usize,
     msgs_end: usize,
-    buffer: Vec<u8>,
+    pub(super) buffer: Vec<u8>,
     id: usize,
     // File descriptors received along with data in `buffer` that haven't been returned yet.
     #[cfg(feature = "std")]
@@ -348,12 +348,33 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         }
     }
 
+    /// Free the memory that the last call took up, but for a small buffer.
+    ///
+    /// The server calls this once nothing borrows that call any more.
+    #[cfg(feature = "server")]
+    pub(crate) fn shrink_buffer(&mut self) {
+        let unreceived = self.read_pos - self.msg_pos;
+        let size = unreceived.next_power_of_two().max(SMALL_BUFFER_SIZE);
+        // This moves what wasn't received yet. Many calls can follow a large one, so don't do that
+        // for each of them, but only if it makes the buffer half as large at least.
+        if size > self.buffer.len() / 2 {
+            return;
+        }
+        self.move_unreceived_to_start();
+        self.buffer.truncate(size);
+        self.buffer.shrink_to_fit();
+        if let Some(usage) = &mut self.usage {
+            usage.set_buffer(size);
+        }
+    }
+
     /// Count what the connection takes up with `usage` from now on.
     ///
     /// What it takes up already counts too, even if that goes over the limits. The connection
     /// receives nothing after a message whose file descriptors go over the limit.
     #[cfg(feature = "server")]
-    pub(super) fn set_usage(&mut self, usage: Usage) {
+    pub(super) fn set_usage(&mut self, mut usage: Usage) {
+        usage.set_buffer(self.buffer.len());
         self.usage = Some(usage);
         self.count_fds();
     }
@@ -518,24 +539,14 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         &mut self,
         #[cfg(feature = "std")] expected: ExpectedFds,
     ) -> Result<()> {
-        if self.msg_pos > 0 {
-            // Move the start of the next message to the start of the buffer, making room for the
-            // rest of it.
-            self.buffer.copy_within(self.msg_pos..self.read_pos, 0);
-            #[cfg(feature = "std")]
-            self.move_pending_fds_to_start();
-            self.read_pos -= self.msg_pos;
-            self.msg_pos = 0;
-            self.msgs_end = 0;
-        }
+        // This makes room for the rest of the next message.
+        self.move_unreceived_to_start();
 
         loop {
             // What we've read so far belongs to a single message. It has at least one more byte.
             self.check_message_size(self.read_pos + 1)?;
             if self.read_pos == self.buffer.len() {
-                // Doubled, so that a large message takes few reads.
-                let len = (self.buffer.len() * 2).min(self.max_message_size());
-                self.buffer.resize(len, 0);
+                self.grow_buffer()?;
             }
 
             let read_start = self.read_pos;
@@ -621,6 +632,28 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         }
     }
 
+    // Makes the buffer larger. This fails if the clients of the server take up all the memory that
+    // they can.
+    fn grow_buffer(&mut self) -> Result<()> {
+        // Doubled, so that a large message takes few reads.
+        let size = (self.buffer.len() * 2).min(self.max_message_size());
+        #[cfg(feature = "server")]
+        if let Some(usage) = &mut self.usage
+            && !usage.add_buffer(size)
+        {
+            debug!(
+                "connection {}: there's no room for a message of more than {} bytes",
+                self.id,
+                self.buffer.len()
+            );
+
+            return Err(crate::Error::BufferOverflow);
+        }
+        self.buffer.resize(size, 0);
+
+        Ok(())
+    }
+
     // Fails if a message of `size` bytes is larger than those that the connection receives.
     fn check_message_size(&self, size: usize) -> Result<()> {
         let max_size = self.max_message_size();
@@ -645,6 +678,19 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         }
 
         MAX_BUFFER_SIZE
+    }
+
+    // Moves the data that wasn't received yet to the start of the buffer.
+    fn move_unreceived_to_start(&mut self) {
+        if self.msg_pos == 0 {
+            return;
+        }
+        self.buffer.copy_within(self.msg_pos..self.read_pos, 0);
+        #[cfg(feature = "std")]
+        self.move_pending_fds_to_start();
+        self.read_pos -= self.msg_pos;
+        self.msgs_end -= self.msg_pos;
+        self.msg_pos = 0;
     }
 
     // Moves the pending file descriptors along with the data they came with, as the data that was
@@ -676,7 +722,9 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// only). It's where the data of another protocol starts when switching the socket over to
     /// one, e.g. after a method call that asked for an upgrade (see [`Call::upgrade`]).
     pub fn into_read_half(mut self) -> Rewind<Read> {
-        self.unreceived_to_start();
+        // Reuse the buffer for the data that wasn't received.
+        self.move_unreceived_to_start();
+        self.buffer.truncate(self.read_pos);
 
         Rewind::new(
             self.socket,
@@ -708,16 +756,22 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     pub(super) fn with_unreceived(
         socket: Read,
         id: usize,
-        mut data: Vec<u8>,
+        data: Vec<u8>,
         fds: VecDeque<PendingFds>,
         credentials: Option<std::sync::Arc<PassedCredentials>>,
     ) -> Self {
         let read_pos = data.len();
         // The complete messages end with the last NUL byte.
         let msgs_end = last_null_index(&data).map_or(0, |i| i + 1);
-        data.resize(read_pos.max(BUFFER_SIZE), 0);
+        // The buffer would have this size if this connection had read the data itself. A server
+        // relies on that when it counts the memory of the buffer, and when it frees it.
+        let size = read_pos
+            .next_power_of_two()
+            .clamp(BUFFER_SIZE, MAX_BUFFER_SIZE);
+        let mut buffer = vec![0; size.max(read_pos)];
+        buffer[..read_pos].copy_from_slice(&data);
         let mut conn = Self::new(socket, id);
-        conn.buffer = data;
+        conn.buffer = buffer;
         conn.read_pos = read_pos;
         conn.msgs_end = msgs_end;
         conn.pending_fds = fds;
@@ -740,18 +794,10 @@ impl<Read: ReadHalf> ReadConnection<Read> {
     /// received, and the file descriptors that came with that, positioned in it.
     #[cfg(all(feature = "handover", target_os = "linux"))]
     pub(super) fn into_unreceived(mut self) -> (Read, Vec<u8>, VecDeque<PendingFds>) {
-        self.unreceived_to_start();
+        self.move_unreceived_to_start();
+        self.buffer.truncate(self.read_pos);
 
         (self.socket, self.buffer, self.pending_fds)
-    }
-
-    // Moves what wasn't received to the start of the buffer, which holds nothing else then.
-    fn unreceived_to_start(&mut self) {
-        // Reuse the buffer for the data that wasn't received.
-        self.buffer.truncate(self.read_pos);
-        self.buffer.drain(..self.msg_pos);
-        #[cfg(feature = "std")]
-        self.move_pending_fds_to_start();
     }
 }
 

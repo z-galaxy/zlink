@@ -7,9 +7,10 @@
 #[cfg(feature = "std")]
 use crate::connection;
 use crate::connection::socket::{ReadHalf, ReadResult, Socket, WriteHalf};
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 #[cfg(feature = "std")]
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[cfg(feature = "std")]
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
@@ -142,6 +143,12 @@ impl MockSocket {
         self.write = self.write.stalling_after(len);
 
         self
+    }
+
+    /// The number of bytes written so far. A test can still read it once a server has closed the
+    /// connection.
+    pub fn num_written(&self) -> Arc<AtomicUsize> {
+        self.write.num_written.clone()
     }
 
     /// Have each write wait once before it starts, waking its task at once. Some runtimes do that
@@ -304,6 +311,7 @@ impl connection::socket::FetchPeerCredentials for MockReadHalf {
 #[doc(hidden)]
 pub struct MockWriteHalf {
     written: Vec<u8>,
+    num_written: Arc<AtomicUsize>,
     /// How much a write takes before the next one waits for room, if it ever does.
     chunk: Option<usize>,
     /// How much the next write takes before it waits for room.
@@ -332,6 +340,7 @@ impl MockWriteHalf {
     pub fn new() -> Self {
         Self {
             written: Vec::new(),
+            num_written: Arc::default(),
             chunk: None,
             room: 0,
             stalls: false,
@@ -494,6 +503,7 @@ impl WriteHalf for MockWriteHalf {
             }
         }
         self.written.extend_from_slice(&buf[..len]);
+        self.num_written.fetch_add(len, Relaxed);
 
         Ok(Some(len))
     }

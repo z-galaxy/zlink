@@ -158,10 +158,25 @@ where
     /// If these use up the rest, the server fails to accept the next connection, and returns the
     /// error.
     ///
-    /// # Limit on the size of method calls
+    /// # Limits on memory
     ///
     /// A method call can take up 16 MiB at most. Services that use systemd's `sd-varlink` have the
     /// same limit. The server closes the connection of a client that sends a larger one.
+    ///
+    /// The server also limits the memory that the messages of its clients take up (`std` only).
+    /// This is what counts:
+    ///
+    /// * Each method call of more than 64 KiB counts from when the server starts to receive it
+    ///   until its method returns. It counts as the next power of two: one of 5 MiB counts as 8
+    ///   MiB.
+    /// * Each reply of more than 64 KiB counts until the server has written it.
+    ///
+    /// All clients together can take up 512 MiB. The clients of one user can take up three quarters
+    /// of what the clients of the other users leave. The server closes the connections that go over
+    /// the limit.
+    ///
+    /// The limit doesn't count the memory that your service takes up, such as for the parameters
+    /// of a method call.
     ///
     /// # Caveats
     ///
@@ -422,7 +437,7 @@ where
                     // Most replies go at once, and the server then reads the next call. Before any
                     // other step, only `write_rest` flushes, as another flush may have to wait.
                     let written = match next {
-                        Some(NextStep::Receive) => conn.flush().now_or_never(),
+                        Some(NextStep::Receive) => conn.flush_to_client().now_or_never(),
                         _ => None,
                     };
                     match (written, next) {
@@ -455,7 +470,7 @@ where
                             let sending = async {
                                 enqueue_item(&mut conn, item)?;
 
-                                conn.flush().await
+                                conn.flush_to_client().await
                             };
                             match sending.now_or_never() {
                                 Some(Ok(())) => {
@@ -765,6 +780,8 @@ where
             return None;
         }
     };
+    // Nothing borrows the call any more, not even the stream that its method may have returned.
+    conn.read_mut().shrink_buffer();
     if !matches!(handled, Ok(NextStep::Stream(_) | NextStep::Upgrade(_))) {
         // The service is done with the call and with the file descriptors that came with it.
         conn.read_mut().count_fds();

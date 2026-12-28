@@ -180,12 +180,18 @@ user.
 If your service has more clients at once, or gets many file descriptors from them, raise
 `RLIMIT_NOFILE` before you run the server. In a systemd unit, `LimitNOFILE=` does that.
 
-### How large a method call can be
+### How large messages can be
 
 A method call can take up 16 MiB at most. Services that use systemd's `sd-varlink` have the same
 limit. The server closes the connection of a client that sends a larger one. If a method takes more
 data than that, have it take a [file descriptor](#passing-file-descriptors) instead, such as that of
 a pipe or of a memory file.
+
+A server also limits the memory that the messages of all clients take up together, to 512 MiB. Each
+method call counts until its method returns. Each reply counts until the server has written it.
+Messages of up to 64 KiB don't count. As with file descriptors, the clients of one user can take up
+three quarters of what the clients of the other users leave, and the server closes the connections
+that go over the limit.
 
 ## Service state: mutable, without locks
 
