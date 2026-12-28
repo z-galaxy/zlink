@@ -56,18 +56,10 @@ bytes = { version = "1.5", optional = true, default-features = false }
 indexmap = { version = "2.2", optional = true }
 # The system calls that zocket doesn't make, such as those of the extended attributes of sockets.
 libc = { version = "0.2.191", optional = true }
-
 # The reads and writes of unix sockets, with the file descriptors and credentials that go along
 # with the bytes, and the credentials of the peer of a socket. `connection` re-exports the types
 # of their IDs.
-#
-# FIXME: Drop `git` and `rev`, and raise `version`, once a release of zocket has
-# https://github.com/z-galaxy/zocket/pull/22. `cargo publish` ignores them.
-[dependencies.zocket]
-version = "0.2.2"
-git = "https://github.com/z-galaxy/zocket"
-rev = "75aa8773c90ff206ff4ec479df9f89b5806371e8"
-optional = true
+zocket = { version = "0.2.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The bytes of the record of a hand-over, in base64.
