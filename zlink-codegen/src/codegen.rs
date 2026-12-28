@@ -1,5 +1,6 @@
 //! Code generation implementation.
 
+use crate::IntType;
 use heck::{ToPascalCase, ToSnakeCase};
 use std::fmt::Write;
 
@@ -10,6 +11,7 @@ use zlink::idl::{Comment, CustomEnum, CustomObject, CustomType, Field, Interface
 pub struct CodeGenerator {
     output: String,
     indent_level: usize,
+    int_type: IntType,
 }
 
 impl CodeGenerator {
@@ -18,7 +20,16 @@ impl CodeGenerator {
         Self {
             output: String::new(),
             indent_level: 0,
+            int_type: IntType::default(),
         }
+    }
+
+    /// Set the Rust integer type to generate for Varlink `int`.
+    ///
+    /// Default value: [`IntType::I64`]
+    pub fn with_int_type(mut self, int_type: IntType) -> Self {
+        self.int_type = int_type;
+        self
     }
 
     /// Get the generated output.
@@ -169,7 +180,7 @@ impl CodeGenerator {
         self.write_docs(field.comments().map(Comment::text))?;
 
         let field_name = field.name().to_snake_case();
-        let rust_type = type_to_rust(field.ty(), "String");
+        let rust_type = self.type_to_rust(field.ty(), "String");
 
         // Rename the field unless its identifier is spelled like its name. A raw identifier isn't,
         // although serde strips the `r#`.
@@ -248,7 +259,7 @@ impl CodeGenerator {
 
                 // Add lifetime parameter for output structs that need it
                 let (flags, _) = MethodFlags::parse(method);
-                let needs_lifetime = output_needs_lifetime(method, flags);
+                let needs_lifetime = self.output_needs_lifetime(method, flags);
 
                 self.writeln("#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]")?;
                 if needs_lifetime {
@@ -262,9 +273,9 @@ impl CodeGenerator {
                     let field_name = output.name().to_snake_case();
                     // Use reference types for output parameters where appropriate
                     let rust_type = if needs_lifetime {
-                        type_to_rust_output(output.ty())
+                        self.type_to_rust_output(output.ty())
                     } else {
-                        type_to_rust(output.ty(), "String")
+                        self.type_to_rust(output.ty(), "String")
                     };
 
                     // Add #[serde(borrow)] for fields that need it
@@ -335,7 +346,7 @@ impl CodeGenerator {
             let param_name = param.name().to_snake_case();
             let safe_param_name = rust_ident(&param_name);
             // Use references for parameters that can be borrowed
-            let rust_type = type_to_rust_param(param.ty());
+            let rust_type = self.type_to_rust_param(param.ty());
 
             write!(&mut params, ",")?;
             // Add parameter with potential rename attribute.
@@ -356,7 +367,7 @@ impl CodeGenerator {
             // outputs.
             let struct_name = format!("{}Output", method.name().to_pascal_case());
             // Add lifetime parameter if the struct needs one
-            if output_needs_lifetime(method, flags) {
+            if self.output_needs_lifetime(method, flags) {
                 format!("{}<'_>", struct_name)
             } else {
                 struct_name
@@ -423,7 +434,7 @@ impl CodeGenerator {
         self.write_docs(field.comments().map(Comment::text))?;
 
         let field_name = field.name().to_snake_case();
-        let rust_type = type_to_rust(field.ty(), "String");
+        let rust_type = self.type_to_rust(field.ty(), "String");
 
         // Rename the field unless its identifier is spelled like its name. A raw identifier isn't,
         // although the `ReplyError` derive strips the `r#`.
@@ -435,6 +446,70 @@ impl CodeGenerator {
         self.writeln(&format!("{}: {},", safe_field_name, rust_type))?;
 
         Ok(())
+    }
+
+    /// Whether the output struct of the `method` has a lifetime, for its fields to borrow from
+    /// the connection.
+    fn output_needs_lifetime(&self, method: &Method<'_>, flags: MethodFlags) -> bool {
+        // The outputs of the methods taking flags are owned: the replies of a stream must be, and
+        // the caller of an upgrade takes the connection apart right after the reply, which a reply
+        // borrowing from the connection would prevent.
+        !flags.is_flagged()
+            && method
+                .outputs()
+                .any(|output| borrows(&self.type_to_rust_output(output.ty())))
+    }
+
+    /// The Rust type of `ty`, whose strings are of the type `string`.
+    fn type_to_rust(&self, ty: &Type, string: &str) -> String {
+        match ty {
+            Type::Bool => "bool".to_string(),
+            Type::Int => self.int_type.as_str().to_string(),
+            Type::Float => "f64".to_string(),
+            // An anonymous enum is a string, for now.
+            Type::String | Type::Enum(_) => string.to_string(),
+            // An anonymous struct is any JSON value, for now. We could generate a struct for it.
+            Type::Object(_) | Type::ForeignObject | Type::Any => "serde_json::Value".to_string(),
+            Type::Array(inner) => format!("Vec<{}>", self.type_to_rust(inner, string)),
+            Type::Map(inner) => format!(
+                "std::collections::HashMap<{}, {}>",
+                string,
+                self.type_to_rust(inner, string)
+            ),
+            Type::Optional(inner) => format!("Option<{}>", self.type_to_rust(inner, string)),
+            Type::Custom(name) => custom_type_name(name),
+        }
+    }
+
+    /// The Rust type of a parameter of the type `ty`: a reference to what isn't `Copy`.
+    fn type_to_rust_param(&self, ty: &Type) -> String {
+        match ty {
+            Type::Bool | Type::Int | Type::Float | Type::String | Type::Enum(_) => {
+                self.type_to_rust(ty, "&str")
+            }
+            Type::Optional(inner) => format!("Option<{}>", self.type_to_rust_param(inner)),
+            Type::Array(inner) => format!("&[{}]", self.type_to_rust(inner, "&str")),
+            _ => format!("&{}", self.type_to_rust(ty, "&str")),
+        }
+    }
+
+    /// The Rust type of a field of the type `ty` in an output struct that borrows from the
+    /// connection.
+    ///
+    /// It borrows its strings where it's a string itself, or a list or a map of them, but not the
+    /// ones that are nested any deeper.
+    fn type_to_rust_output(&self, ty: &Type) -> String {
+        let element = |ty: &Type| match ty {
+            Type::String | Type::Enum(_) => self.type_to_rust(ty, "&'a str"),
+            _ => self.type_to_rust(ty, "String"),
+        };
+
+        match ty {
+            Type::Optional(inner) => format!("Option<{}>", self.type_to_rust_output(inner)),
+            Type::Array(inner) => format!("Vec<{}>", element(inner)),
+            Type::Map(inner) => format!("std::collections::HashMap<&'a str, {}>", element(inner)),
+            _ => self.type_to_rust(ty, "&'a str"),
+        }
     }
 
     /// Write the `docs` as the lines of a doc comment.
@@ -475,18 +550,6 @@ impl Default for CodeGenerator {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Whether the output struct of the `method` has a lifetime, for its fields to borrow from the
-/// connection.
-fn output_needs_lifetime(method: &Method<'_>, flags: MethodFlags) -> bool {
-    // The outputs of the methods taking flags are owned: the replies of a stream must be, and the
-    // caller of an upgrade takes the connection apart right after the reply, which a reply
-    // borrowing from the connection would prevent.
-    !flags.is_flagged()
-        && method
-            .outputs()
-            .any(|output| borrows(&type_to_rust_output(output.ty())))
 }
 
 /// The flags that a method supports or requires.
@@ -593,57 +656,6 @@ const MORE_SUPPORTED: &str = "[Supports 'more' flag]";
 const MORE_REQUIRED: &str = "[Requires 'more' flag]";
 const UPGRADE_SUPPORTED: &str = "[Supports 'upgrade' flag]";
 const UPGRADE_REQUIRED: &str = "[Requires 'upgrade' flag]";
-
-/// The Rust type of `ty`, whose strings are of the type `string`.
-fn type_to_rust(ty: &Type, string: &str) -> String {
-    match ty {
-        Type::Bool => "bool".to_string(),
-        Type::Int => "i64".to_string(),
-        Type::Float => "f64".to_string(),
-        // An anonymous enum is a string, for now.
-        Type::String | Type::Enum(_) => string.to_string(),
-        // An anonymous struct is any JSON value, for now. We could generate a struct for it.
-        Type::Object(_) | Type::ForeignObject | Type::Any => "serde_json::Value".to_string(),
-        Type::Array(inner) => format!("Vec<{}>", type_to_rust(inner, string)),
-        Type::Map(inner) => format!(
-            "std::collections::HashMap<{}, {}>",
-            string,
-            type_to_rust(inner, string)
-        ),
-        Type::Optional(inner) => format!("Option<{}>", type_to_rust(inner, string)),
-        Type::Custom(name) => custom_type_name(name),
-    }
-}
-
-/// The Rust type of a parameter of the type `ty`: a reference to what isn't `Copy`.
-fn type_to_rust_param(ty: &Type) -> String {
-    match ty {
-        Type::Bool | Type::Int | Type::Float | Type::String | Type::Enum(_) => {
-            type_to_rust(ty, "&str")
-        }
-        Type::Optional(inner) => format!("Option<{}>", type_to_rust_param(inner)),
-        Type::Array(inner) => format!("&[{}]", type_to_rust(inner, "&str")),
-        _ => format!("&{}", type_to_rust(ty, "&str")),
-    }
-}
-
-/// The Rust type of a field of the type `ty` in an output struct that borrows from the connection.
-///
-/// It borrows its strings where it's a string itself, or a list or a map of them, but not the ones
-/// that are nested any deeper.
-fn type_to_rust_output(ty: &Type) -> String {
-    let element = |ty: &Type| match ty {
-        Type::String | Type::Enum(_) => type_to_rust(ty, "&'a str"),
-        _ => type_to_rust(ty, "String"),
-    };
-
-    match ty {
-        Type::Optional(inner) => format!("Option<{}>", type_to_rust_output(inner)),
-        Type::Array(inner) => format!("Vec<{}>", element(inner)),
-        Type::Map(inner) => format!("std::collections::HashMap<&'a str, {}>", element(inner)),
-        _ => type_to_rust(ty, "&'a str"),
-    }
-}
 
 /// Whether the `rust_type` of a field of an output struct borrows from the connection.
 fn borrows(rust_type: &str) -> bool {

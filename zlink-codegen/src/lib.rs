@@ -22,6 +22,8 @@ mod codegen;
 pub use codegen::CodeGenerator;
 mod error;
 pub use self::error::Error;
+mod int_type;
+pub use int_type::IntType;
 
 /// Generate Rust code from a Varlink interface.
 ///
@@ -40,19 +42,7 @@ pub fn generate_interface(interface: &Interface<'_>) -> Result<String, Error> {
 ///
 /// - [`Error::Fmt`] - Writing to the internal output buffer failed.
 pub fn generate_interfaces(interfaces: &[Interface<'_>]) -> Result<String, Error> {
-    let mut generator = CodeGenerator::new();
-
-    // Add module-level header for multiple interfaces.
-    if interfaces.len() > 1 {
-        generator.write_module_header()?;
-    }
-
-    for interface in interfaces {
-        // Skip module header for all interfaces when generating multiple.
-        let skip_header = interfaces.len() > 1;
-        generator.generate_interface(interface, skip_header)?;
-    }
-    Ok(generator.output())
+    generate_interfaces_with_int_type(interfaces, IntType::default())
 }
 
 /// Format generated Rust code using rustfmt.
@@ -100,6 +90,7 @@ pub struct CodegenOptions {
     output: Option<PathBuf>,
     multiple_files: bool,
     rustfmt: bool,
+    int_type: IntType,
 }
 
 impl CodegenOptions {
@@ -113,6 +104,7 @@ impl CodegenOptions {
             output: None,
             multiple_files: false,
             rustfmt: false,
+            int_type: IntType::default(),
         }
     }
 
@@ -141,6 +133,14 @@ impl CodegenOptions {
         self
     }
 
+    /// Set the Rust integer type to generate for Varlink `int`.
+    ///
+    /// Default value: [`IntType::I64`]
+    pub fn with_int_type(mut self, int_type: IntType) -> Self {
+        self.int_type = int_type;
+        self
+    }
+
     /// The input Varlink IDL file(s).
     pub fn files(&self) -> &[PathBuf] {
         &self.files
@@ -159,6 +159,11 @@ impl CodegenOptions {
     /// Whether the generated Rust code is formatted using `rustfmt`.
     pub fn rustfmt(&self) -> bool {
         self.rustfmt
+    }
+
+    /// The Rust integer type generated for Varlink `int`.
+    pub fn int_type(&self) -> IntType {
+        self.int_type
     }
 }
 
@@ -223,7 +228,7 @@ pub fn generate_files(config: &CodegenOptions) -> Result<(), Error> {
         .map_err(zlink::Error::from)?;
 
     let generate = |interfaces: &[Interface<'_>]| {
-        let code = generate_interfaces(interfaces)?;
+        let code = generate_interfaces_with_int_type(interfaces, config.int_type)?;
 
         if config.rustfmt {
             format_code(&code)
@@ -251,6 +256,25 @@ pub fn generate_files(config: &CodegenOptions) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+fn generate_interfaces_with_int_type(
+    interfaces: &[Interface<'_>],
+    int_type: IntType,
+) -> Result<String, Error> {
+    let mut generator = CodeGenerator::new().with_int_type(int_type);
+
+    // Add module-level header for multiple interfaces.
+    if interfaces.len() > 1 {
+        generator.write_module_header()?;
+    }
+
+    for interface in interfaces {
+        // Skip module header for all interfaces when generating multiple.
+        let skip_header = interfaces.len() > 1;
+        generator.generate_interface(interface, skip_header)?;
+    }
+    Ok(generator.output())
 }
 
 /// Convert an interface name to a filename.

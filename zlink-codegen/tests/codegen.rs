@@ -1,5 +1,7 @@
 use zlink::idl::Interface;
-use zlink_codegen::{generate_interface, generate_interfaces};
+use zlink_codegen::{
+    CodeGenerator, CodegenOptions, IntType, generate_files, generate_interface, generate_interfaces,
+};
 
 #[test]
 fn test_simple_interface() {
@@ -1137,6 +1139,111 @@ fn imports() {
     assert_contains(&code, derive);
     let imports = code.lines().filter(|line| line.starts_with("use ")).count();
     assert_eq!(imports, 2, "unexpected imports in:\n{code}");
+}
+
+#[test]
+fn custom_int_type() {
+    let idl = r#"
+interface org.example.ints
+
+type Counter (
+    count: int,
+    optional_count: ?int,
+    values: []int,
+    by_name: [string]int
+)
+
+error OutOfRange(value: int)
+
+method Update(
+    delta: int,
+    limit: ?int,
+    batch: []int,
+    map: [string]int
+) -> (
+    count: int,
+    label: string,
+    items: []int,
+    scores: [string]int
+)
+
+# [Requires 'more' flag]
+method Stream() -> (tick: int)
+"#;
+    let interface = Interface::try_from(idl).unwrap();
+    let mut generator = CodeGenerator::new().with_int_type(IntType::U32);
+    generator.generate_interface(&interface, false).unwrap();
+    let code = generator.output();
+
+    // Custom struct fields.
+    assert_contains(&code, "pub count: u32,");
+    assert_contains(&code, "pub optional_count: Option<u32>,");
+    assert_contains(&code, "pub values: Vec<u32>,");
+    assert_contains(
+        &code,
+        "pub by_name: std::collections::HashMap<String, u32>,",
+    );
+
+    // Error fields.
+    assert_contains(&code, "value: u32,");
+
+    // Proxy method parameters.
+    assert_contains(&code, "delta: u32");
+    assert_contains(&code, "limit: Option<u32>");
+    assert_contains(&code, "batch: &[u32]");
+    assert_contains(&code, "map: &std::collections::HashMap<&str, u32>");
+
+    // Output structs (both borrowing and owned).
+    assert_contains(
+        &code,
+        "pub scores: std::collections::HashMap<&'a str, u32>,",
+    );
+    assert_contains(&code, "pub tick: u32,");
+
+    // No default i64 remains.
+    assert!(!code.contains("i64"), "unexpected `i64` in:\n{code}");
+}
+
+#[test]
+fn int_type_default_and_display() {
+    assert_eq!(IntType::default(), IntType::I64);
+    assert_eq!(IntType::I8.to_string(), "i8");
+    assert_eq!(IntType::I16.to_string(), "i16");
+    assert_eq!(IntType::I32.to_string(), "i32");
+    assert_eq!(IntType::I64.to_string(), "i64");
+    assert_eq!(IntType::I128.to_string(), "i128");
+    assert_eq!(IntType::Isize.to_string(), "isize");
+    assert_eq!(IntType::U8.to_string(), "u8");
+    assert_eq!(IntType::U16.to_string(), "u16");
+    assert_eq!(IntType::U32.to_string(), "u32");
+    assert_eq!(IntType::U64.to_string(), "u64");
+    assert_eq!(IntType::U128.to_string(), "u128");
+    assert_eq!(IntType::Usize.to_string(), "usize");
+}
+
+#[test]
+fn generate_files_uses_selected_int_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let idl_path = dir.path().join("counter.idl");
+    let out_path = dir.path().join("generated.rs");
+
+    std::fs::write(
+        &idl_path,
+        "interface org.example.counter\nmethod Get() -> (value: int)\n",
+    )
+    .unwrap();
+
+    generate_files(
+        &CodegenOptions::new([idl_path])
+            .with_output(out_path.clone())
+            .with_int_type(IntType::U32),
+    )
+    .unwrap();
+
+    let code = std::fs::read_to_string(&out_path).unwrap();
+
+    assert_contains(&code, "pub value: u32,");
+    assert!(!code.contains("i64"), "unexpected `i64` in:\n{code}");
 }
 
 /// Generate the code for the `file`, one of the IDL files of the integration test, which the tests
