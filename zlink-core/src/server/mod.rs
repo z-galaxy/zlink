@@ -693,9 +693,8 @@ where
         // full.
         (Some(Ok(())), NextStep::Upgrade(state)) => {
             trace!("Client {} upgraded, handing over its socket", id);
-            // The file descriptors of the connection count until the state is done with it.
-            let _usage = conn.take_fd_usage();
-            let serving = pin!(state.take_over(Upgraded::new(*conn)));
+            let (socket, _held) = Upgraded::new(*conn);
+            let serving = pin!(state.take_over(socket));
             unless_given_back(serving, give_back).await;
             trace!("Done serving upgraded client {}", id);
 

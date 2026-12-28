@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Connection,
-    connection::{FdLimit, FdUsage, Socket},
+    connection::{FdLimit, FdUsage, Held, Socket},
 };
 
 /// A server that serves each connection with a service of its own.
@@ -536,12 +536,12 @@ where
     },
     /// Upgraded to another protocol, and served by the future that took the connection over. The
     /// service is dropped once the future completes, as it is with the connection otherwise. The
-    /// file descriptors of the connection count until then.
+    /// same goes for what the server has to keep until the connection ends.
     Upgraded {
         id: usize,
         taking_over: Pin<Box<TakingOver>>,
         _service: Service,
-        _usage: Option<FdUsage>,
+        _held: Held,
     },
     /// Closed, or failed, and so done with.
     Closed,
@@ -619,7 +619,7 @@ where
                         return self;
                     }
                     let Slot::Writing {
-                        mut conn,
+                        conn,
                         service,
                         next,
                     } = mem::replace(self, Slot::Closed)
@@ -640,13 +640,12 @@ where
                         NextStep::Upgrade(state) if !stopped => {
                             let id = conn.id();
                             trace!("Client {} upgraded, handing over its socket", id);
-                            let usage = conn.take_fd_usage();
-                            let taking_over = Box::pin(take_over(state, Upgraded::new(conn)));
+                            let (socket, held) = Upgraded::new(conn);
                             *self = Slot::Upgraded {
                                 id,
-                                taking_over,
+                                taking_over: Box::pin(take_over(state, socket)),
                                 _service: service,
-                                _usage: usage,
+                                _held: held,
                             };
                         }
                         NextStep::Upgrade(_) => debug!(
@@ -1092,6 +1091,18 @@ mod tests {
             .filter_map(|(conn, _)| conn.peer_user())
             .collect();
         assert_eq!(users, [1, 1, 1, 1, 2, 3]);
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn sockets_sent_before_an_upgrade_stay_open_on_their_way_on_macos() {
+        let calls = Rc::new(Calls::stopping_after(0));
+        let server = MultiServer::new(Sockets::of_an_upgrade_with_a_socket(), |_| {
+            Stopping(calls.clone())
+        });
+
+        server.run_until(calls.took_over_a_socket()).await.unwrap();
+        assert_eq!(Arc::strong_count(&calls.socket), 1);
     }
 
     #[cfg(feature = "std")]

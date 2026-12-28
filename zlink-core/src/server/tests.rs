@@ -6,6 +6,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
+#[cfg(feature = "std")]
+use std::os::unix::net::UnixStream;
 
 use serde::Deserialize;
 
@@ -631,6 +633,20 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
 }
 
 #[cfg(feature = "std")]
+#[tokio::test]
+async fn sockets_sent_before_an_upgrade_stay_open_on_their_way_on_macos() {
+    // macOS shuts down a socket that is on its way and open in no process.
+    let calls = Rc::new(Calls::stopping_after(0));
+    let server = Server::new(
+        Sockets::of_an_upgrade_with_a_socket(),
+        Stopping(calls.clone()),
+    );
+
+    server.run_until(calls.took_over_a_socket()).await.unwrap();
+    assert_eq!(Arc::strong_count(&calls.socket), 1);
+}
+
+#[cfg(feature = "std")]
 #[test]
 fn clients_of_one_user_leave_room_for_those_of_others() {
     let calls = Rc::new(Calls::stopping_after(1));
@@ -963,7 +979,7 @@ impl TakeOver<MockSocket> for Transferred {
 
 // How many calls `Stopping` handled, and the flag that it raises once it handled as many as it
 // was told to, how many replies its endless streams gave, and how many upgraded connections it
-// took over.
+// took over. `socket` is the one that it confirms an upgrade with.
 #[derive(Debug)]
 pub(super) struct Calls {
     pub(super) handled: Cell<usize>,
@@ -972,6 +988,8 @@ pub(super) struct Calls {
     pub(super) taken_over: Cell<usize>,
     stop_after: usize,
     pub(super) stop: Flag,
+    #[cfg(feature = "std")]
+    pub(super) socket: Arc<UnixStream>,
 }
 
 impl Calls {
@@ -983,6 +1001,8 @@ impl Calls {
             taken_over: Cell::new(0),
             stop_after,
             stop: Flag::default(),
+            #[cfg(feature = "std")]
+            socket: Arc::new(UnixStream::pair().unwrap().0),
         }
     }
 
@@ -996,6 +1016,18 @@ impl Calls {
             }
         })
         .await
+    }
+
+    // Wait until a connection is taken over whose upgrade was confirmed along with the socket. On
+    // macOS, the server must still have the socket open then. Elsewhere, it must have closed it.
+    #[cfg(feature = "std")]
+    pub(super) async fn took_over_a_socket(&self) {
+        while self.taken_over.get() == 0 {
+            yield_now().await;
+        }
+
+        let num_held = if cfg!(target_os = "macos") { 1 } else { 0 };
+        assert_eq!(Arc::strong_count(&self.socket), 1 + num_held);
     }
 }
 
@@ -1022,7 +1054,8 @@ pub(super) fn never_reading() -> Connection<MockSocket> {
 
 // Counts the calls that it handles, replies with three file descriptors, streams replies that never
 // come, a single one that raises the stop, or one after the other without end, and parks the
-// upgraded connections. It closes the file descriptors that come with the calls.
+// upgraded connections. It closes the file descriptors that come with the calls. It confirms the
+// upgrade of `UpgradeWithSocket` along with its socket.
 #[derive(Debug)]
 pub(super) struct Stopping(pub(super) Rc<Calls>);
 
@@ -1042,6 +1075,9 @@ pub(super) enum StoppingMethod {
     StreamEndlessly,
     #[serde(rename = "org.example.Upgrade")]
     Upgrade,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.UpgradeWithSocket")]
+    UpgradeWithSocket,
 }
 
 impl Service<MockSocket> for Stopping {
@@ -1089,6 +1125,12 @@ impl Service<MockSocket> for Stopping {
             StoppingMethod::StreamAndStop => MethodReply::Multi(Replies::Stop(calls.clone())),
             StoppingMethod::StreamEndlessly => MethodReply::Multi(Replies::Endless(calls.clone())),
             StoppingMethod::Upgrade => MethodReply::Upgrade(None, Parked(calls.clone())),
+            #[cfg(feature = "std")]
+            StoppingMethod::UpgradeWithSocket => {
+                let reply = MethodReply::Upgrade(None, Parked(calls.clone()));
+
+                return (reply, Vec::from([calls.socket.clone().into()]));
+            }
         };
 
         #[cfg(feature = "std")]
@@ -1259,6 +1301,17 @@ impl Service<MockSocket> for Echo {
 // Hands out its sockets, one connection after the other, and then reports its closure.
 #[derive(Debug)]
 pub(super) struct Sockets(pub(super) Option<VecDeque<MockSocket>>);
+
+#[cfg(feature = "std")]
+impl Sockets {
+    // The socket of a client that calls `UpgradeWithSocket` and stays connected.
+    pub(super) fn of_an_upgrade_with_a_socket() -> Self {
+        let read: &[u8] = b"{\"method\":\"org.example.UpgradeWithSocket\",\"upgrade\":true}\0";
+        let socket = MockSocket::with_reads(&[read], Vec::new()).staying_open();
+
+        Self(Some([socket].into()))
+    }
+}
 
 impl listener::Listener for Sockets {
     type Socket = MockSocket;

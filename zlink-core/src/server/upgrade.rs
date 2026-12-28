@@ -4,7 +4,7 @@ use core::future::Future;
 
 use crate::{
     Connection,
-    connection::{Rewind, Socket},
+    connection::{Held, Rewind, Socket},
 };
 
 /// Taking over the connections upgraded to another protocol.
@@ -84,14 +84,17 @@ impl<Sock> Upgraded<Sock>
 where
     Sock: Socket,
 {
-    /// The socket of `conn`, whose upgrade was confirmed.
-    pub(super) fn new(conn: Connection<Sock>) -> Self {
+    /// The socket of `conn`, whose upgrade was confirmed. The output also has what the server has
+    /// to keep until the new protocol ends.
+    pub(super) fn new(mut conn: Connection<Sock>) -> (Self, Held) {
+        let held = conn.take_held();
         let (read, write) = conn.split();
-
-        Self {
+        let upgraded = Self {
             read: read.into_read_half(),
             write: write.into_write_half(),
-        }
+        };
+
+        (upgraded, held)
     }
 }
 

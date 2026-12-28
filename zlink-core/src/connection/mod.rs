@@ -144,6 +144,8 @@ use core::{fmt::Debug, pin::pin, sync::atomic::AtomicUsize};
 use futures_util::future::{Either, select, try_join};
 #[cfg(feature = "std")]
 use socket::FetchPeerCredentials;
+#[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
+use write_connection::HeldSockets;
 use write_connection::QueuedCalls;
 pub use write_connection::WriteConnection;
 
@@ -941,6 +943,18 @@ where
         self.read.take_fd_usage()
     }
 
+    /// Take what a server has to keep until the connection ends.
+    ///
+    /// If the server upgrades the connection to another protocol, that's when this protocol ends.
+    #[cfg(feature = "server")]
+    pub(crate) fn take_held(&mut self) -> Held {
+        Held {
+            _read_usage: self.read.take_fd_usage(),
+            #[cfg(all(feature = "std", target_os = "macos"))]
+            _sent_sockets: self.write.take_held_sockets(),
+        }
+    }
+
     /// Wait until the peer leaves, while we have nothing to send to it, and return whether it did.
     ///
     /// That's `false` once we can't tell any more when the peer leaves, because it sent its next
@@ -1010,6 +1024,17 @@ where
 
         Ok(())
     }
+}
+
+/// What a server has to keep until a connection ends (see [`Connection::take_held`]).
+#[cfg(feature = "server")]
+#[derive(Debug)]
+pub(crate) struct Held {
+    /// The counter for the connection and for the file descriptors that came over it.
+    _read_usage: Option<FdUsage>,
+    /// The sockets that went over the connection, and their counter.
+    #[cfg(all(feature = "std", target_os = "macos"))]
+    _sent_sockets: (HeldSockets, Option<FdUsage>),
 }
 
 impl<S> From<S> for Connection<S>

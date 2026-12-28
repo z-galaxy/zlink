@@ -69,7 +69,7 @@ pub struct WriteConnection<Write: WriteHalf> {
     // received them. The keys are the numbers of their file descriptors. A socket that several
     // messages share is thus here only once.
     #[cfg(all(feature = "std", target_os = "macos"))]
-    pub(super) held_sockets: BTreeMap<RawFd, Fd<'static>>,
+    pub(super) held_sockets: HeldSockets,
     // The calls queued that get replies (see `ReadConnection::num_answered_calls`).
     pub(super) calls: QueuedCalls,
 }
@@ -89,7 +89,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             #[cfg(all(feature = "std", target_os = "linux"))]
             credentials: None,
             #[cfg(all(feature = "std", target_os = "macos"))]
-            held_sockets: BTreeMap::new(),
+            held_sockets: HeldSockets::new(),
             calls: QueuedCalls::default(),
         }
     }
@@ -334,6 +334,15 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.fd_usage.take()
     }
 
+    /// Take the sockets that the connection keeps open, and their counter.
+    #[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
+    pub(super) fn take_held_sockets(&mut self) -> (HeldSockets, Option<FdUsage>) {
+        (
+            core::mem::take(&mut self.held_sockets),
+            self.fd_usage.take(),
+        )
+    }
+
     /// A connection that writes `data` first, along with `fds`, the file descriptors of its
     /// messages, and then what is sent through it, over `socket`.
     ///
@@ -561,6 +570,11 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         num_fds
     }
 }
+
+/// The sockets that a connection keeps open (see `WriteConnection::held_sockets`). The keys are the
+/// numbers of their file descriptors.
+#[cfg(all(feature = "std", target_os = "macos"))]
+pub(super) type HeldSockets = BTreeMap<RawFd, Fd<'static>>;
 
 /// Information about file descriptors pending to be sent with a message.
 #[cfg(feature = "std")]
