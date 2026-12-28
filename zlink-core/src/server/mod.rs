@@ -426,7 +426,7 @@ where
                             continue;
                         }
                         (Some(Err(e)), _) => {
-                            warn!("Error writing to client {}: {:?}", conn.id(), e);
+                            debug!("Error writing to client {}: {:?}", conn.id(), e);
                         }
                         // What the connection has left to write goes before its next step.
                         (None, Some(next)) => {
@@ -458,7 +458,7 @@ where
                                     continue;
                                 }
                                 Some(Err(e)) => {
-                                    warn!("Error writing to client {}: {:?}", id, e);
+                                    debug!("Error writing to client {}: {:?}", id, e);
                                 }
                                 // The next reply waits until the client has made room for this
                                 // one.
@@ -685,7 +685,7 @@ where
 
     match (flushed, next) {
         (Some(Err(e)), _) => {
-            warn!("Error writing to client {}: {:?}", id, e);
+            debug!("Error writing to client {}: {:?}", id, e);
 
             None
         }
@@ -766,7 +766,7 @@ where
     }
 
     handled
-        .inspect_err(|e| warn!("Error writing to client {}: {:?}", id, e))
+        .inspect_err(|e| warn!("Error enqueuing the reply to client {}: {:?}", id, e))
         .ok()
 }
 
@@ -872,6 +872,8 @@ where
 }
 
 /// Enqueue `item`, which a stream of replies gave, on `conn`, for the server to write.
+///
+/// This logs its errors. The caller has to close the connection then.
 fn enqueue_item<Sock, Params, Error>(
     conn: &mut Connection<Sock>,
     item: ReplyStreamItem<Params, Error>,
@@ -884,7 +886,7 @@ where
     #[cfg(feature = "std")]
     let (item, fds) = item;
 
-    match item {
+    let enqueued = match item {
         Ok(reply) => conn.enqueue(
             &reply,
             #[cfg(feature = "std")]
@@ -895,7 +897,9 @@ where
             #[cfg(feature = "std")]
             fds,
         ),
-    }
+    };
+
+    enqueued.inspect_err(|e| warn!("Error enqueuing a reply to client {}: {:?}", conn.id(), e))
 }
 
 /// Drive `future` to completion, along with the futures in the `background`.

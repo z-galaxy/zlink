@@ -617,7 +617,7 @@ where
                         Some(writing.await)
                     };
                     if let Some(Err(e)) = written {
-                        warn!("Error writing to client {}: {:?}", conn.id(), e);
+                        debug!("Error writing to client {}: {:?}", conn.id(), e);
                         *self = Slot::Closed;
 
                         return self;
@@ -678,8 +678,7 @@ where
 
                         return self;
                     };
-                    if let Err(e) = enqueue_item(conn, item) {
-                        warn!("Error writing to client {}: {:?}", conn.id(), e);
+                    if enqueue_item(conn, item).is_err() {
                         *self = Slot::Closed;
 
                         return self;
