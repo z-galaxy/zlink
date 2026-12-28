@@ -254,6 +254,23 @@ where
             .await
             .map_err(Into::into)
     }
+
+    fn try_write(
+        &mut self,
+        buf: &[u8],
+        fds: &[impl AsFd],
+        #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
+    ) -> Result<Option<usize>> {
+        // Through zruntime, the task may have to wait until other tasks have run.
+        crate::unix_utils::try_sendmsg(
+            self,
+            buf,
+            fds,
+            #[cfg(target_os = "linux")]
+            creds,
+        )
+        .map_err(Into::into)
+    }
 }
 
 impl<M> AsFd for WriteHalf<M>
@@ -270,8 +287,13 @@ impl<M> socket::UnixSocket for WriteHalf<M> where M: Mode {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::fds::{check_open, peer_closed, send_fd};
+    use crate::test_utils::fds::{check_open, fill, peer_closed, send_fd, try_write_fd, write_fd};
     use socket::IntoStd;
+    use std::{
+        io::Read,
+        pin::pin,
+        task::{Context, Waker},
+    };
 
     fn assert_send<T: Send>(_: &T) {}
 
@@ -358,6 +380,44 @@ mod tests {
         assert_eq!(&buf[..result.bytes_read()], b"ping");
         assert!(result.fds().is_empty());
         assert!(peer_closed(&kept));
+    }
+
+    /// zruntime makes a task that did a lot of I/O wait until other tasks have run. `write` waits
+    /// for that, but `try_write` doesn't.
+    #[test]
+    fn try_write_doesnt_wait_for_other_tasks() {
+        let (ours, mut theirs) = StdUnixStream::pair().unwrap();
+        let (_read, mut half) = Stream::<Shared>::try_from(ours).unwrap().split();
+
+        zruntime::block_on(async {
+            assert_eq!(write_fd(&mut half).await.unwrap(), 1);
+            let mut cx = Context::from_waker(Waker::noop());
+            // The peer reads each byte, so the socket always has room.
+            let waited = (0..1000).any(|_| {
+                theirs.read_exact(&mut [0]).unwrap();
+                let written = pin!(write_fd(&mut half)).poll(&mut cx);
+                written.map(Result::unwrap).is_pending()
+            });
+            assert!(waited);
+            assert_eq!(try_write_fd(&mut half).unwrap(), Some(1));
+        });
+    }
+
+    /// Once the socket is full, `try_write` writes nothing, and `write` waits until the peer reads.
+    #[test]
+    fn write_to_a_full_socket() {
+        let (ours, mut theirs) = StdUnixStream::pair().unwrap();
+        let len = fill(&ours);
+        let (_read, mut half) = Stream::<Shared>::try_from(ours).unwrap().split();
+        assert_eq!(try_write_fd(&mut half).unwrap(), None);
+
+        zruntime::block_on(async {
+            let mut write = pin!(write_fd(&mut half));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            theirs.read_exact(&mut vec![0; len]).unwrap();
+            assert_eq!(write.await.unwrap(), 1);
+        });
     }
 
     /// The peer of a read half that refuses file descriptors fails to send them, where the kernel

@@ -402,6 +402,32 @@ pub fn socket_xattr_supported() -> bool {
     supported
 }
 
+/// Send a message to a non-blocking Unix socket, as [`sendmsg`] does, unless it has no room.
+///
+/// The output is `None` if it has no room.
+#[doc(hidden)]
+pub fn try_sendmsg(
+    fd: impl AsFd,
+    buf: &[u8],
+    fds: &[impl AsFd],
+    #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
+) -> io::Result<Option<usize>> {
+    // Convert to BorrowedFd for zocket.
+    let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
+    let sent = sendmsg(
+        fd,
+        buf,
+        &fds,
+        #[cfg(target_os = "linux")]
+        creds,
+    );
+
+    match sent {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        sent => sent.map(Some),
+    }
+}
+
 /// Send a message to a Unix socket, including any file descriptors.
 ///
 /// This makes a single write, which may send only part of `buf`.

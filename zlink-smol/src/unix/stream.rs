@@ -176,8 +176,13 @@ impl socket::UnixSocket for WriteHalf {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::fds::{check_open, peer_closed, send_fd};
+    use crate::test_utils::fds::{check_open, fill, peer_closed, send_fd, try_write_fd, write_fd};
     use socket::IntoStd;
+    use std::{
+        io::Read,
+        pin::pin,
+        task::{Context, Waker},
+    };
 
     /// The std socket that a stream is given up as is open both ways.
     #[test]
@@ -225,6 +230,23 @@ mod tests {
         assert_eq!(&buf[..result.bytes_read()], b"ping");
         assert!(result.fds().is_empty());
         assert!(peer_closed(&kept));
+    }
+
+    /// Once the socket is full, `try_write` writes nothing, and `write` waits until the peer reads.
+    #[test]
+    fn write_to_a_full_socket() {
+        let (ours, mut theirs) = StdUnixStream::pair().unwrap();
+        let len = fill(&ours);
+        let (_read, mut half) = Stream::try_from(ours).unwrap().split();
+        assert_eq!(try_write_fd(&mut half).unwrap(), None);
+
+        smol::block_on(async {
+            let mut write = pin!(write_fd(&mut half));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            theirs.read_exact(&mut vec![0; len]).unwrap();
+            assert_eq!(write.await.unwrap(), 1);
+        });
     }
 
     /// The peer of a read half that refuses file descriptors fails to send them, where the kernel
