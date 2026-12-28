@@ -71,6 +71,8 @@
 //!   `ReadHalf::set_pass_fds`). The socket of a connection upgraded to another protocol stays as
 //!   the server set it (see `TakeOver`). Clients leave their sockets as they are, as whether a
 //!   client expects file descriptors changes from call to call.
+//! * A server closes the connection of a client that sends more file descriptors than the server
+//!   has room for. Clients could use up all those of the process otherwise (see `Server::run`).
 //! * A method that takes file descriptors has to cope with a call that comes with the wrong number
 //!   of them, and should answer it with the `org.varlink.service.InvalidParameter` error (see
 //!   [`interface`]).
@@ -93,10 +95,18 @@
 pub mod byte_stream;
 #[cfg(feature = "std")]
 mod credentials;
+#[cfg(all(feature = "std", feature = "server"))]
+mod fd_limit;
+#[cfg(all(feature = "std", feature = "server"))]
+pub(crate) use fd_limit::{FdLimit, FdUsage};
 #[cfg(all(feature = "handover", target_os = "linux"))]
 mod handover;
 #[cfg(all(feature = "handover", target_os = "linux"))]
 pub use handover::Handover;
+#[cfg(all(not(feature = "std"), feature = "server"))]
+mod no_fd_limit;
+#[cfg(all(not(feature = "std"), feature = "server"))]
+pub(crate) use no_fd_limit::{FdLimit, FdUsage};
 #[cfg(feature = "server")]
 mod peer_info;
 #[cfg(feature = "server")]

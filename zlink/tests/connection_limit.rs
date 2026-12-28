@@ -15,11 +15,12 @@ use std::{
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
     pin::pin,
+    time::Duration,
 };
 
 use fd_limit::{lowest_free_fd, set_fd_limit};
 use futures_util::{Stream, StreamExt, stream};
-use server_utils::{LOOK_INTERVAL, QUIET, with_server};
+use server_utils::{QUIET, with_server};
 use tokio::time::{sleep, timeout};
 use zlink::{
     MultiServer, Reply, Server,
@@ -128,6 +129,9 @@ async fn watch_and_stop_writing(
 
     Ok(replies)
 }
+
+/// How long a server waits before it looks for the same client again.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(zlink::Service)]
 struct ExampleService(Example);

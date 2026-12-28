@@ -10,13 +10,14 @@ use core::{
 };
 
 use super::{
-    NextStep, Replies, SetUp,
-    connection_limit::ConnectionLimit,
-    enqueue_item, listener,
+    NextStep, Replies, SetUp, enqueue_item, listener,
     service::{self, TakeOver, Upgraded},
     yield_now,
 };
-use crate::{Connection, connection::Socket};
+use crate::{
+    Connection,
+    connection::{FdLimit, FdUsage, Socket},
+};
 
 /// A server that serves each connection with a service of its own.
 ///
@@ -133,9 +134,9 @@ where
     /// listener stops accepting connections, the server returns once it's done with all of them.
     /// [`MultiServer::run_until`] stops it gracefully instead.
     ///
-    /// The server limits the number of its connections as [`Server::run`] does, and makes no
-    /// service for a connection beyond the limit. A client that leaves during a method call counts
-    /// until the method returns.
+    /// The server limits the number of file descriptors that its clients take up (see
+    /// [`Server::run`]). It makes no service for a connection that it has no room for. The
+    /// connection of a client that leaves during a method call counts until the method returns.
     ///
     /// If the listener fails to accept a connection, the server stops serving its connections as it
     /// does once the future given to [`MultiServer::run_until`] completes, and then returns the
@@ -184,6 +185,19 @@ where
     where
         Stop: Future<Output = ()>,
     {
+        self.serve(FdLimit::new(), stop).await
+    }
+
+    /// Run the server until `stop` completes (see [`MultiServer::run_until`]). `limit` applies to
+    /// all of its connections.
+    async fn serve<Stop>(
+        self,
+        limit: FdLimit,
+        stop: Stop,
+    ) -> crate::Result<MultiStopped<Listener, Make>>
+    where
+        Stop: Future<Output = ()>,
+    {
         let Self {
             mut listener,
             mut make_service,
@@ -197,6 +211,8 @@ where
             .into_iter()
             .map(|(mut conn, service)| {
                 Make::Service::take_in(&mut conn);
+                // The server serves these even if they go over the limit.
+                conn.read_mut().set_fd_usage(limit.new_usage());
 
                 Slot::Writing {
                     conn,
@@ -206,7 +222,6 @@ where
             })
             .collect();
         let mut stopped = false;
-        let mut limit = ConnectionLimit::new();
         let mut listener_closed = false;
         // The connection that the next round starts with. Some runtimes let a task do only so much
         // I/O before it yields, so a round may not get to all the connections.
@@ -321,12 +336,17 @@ where
             // What the round accepted is taken care of whether `stop` cut it short or not.
             match accepted {
                 Some(Ok(Some(mut conn))) => {
-                    if limit.has_room(slots.len()) {
+                    let mut usage = limit.new_usage();
+                    if usage.add(FdUsage::FDS_PER_CONNECTION) {
+                        conn.read_mut().set_fd_usage(usage);
                         Make::Service::take_in(&mut conn);
                         let service = make_service.make_service(&mut conn);
                         slots.push(Slot::Reading { conn, service });
                     } else {
-                        limit.refuse(conn);
+                        debug!(
+                            "There's no room for client {}. Closing its connection",
+                            conn.id()
+                        );
                     }
                     // The server yields once it has accepted a connection, as it does after a
                     // round in which a connection did something, so that a listener that always
@@ -515,11 +535,13 @@ where
         stream: Replies<Service::ReplyStream>,
     },
     /// Upgraded to another protocol, and served by the future that took the connection over. The
-    /// service is dropped once the future completes, as it is with the connection otherwise.
+    /// service is dropped once the future completes, as it is with the connection otherwise. The
+    /// file descriptors of the connection count until then.
     Upgraded {
         id: usize,
         taking_over: Pin<Box<TakingOver>>,
         _service: Service,
+        _usage: Option<FdUsage>,
     },
     /// Closed, or failed, and so done with.
     Closed,
@@ -596,7 +618,7 @@ where
                         return self;
                     }
                     let Slot::Writing {
-                        conn,
+                        mut conn,
                         service,
                         next,
                     } = mem::replace(self, Slot::Closed)
@@ -617,11 +639,13 @@ where
                         NextStep::Upgrade(state) if !stopped => {
                             let id = conn.id();
                             trace!("Client {} upgraded, handing over its socket", id);
+                            let usage = conn.read_mut().take_fd_usage();
                             let taking_over = Box::pin(take_over(state, Upgraded::new(conn)));
                             *self = Slot::Upgraded {
                                 id,
                                 taking_over,
                                 _service: service,
+                                _usage: usage,
                             };
                         }
                         NextStep::Upgrade(_) => debug!(
@@ -696,10 +720,14 @@ where
     }
 
     /// The connection and its service, if the connection waits for the next method call, as it
-    /// does between two calls.
+    /// does between two calls. The limit of the server doesn't apply to it any more.
     fn into_reading(self) -> Option<(Connection<Sock>, Service)> {
         match self {
-            Slot::Reading { conn, service } => Some((conn, service)),
+            Slot::Reading { mut conn, service } => {
+                conn.read_mut().take_fd_usage();
+
+                Some((conn, service))
+            }
             _ => None,
         }
     }
@@ -759,6 +787,8 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+    #[cfg(feature = "std")]
+    use crate::server::tests::sending_fds;
     use crate::{
         Call,
         connection::PeerInfo,
@@ -817,9 +847,11 @@ mod tests {
         );
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
         assert_eq!(calls.counted.get(), 1);
-        let [(conn, service)] = <[_; 1]>::try_from(stopped.connections).unwrap();
+        let [(mut conn, service)] = <[_; 1]>::try_from(stopped.connections).unwrap();
         // The call under way got its reply before the server stopped.
         assert_eq!(conn.write().write_half().written_data(), b"{}\0");
+        // The limit of the server doesn't apply to the connection any more.
+        assert!(conn.read_mut().take_fd_usage().is_none());
 
         // Another server serves the connection on with its service, starting with the call that
         // the first one read, and makes no service for it.
@@ -1030,6 +1062,23 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(gate.passed.get(), 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
+        let calls = Rc::new(Calls::stopping_after(0));
+        // All of the calls are there at once.
+        let connections = (0..3).map(|_| (sending_fds(), Stopping(calls.clone())));
+        let server = MultiServer::new(
+            Sockets(Some(VecDeque::new())),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        )
+        .with_connections(connections);
+        // Besides the connections, this has room for the file descriptors of a single call.
+        let limit = FdLimit::with_max_fds(16);
+        server.serve(limit, core::future::pending()).await.unwrap();
+        assert_eq!(calls.counted.get(), 3);
     }
 
     #[tokio::test]

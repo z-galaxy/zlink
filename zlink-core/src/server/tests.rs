@@ -10,6 +10,8 @@ use core::{
 use serde::Deserialize;
 
 use super::*;
+#[cfg(feature = "std")]
+use crate::test_utils::fds::fd;
 use crate::{
     Call, ReadyListener, Service,
     connection::{PeerInfo, socket::ReadHalf},
@@ -386,9 +388,11 @@ async fn stopped_server_gives_back_its_connections() {
     let server = Server::new(ReadyListener::new(socket), Stopping(calls.clone()));
     let stopped = server.run_until(calls.stop.raised()).await.unwrap();
     assert_eq!(calls.counted.get(), 1);
-    let [conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
+    let [mut conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
     // The call under way got its reply before the server stopped.
     assert_eq!(conn.write().write_half().written_data(), b"{}\0");
+    // The limit of the server doesn't apply to the connection any more.
+    assert!(conn.read_mut().take_fd_usage().is_none());
 
     // Another server serves the connection on, starting with the call that the first one read.
     Server::new(Sockets(Some(VecDeque::new())), stopped.service)
@@ -574,18 +578,13 @@ fn listener_with_a_backlog_lets_the_task_run_its_other_futures() {
     );
 }
 
+#[cfg(feature = "std")]
 #[tokio::test]
 async fn full_server_with_replies_to_send_closes_further_connections() {
     // The server has room for one client, which has a stream that always has the next reply ready.
     let stream: &[u8] = b"{\"method\":\"org.example.StreamEndlessly\",\"more\":true}\0";
-    let [streaming, further] = [&[stream][..], &[]].map(|reads| {
-        MockSocket::with_reads(
-            reads,
-            #[cfg(feature = "std")]
-            Vec::new(),
-        )
-        .staying_open()
-    });
+    let [streaming, further] =
+        [&[stream][..], &[]].map(|reads| MockSocket::with_reads(reads, Vec::new()).staying_open());
     let calls = Rc::new(Calls::stopping_after(0));
     let stop = poll_fn(|_| {
         if calls.streamed.get() < 100 {
@@ -599,7 +598,7 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
         &mut listener,
         &mut Stopping(calls.clone()),
         vec![Connection::new(streaming)],
-        ConnectionLimit::with_max_fds(0),
+        FdLimit::with_max_fds(0),
         stop,
     )
     .await
@@ -609,6 +608,24 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
     // the other client.
     assert!(given_back.is_empty(), "{given_back:?}");
     assert!(listener.0.is_none());
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
+    let calls = Rc::new(Calls::stopping_after(0));
+    Server::serve(
+        &mut Sockets(Some(VecDeque::new())),
+        &mut Stopping(calls.clone()),
+        // All of the calls are there at once.
+        (0..3).map(|_| sending_fds()).collect(),
+        // Besides the connections, this has room for the file descriptors of a single call.
+        FdLimit::with_max_fds(16),
+        core::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.counted.get(), 3);
 }
 
 #[tokio::test]
@@ -906,8 +923,19 @@ impl Calls {
     }
 }
 
+// The connection of a client that makes a `Count` call along with five file descriptors, and
+// leaves.
+#[cfg(feature = "std")]
+pub(super) fn sending_fds() -> Connection<MockSocket> {
+    let reads: &[&[u8]] = &[b"{\"method\":\"org.example.Count\"}\0"];
+    let fds = (0..5).map(|_| fd()).collect();
+
+    Connection::new(MockSocket::with_reads(reads, vec![fds]))
+}
+
 // Counts the calls that it handles, streams replies that never come, a single one that raises the
-// stop, or one after the other without end, and parks the upgraded connections.
+// stop, or one after the other without end, and parks the upgraded connections. It closes the file
+// descriptors that come with the calls.
 #[derive(Debug)]
 pub(super) struct Stopping(pub(super) Rc<Calls>);
 
@@ -927,6 +955,9 @@ pub(super) enum StoppingMethod {
 }
 
 impl Service<MockSocket> for Stopping {
+    #[cfg(feature = "std")]
+    const RECEIVES_FDS: bool = true;
+
     type MethodCall<'de> = StoppingMethod;
     type ReplyParams<'ser>
         = ()

@@ -81,7 +81,7 @@ impl<St> Replies<St> {
             };
             // The stream comes first, so that we don't look for the client while there's a reply
             // ready.
-            match select(self.next(), pin!(client_left)).await {
+            let reply = match select(self.next(), pin!(client_left)).await {
                 Either::Left((reply, _)) => {
                     if let Some(Err(Unfinished)) = &reply {
                         warn!(
@@ -90,20 +90,31 @@ impl<St> Replies<St> {
                         );
                     }
 
-                    return reply;
+                    reply
                 }
                 Either::Right((Ok(true), _)) => {
                     debug!("Client {} left before the final reply", id);
 
                     return Some(Err(Unfinished));
                 }
-                Either::Right((Ok(false), _)) => self.last_look = Some(Instant::now()),
+                Either::Right((Ok(false), _)) => {
+                    self.last_look = Some(Instant::now());
+
+                    continue;
+                }
                 Either::Right((Err(e), _)) => {
                     debug!("Error reading from client {}: {:?}", id, e);
 
                     return Some(Err(Unfinished));
                 }
+            };
+            if self.stream.is_none() {
+                // The service is done with the call and with the file descriptors that came with
+                // it.
+                conn.read_mut().count_fds();
             }
+
+            return reply;
         }
     }
 }
@@ -178,9 +189,13 @@ mod tests {
     use core::{future::Future, task::Waker};
 
     use futures_util::stream;
+    #[cfg(feature = "std")]
+    use serde::de::IgnoredAny;
 
     use super::*;
     use crate::{Reply, test_utils::mock_socket::MockSocket};
+    #[cfg(feature = "std")]
+    use crate::{connection::FdLimit, test_utils::fds::fd};
 
     #[test]
     fn client_that_stopped_writing_is_looked_for_once_per_interval() {
@@ -223,6 +238,31 @@ mod tests {
             matches!(next, Poll::Ready(Some(Err(Unfinished)))),
             "{next:?}"
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn fds_of_the_call_make_room_once_the_stream_gave_the_final_reply() {
+        let reads: [&[u8]; 1] = [b"{\"method\":\"org.example.Watch\",\"more\":true}\0"];
+        let fds = Vec::from([Vec::from([fd(), fd(), fd()])]);
+        let mut conn = Connection::new(MockSocket::with_reads(&reads, fds).staying_open());
+        conn.read_mut().set_receive_fds(true);
+        // This has room for 12. The connection takes up 2 of them.
+        let limit = FdLimit::with_max_fds(16);
+        conn.read_mut().set_fd_usage(limit.new_usage());
+        conn.receive_call::<IgnoredAny>().await.unwrap();
+
+        let replies = [Some(true), None].map(|continues| {
+            let reply = Reply::new(Some(())).set_continues(continues);
+
+            (Ok::<_, ()>(reply), Vec::new())
+        });
+        let mut replies = Replies::new(stream::iter(replies), true);
+        let mut rooms = Vec::new();
+        while replies.next_for(&mut conn).await.is_some() {
+            rooms.push(limit.room());
+        }
+        assert_eq!(rooms, [7, 10]);
     }
 
     #[tokio::test]

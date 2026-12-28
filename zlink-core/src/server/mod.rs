@@ -1,4 +1,3 @@
-mod connection_limit;
 #[cfg(all(feature = "handover", target_os = "linux"))]
 mod handover;
 mod in_turn;
@@ -15,7 +14,6 @@ mod interface;
 mod upgrade;
 
 use alloc::{boxed::Box, vec::Vec};
-use connection_limit::ConnectionLimit;
 use core::{
     fmt::Debug,
     future::{Future, poll_fn},
@@ -33,7 +31,12 @@ use replies::{Replies, Unfinished};
 use serde::Serialize;
 use service::{MethodReply, ReplyStreamItem, TakeOver, Upgraded};
 
-use crate::{Connection, Reply, call::Incoming, connection::Socket, varlink_service};
+use crate::{
+    Connection, Reply,
+    call::Incoming,
+    connection::{FdLimit, FdUsage, Socket},
+    varlink_service,
+};
 
 /// A server.
 ///
@@ -100,22 +103,43 @@ where
     /// the listener stops accepting connections, the server returns once it's done with all of
     /// them, including the upgraded ones. [`Server::run_until`] stops it gracefully instead.
     ///
-    /// # Number of connections
+    /// # Limit on file descriptors
     ///
-    /// The server limits the number of connections that it serves at once (`std` only), so that its
-    /// clients can't use up the file descriptors of the process when they connect. It closes the
-    /// connections of further clients until others leave, as the Varlink specification recommends.
-    /// It may also refuse a client right after another one left, as it may not know that yet.
+    /// The server limits the number of file descriptors that its clients take up (`std` only).
+    /// Otherwise, they could use up all those of the process. This is what counts:
     ///
-    /// The limit is three eighths of the number of file descriptors that the process can have open
-    /// (`RLIMIT_NOFILE`) when the server starts to run. That number is usually 1024 on Linux, which
-    /// makes 384 connections. If your service has more clients at once, raise `RLIMIT_NOFILE`
-    /// before you run the server. The connections that you give to the server count too, but it
-    /// serves all of them (see [`Server::with_connections`]).
+    /// * Each connection counts as two: its socket, and the pidfd that comes with the credentials
+    ///   of the client.
+    /// * Each file descriptor that a client sends counts as one until the method that gets it
+    ///   returns. If the method streams its replies, it counts until the stream ends. If the method
+    ///   upgrades the connection to another protocol, it counts until that protocol ends.
     ///
-    /// The limit counts neither the file descriptors that your service opens or receives from its
-    /// clients, nor the connections of other servers in the process. If these use up the rest, the
-    /// server fails to accept the next connection, and returns the error.
+    /// All clients together can take up three quarters of `RLIMIT_NOFILE`, the number of file
+    /// descriptors that the process can have open. The server reads `RLIMIT_NOFILE` when it starts
+    /// to run.
+    ///
+    /// `RLIMIT_NOFILE` is usually 1024 on Linux. That makes 384 connections if the clients send no
+    /// file descriptors. If your service has more clients at once, or gets many file descriptors
+    /// from them, raise `RLIMIT_NOFILE` before you run the server.
+    ///
+    /// The server closes the connections that go over the limit. These are the connections of:
+    ///
+    /// * further clients, until others leave. The Varlink specification recommends that. The server
+    ///   may also refuse a client right after another one left, because it may not know that yet.
+    /// * clients that send more file descriptors than there's room for.
+    ///
+    /// The connections that you give to the server count too, but it serves all of them (see
+    /// [`Server::with_connections`]).
+    ///
+    /// The limit doesn't count the file descriptors that:
+    ///
+    /// * your service opens
+    /// * your service receives over an upgraded connection
+    /// * your service keeps once a method is done
+    /// * other servers in the process take up
+    ///
+    /// If these use up the rest, the server fails to accept the next connection, and returns the
+    /// error.
     ///
     /// # Caveats
     ///
@@ -181,9 +205,13 @@ where
             connections,
         } = self;
         Service::set_up_listener(&listener);
-        let limit = ConnectionLimit::new();
-        let connections =
+        let limit = FdLimit::new();
+        let mut connections =
             Self::serve(&mut listener, &mut service, connections, limit, stop).await?;
+        for conn in &mut connections {
+            // The limit is only for connections of this server.
+            conn.read_mut().take_fd_usage();
+        }
 
         Ok(Stopped {
             listener,
@@ -192,14 +220,16 @@ where
         })
     }
 
-    /// Serve `connections`, along with those that `listener` accepts, up to `limit`, with `service`
-    /// until `stop` completes or the listener and all of the connections are closed, and give back
-    /// the connections that are between two method calls by then.
+    /// Serve `connections`, along with those that `listener` accepts, with `service`. `limit`
+    /// applies to all of them.
+    ///
+    /// This ends once `stop` completes, or once the listener and all of the connections are closed.
+    /// The output is the connections that are between two method calls by then.
     async fn serve<Stop>(
         listener: &mut Listener,
         service: &mut Service,
         connections: Vec<Connection<Listener::Socket>>,
-        mut limit: ConnectionLimit,
+        limit: FdLimit,
         stop: Stop,
     ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
@@ -224,15 +254,18 @@ where
         let mut background = Vec::with_capacity(connections.len());
         for mut conn in connections {
             Service::take_in(&mut conn);
+            // The server serves these even if they go over the limit.
+            conn.read_mut().set_fd_usage(limit.new_usage());
             // What the connection still has to write goes before its next method call.
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
         }
         let mut accepting = pin!(accept(listener));
         let mut listener_closed = false;
-        // The connection that the server accepted last, until it has room for it, and how many more
-        // turns the others get before the server closes it.
-        let mut accepted = None;
+        // The connection that the server accepted last, and the counter for its file descriptors.
+        // It stays here until there's room for it. The server closes it if there's still no room
+        // once the others had `turns_left` more turns.
+        let mut accepted: Option<(Box<Connection<_>>, FdUsage)> = None;
         let mut turns_left = 0;
         // The futures that wait for the next reply of each stream, and hold its connection
         // meanwhile. They're kept as the reads are.
@@ -261,14 +294,18 @@ where
 
                 false
             });
-            if let Some(conn) = accepted.take() {
-                if limit.has_room(reads.len() + reply_streams.len() + background.len()) {
+            if let Some((mut conn, mut usage)) = accepted.take() {
+                if usage.add(FdUsage::FDS_PER_CONNECTION) {
+                    conn.read_mut().set_fd_usage(usage);
                     reads.push(Box::pin(read_call(conn, &give_back)));
                 } else if turns_left == 0 {
-                    limit.refuse(*conn);
+                    debug!(
+                        "There's no room for client {}. Closing its connection",
+                        conn.id()
+                    );
                 } else {
                     turns_left -= 1;
-                    accepted = Some(conn);
+                    accepted = Some((conn, usage));
                 }
             }
             if listener_closed
@@ -326,7 +363,7 @@ where
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            accepted = Some(Box::new(conn));
+                            accepted = Some((Box::new(conn), limit.new_usage()));
                             // That's one more than the reads get in a row, so that the reply
                             // streams get one too.
                             turns_left = MAX_READS_IN_A_ROW + 1;
@@ -640,6 +677,8 @@ where
         // full.
         (Some(Ok(())), NextStep::Upgrade(state)) => {
             trace!("Client {} upgraded, handing over its socket", id);
+            // The file descriptors of the connection count until the state is done with it.
+            let _usage = conn.read_mut().take_fd_usage();
             let serving = pin!(state.take_over(Upgraded::new(*conn)));
             unless_given_back(serving, give_back).await;
             trace!("Done serving upgraded client {}", id);
@@ -706,6 +745,10 @@ where
             return None;
         }
     };
+    if !matches!(handled, Ok(NextStep::Stream(_) | NextStep::Upgrade(_))) {
+        // The service is done with the call and with the file descriptors that came with it.
+        conn.read_mut().count_fds();
+    }
 
     handled
         .inspect_err(|e| warn!("Error writing to client {}: {:?}", id, e))
