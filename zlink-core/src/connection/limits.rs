@@ -1,7 +1,13 @@
 //! The limits on what the connections of a server take up.
 
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use core::{
+    panic::AssertUnwindSafe,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    task::{Context, Poll},
+};
+
+use futures_util::task::AtomicWaker;
 
 use super::SMALL_BUFFER_SIZE;
 use crate::unix_utils::max_open_fds;
@@ -15,6 +21,8 @@ use crate::unix_utils::max_open_fds;
 pub(crate) struct Limits {
     /// The limit on the file descriptors of the process.
     fds: Limit,
+    /// The limit on the file descriptors of replies that the clients haven't read yet.
+    unread_fds: Limit,
     /// The limit on the memory that messages take up, in bytes.
     memory: Limit,
 }
@@ -34,6 +42,7 @@ impl Limits {
     pub(crate) fn new_usage(&mut self, user: Option<u32>) -> Usage {
         Usage {
             fds: self.fds.new_count(user),
+            unread_fds: self.unread_fds.new_count(user),
             memory: self.memory.new_count(user),
         }
     }
@@ -42,9 +51,17 @@ impl Limits {
     pub(crate) fn with_max_fds(max_fds: usize) -> Self {
         // The remaining quarter is for the service. There's always room for one connection.
         let fds = (max_fds - max_fds / 4).max(Usage::FDS_PER_CONNECTION);
+        // Only Linux limits the file descriptors that are sent but not read yet. `RLIMIT_NOFILE`
+        // applies to all those that the processes of a user have sent.
+        let unread_fds = if cfg!(any(target_os = "linux", target_os = "android")) {
+            fds
+        } else {
+            usize::MAX
+        };
 
         Self {
             fds: Limit::new("file descriptors (see `RLIMIT_NOFILE`)", fds),
+            unread_fds: Limit::new("unread file descriptors (see `RLIMIT_NOFILE`)", unread_fds),
             memory: Limit::new("bytes of memory", MAX_MEMORY),
         }
     }
@@ -62,6 +79,12 @@ impl Limits {
     #[cfg(test)]
     pub(crate) fn room(&self) -> usize {
         self.fds.total.room()
+    }
+
+    /// The number of further file descriptors that all clients together can leave unread.
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn room_for_unread_fds(&self) -> usize {
+        self.unread_fds.total.room()
     }
 
     /// How many more bytes of memory the messages of all clients together can take up.
@@ -85,6 +108,10 @@ pub(crate) struct Usage {
     /// it also counts the sockets that it sent, because it keeps them open until the connection
     /// ends.
     pub(super) fds: Count,
+    /// The number of file descriptors of replies that the client hasn't read yet.
+    ///
+    /// Only the write half counts these. They count from when a flush starts to write them.
+    pub(super) unread_fds: Count,
     /// The size of the buffer, if it's larger than [`SMALL_BUFFER_SIZE`].
     ///
     /// The read half counts its buffer all the time. The write half counts its buffer from when a
@@ -110,11 +137,21 @@ impl Usage {
         self.memory.set(Self::memory_of_buffer(size));
     }
 
-    /// The counters for the other half of the connection. They start at zero.
-    pub(super) fn of_other_half(&self) -> Self {
+    /// Wait until the clients of the user leave enough room for the file descriptors of another
+    /// reply.
+    ///
+    /// The server waits for this before it has the service make a reply. Otherwise, the reply would
+    /// have to wait with its file descriptors open, and there may be no room for these either.
+    pub(crate) fn poll_room_for_reply(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.unread_fds.poll_third(cx)
+    }
+
+    /// Further counters for the same connection. They start at zero.
+    pub(super) fn another(&self) -> Self {
         Self {
-            fds: self.fds.of_other_half(),
-            memory: self.memory.of_other_half(),
+            fds: self.fds.another(),
+            unread_fds: self.unread_fds.another(),
+            memory: self.memory.another(),
         }
     }
 
@@ -133,8 +170,7 @@ impl Usage {
 #[derive(Debug)]
 pub(super) struct Count {
     amount: usize,
-    /// How much all connections of the same user take up. It's `None` if the user isn't known.
-    by_user: Option<Arc<AtomicUsize>>,
+    user: Arc<User>,
     total: Arc<Total>,
 }
 
@@ -167,6 +203,34 @@ impl Count {
         true
     }
 
+    /// Wait until there's room for this amount in all.
+    ///
+    /// This only waits for the other connections of the same user. It completes once these take up
+    /// nothing, even if there's still no room then.
+    pub(super) fn poll_room(&self, amount: usize, cx: &mut Context<'_>) -> Poll<()> {
+        if self.has_room(amount) {
+            return Poll::Ready(());
+        }
+
+        self.poll_others_of_user(cx)
+    }
+
+    /// Wait until the user takes up a third of its share at most.
+    ///
+    /// Like [`Self::poll_room`], this only waits for the other connections of the same user.
+    fn poll_third(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.user.amount.load(Relaxed) <= self.share() / 3 {
+            return Poll::Ready(());
+        }
+
+        self.poll_others_of_user(cx)
+    }
+
+    /// Whether there's room for this amount in all.
+    pub(super) fn has_room(&self, amount: usize) -> bool {
+        amount.saturating_sub(self.amount) <= self.room()
+    }
+
     /// The amount that counts.
     pub(super) fn amount(&self) -> usize {
         self.amount
@@ -181,32 +245,51 @@ impl Count {
         // subtract.
         let change = amount.wrapping_sub(self.amount);
         self.total.amount.fetch_add(change, Relaxed);
-        if let Some(by_user) = &self.by_user {
-            by_user.fetch_add(change, Relaxed);
-        }
+        self.user.amount.fetch_add(change, Relaxed);
+        let makes_room = amount < self.amount;
         self.amount = amount;
+        if makes_room {
+            self.total.waiting.wake();
+        }
     }
 
-    /// The count for the other half of the connection. It starts at zero.
-    fn of_other_half(&self) -> Self {
+    /// Another count for the same connection. It starts at zero.
+    fn another(&self) -> Self {
         Self {
             amount: 0,
-            by_user: self.by_user.clone(),
+            user: self.user.clone(),
             total: self.total.clone(),
         }
     }
 
+    /// Wait for the other connections of the same user to make room.
+    ///
+    /// This is ready if they take up nothing. They can't make room then.
+    fn poll_others_of_user(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.user.amount.load(Relaxed) == self.amount {
+            return Poll::Ready(());
+        }
+        self.total.waiting.register(cx.waker());
+
+        Poll::Pending
+    }
+
     /// How much more there's room for.
     fn room(&self) -> usize {
-        let Some(by_user) = &self.by_user else {
-            return self.total.room();
-        };
-        // The clients of one user can take up three quarters of what the others leave.
-        let by_user = by_user.load(Relaxed);
-        let by_others = self.total.amount.load(Relaxed) - by_user;
-        let left = self.total.limit.saturating_sub(by_others);
+        self.share().saturating_sub(self.user.amount.load(Relaxed))
+    }
 
-        (left - left / 4).saturating_sub(by_user)
+    /// How much all connections of the user can take up.
+    ///
+    /// For a known user, that's three quarters of what the others leave.
+    fn share(&self) -> usize {
+        let by_others = self.total.amount.load(Relaxed) - self.user.amount.load(Relaxed);
+        let left = self.total.limit.saturating_sub(by_others);
+        if !self.user.is_known {
+            return left;
+        }
+
+        left - left / 4
     }
 }
 
@@ -221,8 +304,9 @@ impl Drop for Count {
 #[derive(Debug)]
 struct Limit {
     total: Arc<Total>,
-    /// How much the connections of each user take up.
-    by_user: BTreeMap<u32, Arc<AtomicUsize>>,
+    /// How much the connections of each user take up. Those whose user isn't known come under
+    /// `None`.
+    by_user: BTreeMap<Option<u32>, Arc<User>>,
 }
 
 impl Limit {
@@ -234,6 +318,7 @@ impl Limit {
                 limit,
                 amount: AtomicUsize::new(0),
                 reached: AtomicBool::new(false),
+                waiting: AssertUnwindSafe(AtomicWaker::new()),
             }),
             by_user: BTreeMap::new(),
         }
@@ -243,14 +328,28 @@ impl Limit {
     fn new_count(&mut self, user: Option<u32>) -> Count {
         // Forget the users without connections. Each connection shares the count of its user.
         self.by_user
-            .retain(|_, amount| Arc::strong_count(amount) > 1);
+            .retain(|_, by_user| Arc::strong_count(by_user) > 1);
+        let by_user = self.by_user.entry(user).or_insert_with(|| {
+            Arc::new(User {
+                is_known: user.is_some(),
+                amount: AtomicUsize::new(0),
+            })
+        });
 
         Count {
             amount: 0,
-            by_user: user.map(|user| self.by_user.entry(user).or_default().clone()),
+            user: by_user.clone(),
             total: self.total.clone(),
         }
     }
+}
+
+/// The number of file descriptors, or of bytes of memory, that all connections of one user take up.
+#[derive(Debug)]
+struct User {
+    /// Whether we know who this is. If not, the share is all that the other users leave.
+    is_known: bool,
+    amount: AtomicUsize,
 }
 
 /// The number of file descriptors, or of bytes of memory, that all connections of a server take up.
@@ -262,8 +361,14 @@ struct Total {
     amount: AtomicUsize,
     /// Whether a connection reached the limit already.
     reached: AtomicBool,
+    /// The task of the server, if some of its connections wait for room.
+    ///
+    /// `AtomicWaker` isn't unwind safe. Without the wrapper, the connections wouldn't be either. A
+    /// server can't go on after a panic, so no task waits for room then.
+    waiting: AssertUnwindSafe<AtomicWaker>,
 }
 
+#[cfg(test)]
 impl Total {
     /// How much more there's room for.
     fn room(&self) -> usize {
@@ -278,6 +383,8 @@ const MAX_MEMORY: usize = 512 * 1024 * 1024;
 mod tests {
     use alloc::vec::Vec;
     use core::iter;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use core::task::Waker;
 
     use super::*;
 
@@ -355,6 +462,50 @@ mod tests {
             assert_eq!(connect(&mut limits, Some(user)).len(), 288);
         }
         assert_eq!(limits.fds.by_user.len(), 2);
+    }
+
+    // Only Linux limits the file descriptors that are sent but not read yet.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn next_reply_waits_while_the_user_leaves_more_than_a_third_of_its_share_unread() {
+        // This has room for 12. The share of the user is 9 of these, or 6 if another user takes up
+        // four.
+        for (by_other_user, third) in [(0, 3), (4, 2)] {
+            let mut limits = Limits::with_max_fds(16);
+            let mut other = limits.new_usage(Some(2));
+            assert!(other.unread_fds.add(by_other_user));
+            let [mut first, mut second, next] = [(); 3].map(|_| limits.new_usage(Some(1)));
+            assert!(first.unread_fds.add(third - 1));
+            assert!(second.unread_fds.add(1));
+            assert!(is_ready_for_reply(&next));
+
+            assert!(second.unread_fds.add(1));
+            assert!(!is_ready_for_reply(&next));
+            second.unread_fds.set(0);
+            assert!(is_ready_for_reply(&next));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn next_reply_waits_for_no_other_user() {
+        let mut limits = Limits::with_max_fds(16);
+        let [mut usage, mut other] = [1, 2].map(|user| limits.new_usage(Some(user)));
+        // This leaves 3. All of them are the share of the user then, and a third of that is 1.
+        assert!(other.unread_fds.add(9));
+        assert!(is_ready_for_reply(&usage));
+
+        // The connection doesn't wait for itself either.
+        assert!(usage.unread_fds.add(2));
+        assert!(is_ready_for_reply(&usage));
+    }
+
+    /// Whether the server has the service make another reply for the connection of `usage`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn is_ready_for_reply(usage: &Usage) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+
+        usage.poll_room_for_reply(&mut cx).is_ready()
     }
 
     /// Connect clients of `user` until `limits` have no room for more. The output counts them.

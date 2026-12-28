@@ -11,6 +11,7 @@
 //!     "receivedCredentials": { "pid": 4242, "uid": 1000, "gid": 100 },
 //!     "unwritten": "eyJwYXJhbWV0ZXJzIjp7fX0A",
 //!     "unwrittenFds": [{ "offset": 0, "len": 18, "count": 1 }],
+//!     "numUnreadFds": 2,
 //!     "unansweredCalls": [true, false],
 //!     "service": { "calls": 3 }
 //! }
@@ -30,6 +31,8 @@
 //! * `unwrittenFds`: the lists of file descriptors that go with what was enqueued, in the order of
 //!   their messages, each the position of its message in what was enqueued, the length of the
 //!   message and its count of file descriptors.
+//! * `numUnreadFds`: how many file descriptors were sent that the peer may not have read yet. The
+//!   records of zlink 0.11.1 and earlier don't have it.
 //! * `unansweredCalls`: a boolean for each call that the connection made and that still has replies
 //!   to be received, in the order of the calls: `false` if the connection knows that the call
 //!   didn't set `more`, so that no reply to it may continue, and `true` otherwise. It's absent from
@@ -98,6 +101,10 @@ where
             .map_while(|index| write.calls.more(index))
             .collect();
         let received_credentials = read.take_received_credentials();
+        #[cfg(feature = "server")]
+        let num_unread_fds = write.num_unread_fds;
+        #[cfg(not(feature = "server"))]
+        let num_unread_fds = 0;
         let (read, unreceived, unreceived_fds) = read.into_unreceived();
         let (write, unwritten, unwritten_fds) = write.into_unwritten();
         let socket = S::join(read, write)?.into_std()?;
@@ -109,6 +116,7 @@ where
             received_credentials,
             unwritten,
             unwritten_fds,
+            num_unread_fds,
             unanswered_calls,
             service: None,
         })
@@ -144,6 +152,7 @@ where
             received_credentials,
             unwritten,
             unwritten_fds,
+            num_unread_fds,
             unanswered_calls,
             service: _,
         } = handover;
@@ -162,6 +171,13 @@ where
             received_credentials,
         );
         let mut write = WriteConnection::with_unwritten(write, id, unwritten, unwritten_fds);
+        #[cfg(feature = "server")]
+        {
+            write.num_unread_fds = num_unread_fds;
+        }
+        // Only a server counts them.
+        #[cfg(not(feature = "server"))]
+        let _ = num_unread_fds;
         for more in unanswered_calls {
             write.calls.add(more);
         }
@@ -199,6 +215,8 @@ pub struct Handover {
     unwritten: Vec<u8>,
     /// The file descriptors of the messages of `unwritten`, positioned in it.
     unwritten_fds: VecDeque<MessageFds>,
+    /// How many file descriptors were sent that the peer may not have read yet.
+    num_unread_fds: usize,
     /// A boolean for each call that the connection made and that still has replies to be received,
     /// in the order of the calls: `false` if the connection knows that the call didn't set `more`,
     /// so that no reply to it may continue, and `true` otherwise.
@@ -253,6 +271,7 @@ impl Handover {
             received_credentials,
             unwritten: Cow::Borrowed(&self.unwritten),
             unwritten_fds: unwritten_fds.collect(),
+            num_unread_fds: self.num_unread_fds,
             unanswered_calls: Cow::Borrowed(&self.unanswered_calls),
             service: self.service.as_deref(),
         }
@@ -331,6 +350,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
         received_credentials,
         unwritten,
         unwritten_fds: unwritten_lists,
+        num_unread_fds,
         unanswered_calls,
         service,
     } = serde_json::from_slice(record).map_err(|_| malformed())?;
@@ -397,6 +417,7 @@ fn parse(record: &[u8], fds: Vec<OwnedFd>) -> io::Result<Handover> {
         received_credentials,
         unwritten: unwritten.into_owned(),
         unwritten_fds,
+        num_unread_fds,
         unanswered_calls: unanswered_calls.into_owned(),
         service: service.map(ToOwned::to_owned),
     })
@@ -414,6 +435,8 @@ struct Record<'h> {
     #[serde(with = "in_base64")]
     unwritten: Cow<'h, [u8]>,
     unwritten_fds: Vec<UnwrittenFds>,
+    #[serde(default)]
+    num_unread_fds: usize,
     #[serde(default)]
     unanswered_calls: Cow<'h, [bool]>,
     #[serde(

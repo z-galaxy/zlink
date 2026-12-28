@@ -15,7 +15,10 @@ use futures_util::{
 };
 
 use super::service::ReplyStreamItem;
-use crate::{Connection, connection::Socket};
+use crate::{
+    Connection,
+    connection::{Socket, Usage},
+};
 
 /// The replies that a method call gets from the stream that its method returned, as the Varlink
 /// specification has them be.
@@ -30,6 +33,8 @@ pub(super) struct Replies<St> {
     stream: Option<St>,
     /// Whether the call set `more`.
     more: bool,
+    /// Tells when there's room for the next reply. It's `None` if the server has no limits.
+    usage: Option<Usage>,
     /// When we last looked for the client and found it there, if we did.
     ///
     /// We keep it here because `MultiServer` starts to wait for the next reply anew each time that
@@ -39,10 +44,13 @@ pub(super) struct Replies<St> {
 
 impl<St> Replies<St> {
     /// The replies to a call, which set `more` or not, from `stream`.
-    pub(super) fn new(stream: St, more: bool) -> Self {
+    ///
+    /// `usage` is further counters for the connection of the client, if the server has limits.
+    pub(super) fn new(stream: St, more: bool, usage: Option<Usage>) -> Self {
         Self {
             stream: Some(stream),
             more,
+            usage,
             last_look: None,
         }
     }
@@ -125,12 +133,17 @@ where
 {
     type Item = Result<ReplyStreamItem<Params, Error>, Unfinished>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(stream) = &mut self.stream else {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(stream) = &mut this.stream else {
             return Poll::Ready(None);
         };
+        // The stream makes the next reply, with its file descriptors, only once there's room.
+        if let Some(usage) = &this.usage {
+            ready!(usage.poll_room_for_reply(cx));
+        }
         let Some(item) = ready!(stream.poll_next_unpin(cx)) else {
-            self.stream = None;
+            this.stream = None;
 
             return Poll::Ready(Some(Err(Unfinished)));
         };
@@ -139,13 +152,13 @@ where
         #[cfg(not(feature = "std"))]
         let reply = item;
         let continues = matches!(&reply, Ok(reply) if reply.continues() == Some(true));
-        let reply = if self.more {
+        let reply = if this.more {
             reply
         } else {
             reply.map(|reply| reply.set_continues(None))
         };
-        if !self.more || !continues {
-            self.stream = None;
+        if !this.more || !continues {
+            this.stream = None;
         }
 
         #[cfg(feature = "std")]
@@ -186,13 +199,19 @@ impl Instant {
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
+    #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+    use core::cell::Cell;
     use core::{future::Future, task::Waker};
 
+    #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+    use futures_util::FutureExt;
     use futures_util::stream;
     #[cfg(feature = "std")]
     use serde::de::IgnoredAny;
 
     use super::*;
+    #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+    use crate::test_utils::fds::file;
     use crate::{Reply, test_utils::mock_socket::MockSocket};
     #[cfg(feature = "std")]
     use crate::{connection::Limits, test_utils::fds::fd};
@@ -200,7 +219,7 @@ mod tests {
     #[test]
     fn client_that_stopped_writing_is_looked_for_once_per_interval() {
         let mut conn = Connection::new(MockSocket::with_responses(&[]));
-        let mut replies = Replies::new(stream::pending::<ReplyStreamItem<(), ()>>(), true);
+        let mut replies = Replies::new(stream::pending::<ReplyStreamItem<(), ()>>(), true, None);
         let mut cx = Context::from_waker(Waker::noop());
         let mut num_looks = |replies: &mut Replies<_>| {
             // `MultiServer` starts to wait anew each time that it accepts a connection.
@@ -230,7 +249,7 @@ mod tests {
         let fds = Vec::from([Vec::new(), Vec::from([fd])]);
         let mut conn = Connection::new(MockSocket::with_reads(&reads, fds));
         conn.read_mut().set_receive_fds(true);
-        let mut replies = Replies::new(stream::pending::<ReplyStreamItem<(), ()>>(), true);
+        let mut replies = Replies::new(stream::pending::<ReplyStreamItem<(), ()>>(), true, None);
 
         let mut next = pin!(replies.next_for(&mut conn));
         let mut cx = Context::from_waker(Waker::noop());
@@ -260,12 +279,43 @@ mod tests {
 
             (Ok::<_, ()>(reply), Vec::new())
         });
-        let mut replies = Replies::new(stream::iter(replies), true);
+        let mut replies = Replies::new(stream::iter(replies), true, conn.another_usage());
         let mut rooms = Vec::new();
         while replies.next_for(&mut conn).await.is_some() {
             rooms.push(limits.room());
         }
         assert_eq!(rooms, [7, 10]);
+    }
+
+    // Only Linux limits the file descriptors that are sent but not read yet.
+    #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn stream_makes_the_next_reply_only_once_there_is_room_for_it() {
+        // This has room for 12.
+        let mut limits = Limits::with_max_fds(16);
+        let mut conn = Connection::new(MockSocket::with_responses(&[]).staying_open());
+        conn.set_usage(limits.new_usage(None));
+        let num_made = Cell::new(0);
+        let replies = stream::repeat_with(|| {
+            num_made.set(num_made.get() + 1);
+            let reply = Reply::new(Some(())).set_continues(Some(true));
+
+            (Ok::<_, ()>(reply), Vec::new())
+        });
+        let mut replies = Replies::new(replies, true, conn.another_usage());
+        assert!(replies.next_for(&mut conn).now_or_never().is_some());
+
+        {
+            // Another client leaves more than a third of these unread.
+            let mut other = Connection::new(MockSocket::with_responses(&[]).never_read());
+            other.set_usage(limits.new_usage(None));
+            let files = (0..5).map(|_| file().into()).collect();
+            other.enqueue(&Reply::<()>::new(None), files).unwrap();
+            assert!(other.flush_to_client().now_or_never().is_none());
+            assert!(replies.next_for(&mut conn).now_or_never().is_none());
+            assert_eq!(num_made.get(), 1);
+        }
+        assert!(replies.next_for(&mut conn).now_or_never().is_some());
     }
 
     #[tokio::test]
@@ -322,7 +372,7 @@ mod tests {
             reply
         });
 
-        Replies::new(stream::iter(replies), more)
+        Replies::new(stream::iter(replies), more, None)
             .map(|item| {
                 let reply = item?;
                 #[cfg(feature = "std")]

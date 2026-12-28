@@ -177,8 +177,14 @@ connections. The server knows the users of the clients that connect over Unix do
 On macOS, `RLIMIT_NOFILE` is usually 256. That makes 96 connections, or 72 if all clients are of one
 user.
 
-If your service has more clients at once, or gets many file descriptors from them, raise
-`RLIMIT_NOFILE` before you run the server. In a systemd unit, `LimitNOFILE=` does that.
+On Linux, a server also limits how many file descriptors of replies the clients leave unread. This
+limit is as large as the one above, and each user can have the same share of it. Linux has such a
+limit too, for all processes of a user together. Beyond that, replies with file descriptors fail.
+While the clients of a user leave more than a third of the user's share unread, the server handles
+no further calls of that user.
+
+If your service has more clients at once, or passes many file descriptors, raise `RLIMIT_NOFILE`
+before you run the server. In a systemd unit, `LimitNOFILE=` does that.
 
 ### How large messages can be
 
@@ -599,6 +605,12 @@ the replies of a [streaming method](#streaming-methods) send file descriptors th
 keeps, since the stream can't borrow from the interface. [`Fd`] describes the kinds of file
 descriptors that can be sent.
 
+On Linux, the server waits until a client has read the file descriptors of a reply before it sends
+that client another one. It serves the other clients meanwhile. With Tokio, the runtime needs its
+timers for that. Without them, the server panics at the first reply with file descriptors.
+`#[tokio::main]` and `zlink::tokio::block_on` enable them. If you build the runtime yourself, call
+[`enable_all`].
+
 ## Upgrading connections
 
 Some calls are better served by a protocol other than JSON messages, for example to stream large
@@ -848,4 +860,5 @@ the interfaces, by handing every call to the field it is for, and answering the 
 [`LocalSet`]: https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html
 [`LocalRuntime`]: https://docs.rs/tokio/latest/tokio/runtime/struct.LocalRuntime.html
 [`Fd`]: https://docs.rs/zlink/latest/zlink/struct.Fd.html
+[`enable_all`]: https://docs.rs/tokio/latest/tokio/runtime/struct.Builder.html#method.enable_all
 [uapi-listening]: https://uapi-group.org/specifications/specs/varlink/#listening-sockets-and-access-control

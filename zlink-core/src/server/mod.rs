@@ -157,6 +157,27 @@ where
     /// If these use up the rest, the server fails to accept the next connection, and returns the
     /// error.
     ///
+    /// # Limit on unread file descriptors
+    ///
+    /// Linux limits how many file descriptors the processes of a user can have sent that the
+    /// receivers haven't read yet. That limit is `RLIMIT_NOFILE` too. Beyond it, replies with file
+    /// descriptors fail, unless the service is privileged.
+    ///
+    /// To stay within it, the server also limits how many file descriptors of replies the clients
+    /// leave unread (Linux and `std` only). This limit is as large as the one on the file
+    /// descriptors that clients take up, and each user can have the same share of it. The server
+    /// waits for clients to read, so that the replies stay within the limit:
+    ///
+    /// * After a reply with file descriptors, it waits until the client has read them. Only then
+    ///   does it send the next reply of a stream, or handle the next call of that client.
+    /// * While the clients of a user leave more than a third of the user's share unread, it handles
+    ///   no further calls of that user. The streams of that user wait too.
+    ///
+    /// The server goes on to serve the other clients meanwhile. If there's no room for the file
+    /// descriptors of a reply even so, it closes the connection. The clients of other users can
+    /// cause that, because the server doesn't wait for them. If your service sends many file
+    /// descriptors to several users at once, raise `RLIMIT_NOFILE` before you run the server.
+    ///
     /// # Limits on memory
     ///
     /// A method call can take up 16 MiB at most. Services that use systemd's `sd-varlink` have the
@@ -177,6 +198,12 @@ where
     /// The limit doesn't count the memory that your service takes up, such as for the parameters
     /// of a method call.
     ///
+    /// # Panics
+    ///
+    /// On Linux with Tokio, the server panics at the first reply with file descriptors if the
+    /// timers of the runtime aren't enabled. `#[tokio::main]` and
+    /// [`tokio::runtime::Builder::enable_all`] enable them.
+    ///
     /// # Caveats
     ///
     /// Due to [a bug in the rust compiler][abrc], the future returned by this method can not be
@@ -194,6 +221,7 @@ where
     ///
     /// Most importantly, this is most likely a temporary issue and will be fixed in the future. 😊
     ///
+    /// [`tokio::runtime::Builder::enable_all`]: https://docs.rs/tokio/latest/tokio/runtime/struct.Builder.html#method.enable_all
     /// [abrc]: https://github.com/rust-lang/rust/issues/100013
     /// [`tokio::runtime::LocalRuntime`]: https://docs.rs/tokio/latest/tokio/runtime/struct.LocalRuntime.html
     /// [`tokio::task::LocalSet`]: https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html
@@ -480,7 +508,7 @@ where
                                     debug!("Error writing to client {}: {:?}", id, e);
                                 }
                                 // The next reply waits until the client has made room for this
-                                // one.
+                                // one, and has read its file descriptors.
                                 None => {
                                     let next = NextStep::Stream(replies);
                                     let writing = write_rest(conn, next, &give_back);
@@ -657,7 +685,7 @@ async fn read_call<Sock>(
 where
     Sock: Socket,
 {
-    let read = unless_given_back(pin!(conn.read_mut().fill()), give_back).await;
+    let read = unless_given_back(pin!(conn.read_mut().wait_for_call()), give_back).await;
 
     (conn, read.unwrap_or(Ok(())))
 }
@@ -855,7 +883,9 @@ where
         MethodReply::Multi(s) => {
             trace!("Client {} now turning into a reply stream", conn.id());
 
-            return Ok(NextStep::Stream(Replies::new(s, call.more())));
+            let replies = Replies::new(s, call.more(), conn.another_usage());
+
+            return Ok(NextStep::Stream(replies));
         }
     };
 

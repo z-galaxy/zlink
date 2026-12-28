@@ -1,5 +1,7 @@
 //! Contains connection related API.
 
+#[cfg(feature = "server")]
+use core::future::poll_fn;
 #[cfg(feature = "std")]
 use core::ops::RangeInclusive;
 use core::{ffi::CStr, fmt::Debug, str::from_utf8};
@@ -332,6 +334,20 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         .await
     }
 
+    /// Wait for the next method call, and then until there's room for the file descriptors of the
+    /// reply (see [`Usage::poll_room_for_reply`]).
+    ///
+    /// Dropping the future loses nothing that was read.
+    #[cfg(feature = "server")]
+    pub(crate) async fn wait_for_call(&mut self) -> Result<()> {
+        self.fill().await?;
+        if let Some(usage) = &self.usage {
+            poll_fn(|cx| usage.poll_room_for_reply(cx)).await;
+        }
+
+        Ok(())
+    }
+
     /// Count the file descriptors that the connection takes up now, if a server serves it.
     ///
     /// These are its own, and those of the calls that the service has yet to get. The server calls
@@ -377,6 +393,12 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         usage.set_buffer(self.buffer.len());
         self.usage = Some(usage);
         self.count_fds();
+    }
+
+    /// Further counters for the connection, if it has limits. They start at zero.
+    #[cfg(feature = "server")]
+    pub(super) fn another_usage(&self) -> Option<Usage> {
+        self.usage.as_ref().map(Usage::another)
     }
 
     /// Take the counters of the connection. The connection has no limits then.

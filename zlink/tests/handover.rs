@@ -285,6 +285,8 @@ async fn a_reply_cut_off_by_the_stop_goes_on_in_the_next_instance() {
     // The file descriptor went with the first bytes of the reply, and the rest of it is unwritten.
     assert_ne!(json["unwritten"], "");
     assert_eq!(json["unwrittenFds"], serde_json::json!([]));
+    // The client has yet to read the file descriptor.
+    assert_eq!(json["numUnreadFds"], 1);
 
     let conn = Connection::<Stream>::take_over(Handover::restore(&record, fds).unwrap()).unwrap();
     let stop = Rc::new(Flag::default());

@@ -8,5 +8,7 @@ pub mod fds;
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub mod inotify;
 pub mod mock_socket;
+#[cfg(test)]
+pub mod polling;
 #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
 pub mod unread;

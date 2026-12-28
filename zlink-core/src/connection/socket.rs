@@ -163,6 +163,9 @@ pub trait WriteHalf: core::fmt::Debug {
 
     /// Wait until the peer has read all that was written, or has closed the connection.
     ///
+    /// The servers wait with this after each reply that passes file descriptors. These count
+    /// towards a limit of the server until the client has read them (see `Server::run`).
+    ///
     /// Notes for implementers:
     ///
     /// * The returned future must be cancel safe. If it's dropped, the next write must still go at
