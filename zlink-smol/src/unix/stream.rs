@@ -14,6 +14,12 @@ use std::{
     sync::Arc,
 };
 use zlink_core::connection::socket::ReadResult;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use {
+    async_io::Timer,
+    futures_util::{FutureExt, future::select},
+    std::{pin::pin, time::Duration},
+};
 
 /// The connection type that uses Unix Domain Sockets for transport.
 pub type Connection = crate::Connection<Stream>;
@@ -163,6 +169,22 @@ impl socket::WriteHalf for WriteHalf {
         .await
         .map_err(Into::into)
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn wait_until_read(&mut self) -> Result<()> {
+        // async-io can't tell us when the peer reads. It only tells whether the socket is writable,
+        // which it usually is all the time. So we look again after ever longer delays.
+        let mut delay = Duration::from_micros(10);
+        // A client that waits for a reply sends its next call right after it has read that reply.
+        // This completes then, and never again. The client can also have sent further calls before.
+        let mut next_call = pin!(self.0.readable().fuse());
+        while crate::unix_utils::has_unread(&self.0) {
+            select(next_call.as_mut(), Timer::after(delay)).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+
+        Ok(())
+    }
 }
 
 impl AsFd for WriteHalf {
@@ -247,6 +269,23 @@ mod tests {
             theirs.read_exact(&mut vec![0; len]).unwrap();
             assert_eq!(write.await.unwrap(), 1);
         });
+    }
+
+    /// `wait_until_read` waits until the peer has read everything, or has closed the socket.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn wait_until_the_peer_has_read() {
+        use crate::test_utils::unread::check_wait_until_read;
+
+        let make_half = || {
+            let (ours, theirs) = StdUnixStream::pair().unwrap();
+            let (_read, write) = Stream::try_from(ours).unwrap().split();
+
+            (write, theirs)
+        };
+        smol::block_on(check_wait_until_read(make_half, || async {
+            smol::Timer::after(Duration::from_millis(20)).await;
+        }));
     }
 
     /// The peer of a read half that refuses file descriptors fails to send them, where the kernel

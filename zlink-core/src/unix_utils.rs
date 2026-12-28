@@ -452,6 +452,28 @@ pub fn sendmsg(
     zocket::Socket::new(fd).send(&message)
 }
 
+/// Whether the peer of a Unix socket still has to read some of what was written.
+///
+/// Once the peer has read the last of it, or has closed its end, epoll reports the socket as
+/// writable (`EPOLLOUT`) again. Only an edge-triggered epoll (`EPOLLET`) tells that from before,
+/// because the socket usually stays writable all the time.
+#[doc(hidden)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn has_unread(fd: impl AsFd) -> bool {
+    let mut size: libc::c_int = 0;
+    // SAFETY: The call writes an `int` to `size`, and nothing else.
+    let ret = unsafe { libc::ioctl(fd.as_fd().as_raw_fd(), libc::TIOCOUTQ, &mut size) };
+    if ret != 0 {
+        // Only a sandbox that forbids the call makes it fail. We can't tell then.
+        return false;
+    }
+
+    // This is how much memory the messages take up that the peer has yet to read. Each takes up at
+    // least a few hundred bytes. While the kernel frees a message that the peer has read, it still
+    // counts as one.
+    size > 128
+}
+
 /// Get the peer credentials from a Unix socket.
 ///
 /// This converts the result of [`zocket::Socket::peer_credentials`] to zlink's [`Credentials`].

@@ -271,6 +271,21 @@ where
         )
         .map_err(Into::into)
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn wait_until_read(&mut self) -> Result<()> {
+        // After a `WouldBlock`, zruntime waits for the next event of its edge-triggered epoll.
+        self.0
+            .write_with(|stream| {
+                if crate::unix_utils::has_unread(stream) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+
+                Ok(())
+            })
+            .await
+            .map_err(Into::into)
+    }
 }
 
 impl<M> AsFd for WriteHalf<M>
@@ -418,6 +433,25 @@ mod tests {
             theirs.read_exact(&mut vec![0; len]).unwrap();
             assert_eq!(write.await.unwrap(), 1);
         });
+    }
+
+    /// `wait_until_read` waits until the peer has read everything, or has closed the socket.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn wait_until_the_peer_has_read() {
+        use crate::test_utils::unread::check_wait_until_read;
+        use std::time::Duration;
+
+        let make_half = || {
+            let (ours, theirs) = StdUnixStream::pair().unwrap();
+            let (_read, write) = Stream::<Shared>::try_from(ours).unwrap().split();
+
+            (write, theirs)
+        };
+        let runtime = Runtime::<Shared>::current().unwrap();
+        zruntime::block_on(check_wait_until_read(make_half, || {
+            runtime.sleep(Duration::from_millis(20))
+        }));
     }
 
     /// The peer of a read half that refuses file descriptors fails to send them, where the kernel
