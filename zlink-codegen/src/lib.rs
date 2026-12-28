@@ -3,7 +3,11 @@
 )]
 //! Code generation for Varlink interfaces.
 
-use std::{fs, path::PathBuf, slice};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    slice,
+};
 use zlink::idl::Interface;
 
 #[cfg(doctest)]
@@ -18,6 +22,8 @@ mod codegen;
 pub use codegen::CodeGenerator;
 mod error;
 pub use self::error::Error;
+mod int_type;
+pub use int_type::IntType;
 
 /// Generate Rust code from a Varlink interface.
 ///
@@ -36,19 +42,7 @@ pub fn generate_interface(interface: &Interface<'_>) -> Result<String, Error> {
 ///
 /// - [`Error::Fmt`] - Writing to the internal output buffer failed.
 pub fn generate_interfaces(interfaces: &[Interface<'_>]) -> Result<String, Error> {
-    let mut generator = CodeGenerator::new();
-
-    // Add module-level header for multiple interfaces.
-    if interfaces.len() > 1 {
-        generator.write_module_header()?;
-    }
-
-    for interface in interfaces {
-        // Skip module header for all interfaces when generating multiple.
-        let skip_header = interfaces.len() > 1;
-        generator.generate_interface(interface, skip_header)?;
-    }
-    Ok(generator.output())
+    generate_interfaces_with_int_type(interfaces, IntType::default())
 }
 
 /// Format generated Rust code using rustfmt.
@@ -91,31 +85,99 @@ pub fn format_code(code: &str) -> Result<String, Error> {
 /// Configuration options for Varlink code generation.
 ///
 /// See [`generate_files`] for an end-to-end usage example.
-#[derive(Default)]
 pub struct CodegenOptions {
-    /// Input Varlink IDL file(s).
-    pub files: Vec<PathBuf>,
-    /// Output file path (defaults to stdout if not specified).
-    pub output: Option<PathBuf>,
-    /// Generate separate files for each interface (ignored if output is specified).
-    pub multiple_files: bool,
-    /// Whether to format the generated Rust code using `rustfmt`.
+    files: Vec<PathBuf>,
+    output: Option<PathBuf>,
+    multiple_files: bool,
+    rustfmt: bool,
+    int_type: IntType,
+}
+
+impl CodegenOptions {
+    /// Create options for generating code from the given Varlink IDL `files`.
+    pub fn new<F>(files: F) -> Self
+    where
+        F: IntoIterator<Item = PathBuf>,
+    {
+        Self {
+            files: files.into_iter().collect(),
+            output: None,
+            multiple_files: false,
+            rustfmt: false,
+            int_type: IntType::default(),
+        }
+    }
+
+    /// Set the output file path (defaults to stdout if not specified).
+    pub fn with_output<P>(mut self, output: P) -> Self
+    where
+        P: Into<PathBuf>,
+    {
+        self.output = Some(output.into());
+        self
+    }
+
+    /// Generate separate files for each interface (ignored if an output file is specified).
     ///
     /// Default value: false
-    pub rustfmt: bool,
+    pub fn with_multiple_files(mut self, multiple_files: bool) -> Self {
+        self.multiple_files = multiple_files;
+        self
+    }
+
+    /// Set whether to format the generated Rust code using `rustfmt`.
+    ///
+    /// Default value: false
+    pub fn with_rustfmt(mut self, rustfmt: bool) -> Self {
+        self.rustfmt = rustfmt;
+        self
+    }
+
+    /// Set the Rust integer type to generate for Varlink `int`.
+    ///
+    /// Default value: [`IntType::I64`]
+    pub fn with_int_type(mut self, int_type: IntType) -> Self {
+        self.int_type = int_type;
+        self
+    }
+
+    /// The input Varlink IDL file(s).
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// The output file path, if one was specified.
+    pub fn output(&self) -> Option<&Path> {
+        self.output.as_deref()
+    }
+
+    /// Whether separate files per interface were requested (ignored if an output path is set).
+    pub fn multiple_files(&self) -> bool {
+        self.multiple_files
+    }
+
+    /// Whether the generated Rust code is formatted using `rustfmt`.
+    pub fn rustfmt(&self) -> bool {
+        self.rustfmt
+    }
+
+    /// The Rust integer type generated for Varlink `int`.
+    pub fn int_type(&self) -> IntType {
+        self.int_type
+    }
 }
 
 /// Generate Rust source files from Varlink interface files.
 ///
-/// This function reads Varlink interface definition files from `config.files`, parses them,
-/// generates corresponding Rust code, and handles output based on the configuration.
+/// This function reads Varlink interface definition files from [`CodegenOptions::files`], parses
+/// them, generates corresponding Rust code, and handles output based on the configuration.
 ///
 /// # Behavior
 ///
-/// - If `config.output` is specified: Generates a single file with all interfaces combined.
-/// - If `config.multiple_files` is true: Generates separate `.rs` files for each interface in the
-///   current working directory. The output filename is derived from the interface name (dots
-///   replaced with underscores and converted to lowercase).
+/// - With [`CodegenOptions::with_output`]: Generates a single file with all interfaces combined.
+/// - With [`CodegenOptions::with_multiple_files`]`(true)` and no output path: Generates separate
+///   `.rs` files for each interface in the current working directory. The output filename is
+///   derived from the interface name (dots replaced with underscores and converted to lowercase).
 /// - Otherwise: Writes the generated code to stdout.
 ///
 /// # Arguments
@@ -139,15 +201,11 @@ pub struct CodegenOptions {
 /// # Examples
 ///
 /// ```no_run
-/// use std::path::PathBuf;
 /// use zlink_codegen::CodegenOptions;
 ///
-/// let config = CodegenOptions {
-///     files: vec![PathBuf::from("interface.varlink")],
-///     output: Some(PathBuf::from("generated.rs")),
-///     rustfmt: true,
-///     ..Default::default()
-/// };
+/// let config = CodegenOptions::new(["interface.varlink".into()])
+///     .with_output("generated.rs")
+///     .with_rustfmt(true);
 /// zlink_codegen::generate_files(&config).expect("Failed to generate code");
 /// ```
 pub fn generate_files(config: &CodegenOptions) -> Result<(), Error> {
@@ -170,7 +228,7 @@ pub fn generate_files(config: &CodegenOptions) -> Result<(), Error> {
         .map_err(zlink::Error::from)?;
 
     let generate = |interfaces: &[Interface<'_>]| {
-        let code = generate_interfaces(interfaces)?;
+        let code = generate_interfaces_with_int_type(interfaces, config.int_type)?;
 
         if config.rustfmt {
             format_code(&code)
@@ -198,6 +256,25 @@ pub fn generate_files(config: &CodegenOptions) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+fn generate_interfaces_with_int_type(
+    interfaces: &[Interface<'_>],
+    int_type: IntType,
+) -> Result<String, Error> {
+    let mut generator = CodeGenerator::new().with_int_type(int_type);
+
+    // Add module-level header for multiple interfaces.
+    if interfaces.len() > 1 {
+        generator.write_module_header()?;
+    }
+
+    for interface in interfaces {
+        // Skip module header for all interfaces when generating multiple.
+        let skip_header = interfaces.len() > 1;
+        generator.generate_interface(interface, skip_header)?;
+    }
+    Ok(generator.output())
 }
 
 /// Convert an interface name to a filename.

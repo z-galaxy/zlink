@@ -97,7 +97,10 @@ the interface's errors. An interface without errors gets no such enum, as its me
 they return just `zlink::Result<ReplyParams>`, or a stream of those for the streaming ones, and any
 error reply to them comes as a `zlink::Error`. IDL types map the way you'd expect: `?T` →
 `Option<T>`, `[]T` → `Vec<T>`, `[string]T` → `HashMap<String, T>`; input parameters use borrowed
-types (`&str`, `&[T]`) for zero-copy calls. A field of a custom type that's `None` is left out of
+types (`&str`, `&[T]`) for zero-copy calls. An `int` becomes an `i64`, unless you choose another
+integer type for all of them: with `--int-type u32`, for example, or in a build script with
+`CodegenOptions::with_int_type`. A call fails if its reply has a number that doesn't fit the type. A
+field of a custom type that's `None` is left out of
 what's sent rather than sent as `null`, as a parameter that's `None` is, since a service of an older
 version of the interface, which doesn't have the field, may refuse it.
 
@@ -123,12 +126,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", idl.display());
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("generated.rs");
-    zlink_codegen::generate_files(&zlink_codegen::CodegenOptions {
-        files: vec![idl],
-        output: Some(out),
-        rustfmt: true,
-        ..Default::default()
-    })
+    zlink_codegen::generate_files(
+        &zlink_codegen::CodegenOptions::new([idl])
+            .with_output(out)
+            .with_rustfmt(true),
+    )
     .expect("Failed to generate code");
 }
 ```
