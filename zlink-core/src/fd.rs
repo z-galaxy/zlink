@@ -40,7 +40,8 @@ use std::{
 /// On macOS, a connection keeps the sockets that it sent open for longer, as the system could shut
 /// them down on their way to the peer otherwise. [`Connection::call_method`] closes them when it
 /// gets the reply to its call. Those that it never closes stay open until the connection is
-/// dropped.
+/// dropped. Among them are the sockets that a service returns. These count towards the limit that
+/// the server has on the file descriptors of its clients (see `Server::run`).
 ///
 /// See [file descriptor passing](crate::connection#file-descriptor-passing) for how the file
 /// descriptors go along with a message, and how the peers agree on what they are.
@@ -63,6 +64,12 @@ impl Fd<'_> {
         };
 
         Ok(Fd(repr))
+    }
+
+    /// Whether this is the file descriptor of a socket.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_socket(&self) -> bool {
+        zocket::socket_type(self).is_ok()
     }
 }
 

@@ -113,6 +113,11 @@ where
     /// * Each file descriptor that a client sends counts as one until the method that gets it
     ///   returns. If the method streams its replies, it counts until the stream ends. If the method
     ///   upgrades the connection to another protocol, it counts until that protocol ends.
+    /// * Each file descriptor of a reply counts as one while the server waits for the client to
+    ///   read.
+    /// * On macOS, each socket of a reply counts as one until the connection ends. The server has
+    ///   to keep it open until then. Otherwise, the system could shut it down on its way to the
+    ///   client.
     ///
     /// All clients together can take up three quarters of `RLIMIT_NOFILE`, the number of file
     /// descriptors that the process can have open. The server reads `RLIMIT_NOFILE` when it starts
@@ -126,22 +131,25 @@ where
     /// IDs, such as subordinate ones, counts as several users.
     ///
     /// `RLIMIT_NOFILE` is usually 1024 on Linux. That makes 384 connections if the clients send no
-    /// file descriptors, or 288 if all clients are of one user. If your service has more clients at
-    /// once, or gets many file descriptors from them, raise `RLIMIT_NOFILE` before you run the
-    /// server.
+    /// file descriptors, or 288 if all clients are of one user. On macOS, it's usually 256. That
+    /// makes 96 connections, or 72. If your service has more clients at once, or gets many file
+    /// descriptors from them, raise `RLIMIT_NOFILE` before you run the server.
     ///
     /// The server closes the connections that go over the limit. These are the connections of:
     ///
     /// * further clients, until others leave. The Varlink specification recommends that. The server
     ///   may also refuse a client right after another one left, because it may not know that yet.
     /// * clients that send more file descriptors than there's room for.
+    /// * clients that don't read their replies, if there's no room for the file descriptors of
+    ///   these.
+    /// * clients that get more sockets than there's room for. This only happens on macOS.
     ///
     /// The connections that you give to the server count too, but it serves all of them (see
     /// [`Server::with_connections`]).
     ///
     /// The limit doesn't count the file descriptors that:
     ///
-    /// * your service opens
+    /// * your service opens for anything but a reply
     /// * your service receives over an upgraded connection
     /// * your service keeps once a method is done
     /// * other servers in the process take up
@@ -218,7 +226,7 @@ where
             Self::serve(&mut listener, &mut service, connections, limit, stop).await?;
         for conn in &mut connections {
             // The limit is only for connections of this server.
-            conn.read_mut().take_fd_usage();
+            conn.take_fd_usage();
         }
 
         Ok(Stopped {
@@ -263,8 +271,7 @@ where
         for mut conn in connections {
             Service::take_in(&mut conn);
             // The server serves these even if they go over the limit.
-            let usage = limit.new_usage(conn.peer_user());
-            conn.read_mut().set_fd_usage(usage);
+            conn.set_fd_usage(limit.new_usage(conn.peer_user()));
             // What the connection still has to write goes before its next method call.
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
@@ -311,7 +318,7 @@ where
             });
             if let Some((mut conn, mut usage)) = accepted.take() {
                 if usage.add(FdUsage::FDS_PER_CONNECTION) {
-                    conn.read_mut().set_fd_usage(usage);
+                    conn.set_fd_usage(usage);
                     reads.push(Box::pin(read_call(conn, &give_back)));
                 } else if turns_left == 0 {
                     debug!(
@@ -591,7 +598,8 @@ const MAX_READS_IN_A_ROW: usize = 31;
 /// How many turns a server takes in a row before it lets the other tasks of its runtime run.
 ///
 /// A few busy clients are enough for the server to always have another turn to take. Tokio and
-/// zruntime make a task yield once it did 128 I/O operations, but not all runtimes do.
+/// zruntime make a task yield once it did 128 I/O operations, but not all runtimes do. Besides,
+/// Tokio and zruntime don't count what the servers write through `WriteHalf::try_write`.
 const MAX_TURNS_IN_A_ROW: usize = 128;
 
 /// Accept the next connection from `listener`, which comes back along with it.
@@ -687,7 +695,7 @@ where
     Upgrade: TakeOver<Sock>,
 {
     let id = conn.id();
-    let flushed = unless_given_back(pin!(conn.flush()), give_back).await;
+    let flushed = unless_given_back(pin!(conn.flush_to_client()), give_back).await;
 
     match (flushed, next) {
         (Some(Err(e)), _) => {
@@ -700,7 +708,7 @@ where
         (Some(Ok(())), NextStep::Upgrade(state)) => {
             trace!("Client {} upgraded, handing over its socket", id);
             // The file descriptors of the connection count until the state is done with it.
-            let _usage = conn.read_mut().take_fd_usage();
+            let _usage = conn.take_fd_usage();
             let serving = pin!(state.take_over(Upgraded::new(*conn)));
             unless_given_back(serving, give_back).await;
             trace!("Done serving upgraded client {}", id);

@@ -1,5 +1,6 @@
-//! Test that clients can't use up the file descriptors of a service by sending it too many. The
-//! server closes the connections that go over the limit, and goes on to serve the others.
+//! Test that clients can't use up the file descriptors of a service by sending it too many. On
+//! macOS, they also can't do it by getting too many sockets from it. The server closes the
+//! connections that go over the limit, and goes on to serve the others.
 //!
 //! The test lowers the limit on the file descriptors that the process can open, so it has a binary
 //! of its own.
@@ -93,6 +94,27 @@ async fn run_clients(path: &Path, room: usize) -> Result<(), Box<dyn Error>> {
             .is_err()
     );
 
+    // The file descriptors of a call make room for that of its reply, too. On macOS, the server
+    // keeps the sockets that it sends open until the connection ends.
+    {
+        let mut client = connect_alone(path, room).await?;
+        let socket = Arc::new(UnixStream::pair()?.0);
+        client
+            .last(vec![socket.clone(); room - FDS_PER_CONNECTION])
+            .await?;
+        let mut num_sent = 1;
+        while num_sent < 2 * room && client.last(vec![socket.clone()]).await.is_ok() {
+            num_sent += 1;
+        }
+        let expected = if cfg!(target_os = "macos") {
+            room - FDS_PER_CONNECTION
+        } else {
+            2 * room
+        };
+        assert_eq!(num_sent, expected);
+    }
+    connect_alone(path, room).await?;
+
     Ok(())
 }
 
@@ -184,6 +206,12 @@ impl Files {
         Counted { count: files.len() }
     }
 
+    /// The last one of the files. This closes the others.
+    #[zlink(return_fds)]
+    async fn last(&self, #[zlink(fds)] files: Vec<OwnedFd>) -> ((), Option<OwnedFd>) {
+        ((), files.into_iter().next_back())
+    }
+
     /// Keep the files open while the method never returns.
     async fn keep_waiting(&self, #[zlink(fds)] _files: Vec<OwnedFd>) {
         pending().await
@@ -227,6 +255,12 @@ where
 #[proxy("org.example.files")]
 trait FilesProxy {
     async fn count(&mut self, #[zlink(fds)] files: Vec<Arc<File>>) -> zlink::Result<Counted>;
+
+    #[zlink(return_fds)]
+    async fn last(
+        &mut self,
+        #[zlink(fds)] files: Vec<Arc<UnixStream>>,
+    ) -> zlink::Result<((), Vec<OwnedFd>)>;
 }
 
 #[derive(Debug, Serialize, Deserialize, introspect::Type)]

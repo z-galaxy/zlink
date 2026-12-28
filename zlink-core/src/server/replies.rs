@@ -249,7 +249,7 @@ mod tests {
         conn.read_mut().set_receive_fds(true);
         // This has room for 12. The connection takes up 2 of them.
         let mut limit = FdLimit::with_max_fds(16);
-        conn.read_mut().set_fd_usage(limit.new_usage(None));
+        conn.set_fd_usage(limit.new_usage(None));
         conn.receive_call::<IgnoredAny>().await.unwrap();
 
         let replies = [Some(true), None].map(|continues| {

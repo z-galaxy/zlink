@@ -161,8 +161,10 @@ The examples and tests in the zlink repository all follow this pattern.
 A server limits the number of file descriptors that its clients take up. Otherwise, they could use
 up all those of the process. Each connection counts as two. Each file descriptor that a client
 [sends along with a call](#passing-file-descriptors) counts as one until the method returns. If the
-method streams its replies, it counts until the stream ends. The server closes the connections that
-go over the limit. Further clients can connect again once others leave.
+method streams its replies, it counts until the stream ends. Each file descriptor of a reply counts
+as one while the client doesn't read the reply. On macOS, each socket of a reply counts as one until
+the connection ends, because the server has to keep it open until then. The server closes the
+connections that go over the limit. Further clients can connect again once others leave.
 
 All clients together can take up three quarters of `RLIMIT_NOFILE`, the number of file descriptors
 that the process can have open. It's usually 1024 on Linux. That makes 768 file descriptors, or 384
@@ -171,6 +173,9 @@ connections if the clients send no file descriptors.
 The clients of one user can take up three quarters of what the clients of the other users leave. A
 single user can thus not shut the others out. If there are no other users, that makes 288
 connections. The server knows the users of the clients that connect over Unix domain sockets.
+
+On macOS, `RLIMIT_NOFILE` is usually 256. That makes 96 connections, or 72 if all clients are of one
+user.
 
 If your service has more clients at once, or gets many file descriptors from them, raise
 `RLIMIT_NOFILE` before you run the server. In a systemd unit, `LimitNOFILE=` does that.

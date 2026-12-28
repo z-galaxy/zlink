@@ -63,12 +63,15 @@ impl FdLimit {
     }
 }
 
-/// The number of file descriptors that a connection of a server takes up.
+/// The number of file descriptors that one half of a connection of a server takes up.
 ///
 /// They count towards the limit of the server until this is dropped.
 ///
-/// They are those of the connection itself, and those that the client sent. The latter count until
-/// the service is done with them.
+/// The read half counts those of the connection itself, and those that the client sent. The latter
+/// count until the service is done with them.
+///
+/// The write half counts those of the replies that wait for the client to make room. On macOS, it
+/// also counts the sockets that it sent, because it keeps them open until the connection ends.
 #[derive(Debug)]
 pub(crate) struct FdUsage {
     num_fds: usize,
@@ -103,6 +106,20 @@ impl FdUsage {
         self.set(self.num_fds + num_fds);
 
         true
+    }
+
+    /// The counter for the other half of the connection. It starts at zero.
+    pub(super) fn of_other_half(&self) -> Self {
+        Self {
+            num_fds: 0,
+            by_user: self.by_user.clone(),
+            total: self.total.clone(),
+        }
+    }
+
+    /// The number of file descriptors.
+    pub(super) fn num_fds(&self) -> usize {
+        self.num_fds
     }
 
     /// Set the number of file descriptors, even if that goes over the limit.

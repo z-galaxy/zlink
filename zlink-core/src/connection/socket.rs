@@ -132,6 +132,10 @@ pub trait WriteHalf: core::fmt::Debug {
     /// The output is `None` if none of `buf` could be written right now. Otherwise, this does the
     /// same as [`WriteHalf::write`].
     ///
+    /// The servers use this to find out whether the file descriptors of a reply have to wait until
+    /// the client has room for them. Those that do count towards the limit of the server (see
+    /// `Server::run`).
+    ///
     /// Notes for implementers:
     ///
     /// * The default polls [`WriteHalf::write`] once.

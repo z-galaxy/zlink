@@ -17,7 +17,10 @@ use crate::{
     test_utils::mock_socket::MockSocket,
 };
 #[cfg(feature = "std")]
-use crate::{connection::Uid, test_utils::fds::fd};
+use crate::{
+    connection::Uid,
+    test_utils::fds::{fd, file},
+};
 
 #[tokio::test]
 async fn confirmed_upgrade_is_handed_over() {
@@ -392,7 +395,7 @@ async fn stopped_server_gives_back_its_connections() {
     // The call under way got its reply before the server stopped.
     assert_eq!(conn.write().write_half().written_data(), b"{}\0");
     // The limit of the server doesn't apply to the connection any more.
-    assert!(conn.read_mut().take_fd_usage().is_none());
+    assert!(conn.take_fd_usage().is_none());
 
     // Another server serves the connection on, starting with the call that the first one read.
     Server::new(Sockets(Some(VecDeque::new())), stopped.service)
@@ -669,6 +672,24 @@ async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
     .await
     .unwrap();
     assert_eq!(calls.counted.get(), 3);
+}
+
+#[cfg(feature = "std")]
+#[tokio::test]
+async fn fds_that_clients_dont_read_take_the_room_of_connections() {
+    let calls = Rc::new(Calls::stopping_after(3));
+    let served = Server::serve(
+        &mut Sockets(None),
+        &mut Stopping(calls.clone()),
+        (0..3).map(|_| never_reading()).collect(),
+        // Besides the connections, this has room for the file descriptors of two replies.
+        FdLimit::with_max_fds(16),
+        calls.stop.raised(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.handled.get(), 3);
+    assert_eq!(served.len(), 2);
 }
 
 #[tokio::test]
@@ -988,9 +1009,20 @@ pub(super) fn sending_fds() -> Connection<MockSocket> {
     Connection::new(MockSocket::with_reads(reads, vec![fds]))
 }
 
-// Counts the calls that it handles, streams replies that never come, a single one that raises the
-// stop, or one after the other without end, and parks the upgraded connections. It closes the file
-// descriptors that come with the calls.
+// The connection of a client that makes a `Files` call and never reads the reply.
+#[cfg(feature = "std")]
+pub(super) fn never_reading() -> Connection<MockSocket> {
+    let reads: &[&[u8]] = &[b"{\"method\":\"org.example.Files\"}\0"];
+    let socket = MockSocket::with_reads(reads, Vec::new())
+        .staying_open()
+        .stalling_after(0);
+
+    Connection::new(socket)
+}
+
+// Counts the calls that it handles, replies with three file descriptors, streams replies that never
+// come, a single one that raises the stop, or one after the other without end, and parks the
+// upgraded connections. It closes the file descriptors that come with the calls.
 #[derive(Debug)]
 pub(super) struct Stopping(pub(super) Rc<Calls>);
 
@@ -999,6 +1031,9 @@ pub(super) struct Stopping(pub(super) Rc<Calls>);
 pub(super) enum StoppingMethod {
     #[serde(rename = "org.example.Count")]
     Count,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.Files")]
+    Files,
     #[serde(rename = "org.example.Stream")]
     Stream,
     #[serde(rename = "org.example.StreamAndStop")]
@@ -1043,6 +1078,12 @@ impl Service<MockSocket> for Stopping {
                 calls.counted.set(calls.counted.get() + 1);
 
                 MethodReply::Single(None)
+            }
+            #[cfg(feature = "std")]
+            StoppingMethod::Files => {
+                let files = (0..3).map(|_| file().into()).collect();
+
+                return (MethodReply::Single(None), files);
             }
             StoppingMethod::Stream => MethodReply::Multi(Replies::None),
             StoppingMethod::StreamAndStop => MethodReply::Multi(Replies::Stop(calls.clone())),

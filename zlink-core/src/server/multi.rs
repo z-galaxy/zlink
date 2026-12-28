@@ -212,8 +212,7 @@ where
             .map(|(mut conn, service)| {
                 Make::Service::take_in(&mut conn);
                 // The server serves these even if they go over the limit.
-                let usage = limit.new_usage(conn.peer_user());
-                conn.read_mut().set_fd_usage(usage);
+                conn.set_fd_usage(limit.new_usage(conn.peer_user()));
 
                 Slot::Writing {
                     conn,
@@ -339,7 +338,7 @@ where
                 Some(Ok(Some(mut conn))) => {
                     let mut usage = limit.new_usage(conn.peer_user());
                     if usage.add(FdUsage::FDS_PER_CONNECTION) {
-                        conn.read_mut().set_fd_usage(usage);
+                        conn.set_fd_usage(usage);
                         Make::Service::take_in(&mut conn);
                         let service = make_service.make_service(&mut conn);
                         slots.push(Slot::Reading { conn, service });
@@ -605,12 +604,13 @@ where
                     };
                 }
                 Slot::Writing { conn, .. } => {
+                    let writing = conn.flush_to_client();
                     // Once stopped, a client that doesn't read can't hold up the server: what can't
                     // be written without waiting for it stays in the connection.
                     let written = if stopped {
-                        poll_once(conn.flush()).await
+                        poll_once(writing).await
                     } else {
-                        Some(conn.flush().await)
+                        Some(writing.await)
                     };
                     if let Some(Err(e)) = written {
                         warn!("Error writing to client {}: {:?}", conn.id(), e);
@@ -640,7 +640,7 @@ where
                         NextStep::Upgrade(state) if !stopped => {
                             let id = conn.id();
                             trace!("Client {} upgraded, handing over its socket", id);
-                            let usage = conn.read_mut().take_fd_usage();
+                            let usage = conn.take_fd_usage();
                             let taking_over = Box::pin(take_over(state, Upgraded::new(conn)));
                             *self = Slot::Upgraded {
                                 id,
@@ -725,7 +725,7 @@ where
     fn into_reading(self) -> Option<(Connection<Sock>, Service)> {
         match self {
             Slot::Reading { mut conn, service } => {
-                conn.read_mut().take_fd_usage();
+                conn.take_fd_usage();
 
                 Some((conn, service))
             }
@@ -788,8 +788,6 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
-    #[cfg(feature = "std")]
-    use crate::server::tests::{Users, sending_fds};
     use crate::{
         Call,
         connection::PeerInfo,
@@ -800,6 +798,11 @@ mod tests {
         },
         test_utils::mock_socket::MockSocket,
         varlink_service,
+    };
+    #[cfg(feature = "std")]
+    use crate::{
+        server::tests::{Users, never_reading, sending_fds},
+        test_utils::fds::file,
     };
 
     #[test]
@@ -852,7 +855,7 @@ mod tests {
         // The call under way got its reply before the server stopped.
         assert_eq!(conn.write().write_half().written_data(), b"{}\0");
         // The limit of the server doesn't apply to the connection any more.
-        assert!(conn.read_mut().take_fd_usage().is_none());
+        assert!(conn.take_fd_usage().is_none());
 
         // Another server serves the connection on with its service, starting with the call that
         // the first one read, and makes no service for it.
@@ -1106,6 +1109,65 @@ mod tests {
         let limit = FdLimit::with_max_fds(16);
         server.serve(limit, core::future::pending()).await.unwrap();
         assert_eq!(calls.counted.get(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn fds_that_clients_dont_read_take_the_room_of_connections() {
+        let calls = Rc::new(Calls::stopping_after(3));
+        let connections = (0..3).map(|_| (never_reading(), Stopping(calls.clone())));
+        // The server accepts one of these before it handles the calls. It accepts the other one
+        // once the replies wait.
+        let further = (0..2).map(|_| MockSocket::with_responses(&[]).staying_open());
+        let server = MultiServer::new(
+            Sockets(Some(further.collect())),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        )
+        .with_connections(connections);
+        // Besides three connections, this has room for the file descriptors of two replies.
+        let limit = FdLimit::with_max_fds(16);
+        let stopped = server.serve(limit, calls.stop.raised()).await.unwrap();
+        assert_eq!(calls.handled.get(), 3);
+        assert_eq!(stopped.connections.len(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fds_of_replies_count_even_if_the_server_stopped() {
+        // The calls wait for the gate, which opens once the server is stopped. Each of them gets
+        // three files. The clients make no room for the replies.
+        let gate = Rc::new(Gate::default());
+        let connections = (0..3).map(|_| {
+            let call = b"{\"method\":\"org.example.WaitForFiles\"}\0";
+            let conn = Connection::new(socket(&[call]).stalling_after(0));
+
+            (conn, Gated(gate.clone()))
+        });
+        let server = MultiServer::new(Sockets(None), |_: &mut Connection<MockSocket>| {
+            Gated(gate.clone())
+        })
+        .with_connections(connections);
+        // Besides three connections, this has room for the file descriptors of two replies.
+        let limit = FdLimit::with_max_fds(16);
+        let stop = Flag::default();
+        let mut serving = pin!(server.serve(limit, stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        for num_polls in 0..100 {
+            if num_polls == 50 {
+                stop.raise();
+            }
+            assert!(serving.as_mut().poll(&mut cx).is_pending());
+        }
+
+        gate.open.raise();
+        let stopped = (0..100)
+            .find_map(|_| match serving.as_mut().poll(&mut cx) {
+                Poll::Ready(stopped) => Some(stopped),
+                Poll::Pending => None,
+            })
+            .expect("the server waited for a client");
+        assert_eq!(gate.passed.get(), 3);
+        assert_eq!(stopped.unwrap().connections.len(), 2);
     }
 
     #[tokio::test]
@@ -1660,10 +1722,19 @@ mod tests {
     #[derive(Debug, Default)]
     struct Gate {
         open: Flag,
-        // Raised by `Wait` calls as they start to wait.
+        // Raised by the calls that wait for the gate, as they start to wait.
         stop: Flag,
-        // The `Wait` calls that passed the gate.
+        // The calls that passed the gate.
         passed: Cell<usize>,
+    }
+
+    impl Gate {
+        // Raise the stop, and wait for the gate to open.
+        async fn pass(&self) {
+            self.stop.raise();
+            self.open.raised().await;
+            self.passed.set(self.passed.get() + 1);
+        }
     }
 
     #[derive(Debug)]
@@ -1674,6 +1745,10 @@ mod tests {
     enum GateMethod {
         #[serde(rename = "org.example.Wait")]
         Wait,
+        // As `Wait`, but the reply passes three files along.
+        #[cfg(feature = "std")]
+        #[serde(rename = "org.example.WaitForFiles")]
+        WaitForFiles,
         #[serde(rename = "org.example.Open")]
         Open,
         #[serde(rename = "org.example.Upgrade")]
@@ -1704,11 +1779,16 @@ mod tests {
             let gate = &self.0;
             let reply = match method.method() {
                 GateMethod::Wait => {
-                    gate.stop.raise();
-                    gate.open.raised().await;
-                    gate.passed.set(gate.passed.get() + 1);
+                    gate.pass().await;
 
                     MethodReply::Single(None)
+                }
+                #[cfg(feature = "std")]
+                GateMethod::WaitForFiles => {
+                    gate.pass().await;
+                    let files = (0..3).map(|_| file().into()).collect();
+
+                    return (MethodReply::Single(None), files);
                 }
                 GateMethod::Open => {
                     gate.open.raise();
