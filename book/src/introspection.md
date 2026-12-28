@@ -12,13 +12,14 @@ The relevant cargo features are:
   `Type` and friends);
 * `idl-parse` — parsing IDL text into those types at runtime (works in `no_std`, too);
 * `introspection` — the `introspect` module: traits and derives that describe Rust types in IDL
-  terms at compile time, plus the `org.varlink.service` client support.
+  terms at compile time.
 
 ## Querying a service
 
 The `zlink::varlink_service` module ships a ready-made [proxy](client.html) for
-`org.varlink.service`. Since proxy traits are implemented directly on `Connection`, *any*
-connection can be introspected — just bring the trait into scope:
+`org.varlink.service`. It needs the `idl-parse` and `proxy` features (`proxy` is on by default).
+Since proxy traits are implemented directly on `Connection`, *any* connection can be introspected —
+just bring the trait into scope:
 
 ```rust,no_run
 use zlink::varlink_service::Proxy as _;

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.13.0 - 2026-12-29
+
+### ✨ Added
+- Let callers choose the integer type of the generated code. Use `--int-type`, or pass an `IntType` to `CodegenOptions::with_int_type` or `CodeGenerator::with_int_type`. The default is still `i64`. #109
+
+### 💥 Breaking
+- Make the fields of `CodegenOptions` private. Pass the input files to `CodegenOptions::new`, and set the other options with the `with_*` methods. There's a getter for each of them. `CodegenOptions` no longer implements `Default`.
+
+### 📦 Dependencies
+- Depend on zlink 0.11.1. Interface files with types that are nested more than 64 levels deep now fail to parse.
+
 ## 0.12.0 - 2026-12-27
 
 ### 💥 Breaking

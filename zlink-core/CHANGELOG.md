@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.1 - 2026-12-29
+
+### ✨ Added
+- Add `WriteHalf::try_write`. It writes what the socket has room for right now, without waiting. By default, it polls `write` once. Implement it for a `WriteHalf` of your own that passes file descriptors, if its `write` can wait for something other than room in the socket.
+
+### ♻️ Changed
+- Log failures to write to a client at the debug level, rather than as warnings. A reply that can't be enqueued still causes a warning, for example if it fails to serialize.
+
+### 📦 Dependencies
+- Update zocket to 0.2.3.
+
+### 🐛 Fixed
+- Let the other tasks of a smol executor run while a `Server` is busy. `MultiServer` already did.
+- Read large messages in steps that let other tasks run. A server could take long to get back to its other clients while one of them kept writing. Clients now receive large replies in such steps too. Reads of Unix domain sockets into a buffer of more than 256 bytes take one more system call.
+- Go on to the next connection if one fails to be accepted (`std` only). The servers do that for errors of the kinds `ConnectionAborted`, `ConnectionRefused` and `ConnectionReset`. Any other error of `Listener::accept` still ends them.
+- Wait for room to send file descriptors on Apple platforms and NetBSD. If the peer was slow to read, such a send failed with `EMSGSIZE`, although nothing was wrong with the connection.
+- Keep the sockets that a server sent before an upgrade open on macOS until the new protocol ends. Otherwise, the system could shut them down on their way to the client.
+- Build with the `idl-parse` feature if the `proxy` feature is off.
+
+### 🔒️ Security
+- Limit the file descriptors that all clients of a `Server` or `MultiServer` take up together to three quarters of `RLIMIT_NOFILE` (`std` only). 0.11.0 only limited the number of connections. File descriptors that come with a call now count until the method is done. Those of a reply count while they wait to be sent. On macOS, each socket of a reply counts until the connection ends. Each connection counts as two, for its socket and the pidfd of its client. With the 1024 that is usual on Linux, that makes room for 384 connections, or 288 of a single user. The servers close the connections that go over the limit. They still serve all connections that they take over at a restart, or that you give to them. These count too. If your service gets or returns many file descriptors at once, raise `RLIMIT_NOFILE` before you run the server, for example with `LimitNOFILE=` in its systemd unit. The [docs of `Server::run`](https://docs.rs/zlink-core/0.11.1/zlink_core/struct.Server.html#method.run) list what counts.
+- Limit the share of each user (`std` only), so that a single user can't take up all that a server allows its clients. The clients of one user can now take up three quarters of what those of the other users leave. That makes 288 connections instead of 384 if there are no other users. If your service has more clients of one user at once, raise `RLIMIT_NOFILE`. The Unix domain socket listeners of the runtime crates now fetch the credentials of each client that they accept, so that the server knows its user. If you have a `Listener` of your own, or give connections to a server, call `Connection::peer_credentials` on each connection first, if its socket supports that. Connections without known credentials only count towards the limits for all clients.
+- Limit the size of method calls to 16 MiB instead of 100 MiB. Services that use systemd's sd-varlink have the same limit. The servers close the connection of a client that sends a larger call. If a method takes more data than that, have it take a file descriptor or split the data over several calls. The limit applies to the connections of `Server` and `MultiServer`. Everything else that a `Connection` receives, such as the replies to a client, can still take up 100 MiB.
+- Limit the memory that the messages of all clients of a server take up together to 512 MiB (`std` only). The clients of one user can take up three quarters of what those of the other users leave here too. The limit covers calls of more than 64 KiB, and replies to a client that take up more than that together. A call counts until its method returns, and a reply until the server has written it. The servers close the connections that go over the limit. If your service moves more data than that at once, pass file descriptors instead.
+- Refuse to parse interface descriptions with types that are nested more than 64 levels deep. They could use up the whole stack and crash the program. Each array, map and inline type is one level.
+
 ## 0.11.0 - 2026-12-27
 
 ### ✨ Added

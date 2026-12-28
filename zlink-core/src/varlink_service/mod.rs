@@ -10,9 +10,9 @@ pub use info::{Info, OwnedInfo};
 mod api;
 pub use api::{Error, Method, OwnedError, OwnedReply, Reply, Result};
 
-#[cfg(all(feature = "idl-parse", feature = "std"))]
+#[cfg(all(feature = "idl-parse", feature = "proxy", feature = "std"))]
 mod proxy;
-#[cfg(all(feature = "idl-parse", feature = "std"))]
+#[cfg(all(feature = "idl-parse", feature = "proxy", feature = "std"))]
 pub use proxy::{Chain, Proxy};
 
 #[cfg(feature = "idl")]

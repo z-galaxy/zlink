@@ -15,7 +15,7 @@ name = "zlink-codegen"
 path = "src/main.rs"
 
 [dependencies]
-zlink = { path = "../zlink", version = "0.11.0", features = [
+zlink = { path = "../zlink", version = "0.11.1", features = [
     "idl",
     "idl-parse",
 ] }

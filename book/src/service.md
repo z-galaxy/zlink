@@ -162,8 +162,8 @@ A server limits the number of file descriptors that its clients take up. Otherwi
 up all those of the process. Each connection counts as two. Each file descriptor that a client
 [sends along with a call](#passing-file-descriptors) counts as one until the method returns. If the
 method streams its replies, it counts until the stream ends. Each file descriptor of a reply counts
-as one while the client doesn't read the reply. On macOS, each socket of a reply counts as one until
-the connection ends, because the server has to keep it open until then. The server closes the
+as one while it waits to be sent. On macOS, each socket of a reply counts as one until the
+connection ends, because the server has to keep it open until then. The server closes the
 connections that go over the limit. Further clients can connect again once others leave.
 
 All clients together can take up three quarters of `RLIMIT_NOFILE`, the number of file descriptors

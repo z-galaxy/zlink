@@ -114,8 +114,7 @@ where
     /// * Each file descriptor that a client sends counts as one until the method that gets it
     ///   returns. If the method streams its replies, it counts until the stream ends. If the method
     ///   upgrades the connection to another protocol, it counts until that protocol ends.
-    /// * Each file descriptor of a reply counts as one while the server waits for the client to
-    ///   read.
+    /// * Each file descriptor of a reply counts as one while it waits to be sent.
     /// * On macOS, each socket of a reply counts as one until the connection ends. The server has
     ///   to keep it open until then. Otherwise, the system could shut it down on its way to the
     ///   client.
@@ -141,7 +140,7 @@ where
     /// * further clients, until others leave. The Varlink specification recommends that. The server
     ///   may also refuse a client right after another one left, because it may not know that yet.
     /// * clients that send more file descriptors than there's room for.
-    /// * clients that don't read their replies, if there's no room for the file descriptors of
+    /// * clients whose replies have file descriptors that wait to be sent, if there's no room for
     ///   these.
     /// * clients that get more sockets than there's room for. This only happens on macOS.
     ///

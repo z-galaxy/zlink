@@ -72,8 +72,8 @@
 //!   the server set it (see `TakeOver`). Clients leave their sockets as they are, as whether a
 //!   client expects file descriptors changes from call to call.
 //! * A server closes the connection of a client that sends more file descriptors than the server
-//!   has room for, or leaves that many unread. Clients could use up all those of the process
-//!   otherwise (see `Server::run`).
+//!   has room for. The file descriptors of replies count too while they wait to be sent. Clients
+//!   could use up all those of the process otherwise (see `Server::run`).
 //! * A method that takes file descriptors has to cope with a call that comes with the wrong number
 //!   of them, and should answer it with the `org.varlink.service.InvalidParameter` error (see
 //!   [`interface`]).
