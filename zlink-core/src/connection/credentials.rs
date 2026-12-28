@@ -35,10 +35,12 @@ impl Credentials {
 
     /// The numeric process ID, on platforms that have this concept.
     ///
-    /// On Unix, this is the process ID defined by POSIX. It's `None` where it isn't known: on
-    /// DragonFly, and on FreeBSD before 13, for any peer, on Apple's platforms, once the peer
-    /// closed its end, and on Linux and Android, when the peer is invisible in the PID namespace of
-    /// this process, such as a client outside the container of a service.
+    /// On Unix, this is the process ID defined by POSIX. It's `None` where it isn't known:
+    ///
+    /// * on DragonFly, and on FreeBSD before 13, for any peer
+    /// * on Apple's platforms, for a peer that had closed its end by the time of the lookup
+    /// * on Linux and Android, for a peer that is invisible in the PID namespace of this process,
+    ///   such as a client outside the container of a service
     pub fn process_id(&self) -> Option<Pid> {
         self.basic.process_id
     }

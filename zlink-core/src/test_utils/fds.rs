@@ -1,12 +1,15 @@
 //! File descriptors passed over Unix sockets, for the tests of zlink and of its runtime crates.
 
 use std::{
+    fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
 };
+
+use crate::connection::socket::WriteHalf;
 
 /// Send `ping` over `socket` along with one end of a pair of sockets, and return the other end.
 ///
@@ -58,11 +61,50 @@ pub fn check_refused<T>(sent: io::Result<T>) {
     }
 }
 
+/// Write single bytes to `socket` until it has no room for another, and count them.
+///
+/// It also makes the socket non-blocking.
+pub fn fill(mut socket: &UnixStream) -> usize {
+    socket.set_nonblocking(true).unwrap();
+    (0..)
+        .take_while(|_| match socket.write(&[0]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            written => written.unwrap() == 1,
+        })
+        .count()
+}
+
+/// Write a byte to `half`, along with a file descriptor.
+pub async fn write_fd(half: &mut impl WriteHalf) -> crate::Result<usize> {
+    half.write(
+        b"a",
+        &[file()],
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .await
+}
+
+/// Write a byte to `half`, along with a file descriptor, without waiting.
+pub fn try_write_fd(half: &mut impl WriteHalf) -> crate::Result<Option<usize>> {
+    half.try_write(
+        b"a",
+        &[file()],
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
+
 /// A file descriptor to pass: one end of a pair of sockets, whose other end is closed.
 pub fn fd() -> OwnedFd {
     let (fd, _) = UnixStream::pair().unwrap();
 
     fd.into()
+}
+
+/// A file descriptor to pass that isn't a socket.
+pub fn file() -> OwnedFd {
+    File::open("/dev/null").unwrap().into()
 }
 
 /// Whether a socket can refuse the file descriptors that its peer sends, which takes the

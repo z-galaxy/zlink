@@ -71,6 +71,9 @@
 //!   `ReadHalf::set_pass_fds`). The socket of a connection upgraded to another protocol stays as
 //!   the server set it (see `TakeOver`). Clients leave their sockets as they are, as whether a
 //!   client expects file descriptors changes from call to call.
+//! * A server closes the connection of a client that sends more file descriptors than the server
+//!   has room for, or leaves that many unread. Clients could use up all those of the process
+//!   otherwise (see `Server::run`).
 //! * A method that takes file descriptors has to cope with a call that comes with the wrong number
 //!   of them, and should answer it with the `org.varlink.service.InvalidParameter` error (see
 //!   [`interface`]).
@@ -93,10 +96,18 @@
 pub mod byte_stream;
 #[cfg(feature = "std")]
 mod credentials;
+#[cfg(all(feature = "std", feature = "server"))]
+mod fd_limit;
+#[cfg(all(feature = "std", feature = "server"))]
+pub(crate) use fd_limit::{FdLimit, FdUsage};
 #[cfg(all(feature = "handover", target_os = "linux"))]
 mod handover;
 #[cfg(all(feature = "handover", target_os = "linux"))]
 pub use handover::Handover;
+#[cfg(all(not(feature = "std"), feature = "server"))]
+mod no_fd_limit;
+#[cfg(all(not(feature = "std"), feature = "server"))]
+pub(crate) use no_fd_limit::{FdLimit, FdUsage};
 #[cfg(feature = "server")]
 mod peer_info;
 #[cfg(feature = "server")]
@@ -804,9 +815,11 @@ where
         iter.try_fold(chain, |chain, (call, fds)| chain.append(&call, fds))
     }
 
-    /// Get the peer credentials.
+    /// The credentials of the peer.
     ///
-    /// This method caches the credentials on the first call.
+    /// The connection fetches them from its socket once and keeps them. This method only fetches
+    /// them if the connection doesn't have them yet. The Unix domain socket listeners of the
+    /// runtime crates fetch them when they accept a connection.
     #[cfg(feature = "std")]
     pub async fn peer_credentials(&mut self) -> std::io::Result<&std::sync::Arc<Credentials>>
     where
@@ -837,6 +850,22 @@ where
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub fn set_credentials(&mut self, credentials: Option<PassedCredentials>) {
         self.write.set_credentials(credentials);
+    }
+
+    /// The ID of the user that the client at the other end runs as. It's `None` if the connection
+    /// doesn't have the credentials of the client.
+    ///
+    /// A server limits what the clients of one user can take up (see [`FdUsage`]).
+    #[cfg(feature = "server")]
+    pub(crate) fn peer_user(&self) -> Option<u32> {
+        #[cfg(feature = "std")]
+        return self
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.unix_user_id().as_raw());
+        // Only the connections of `std` have credentials.
+        #[cfg(not(feature = "std"))]
+        return None;
     }
 
     /// What is known of the peer at the other end of the connection.
@@ -880,6 +909,36 @@ where
             #[cfg(feature = "std")]
             fds,
         )
+    }
+
+    /// Flush the connection for the server that serves it (see
+    /// [`WriteConnection::flush_to_client`]).
+    #[cfg(feature = "server")]
+    pub(crate) async fn flush_to_client(&mut self) -> Result<()> {
+        self.read.fail_if_broken()?;
+        self.write.flush_to_client().await
+    }
+
+    /// Count the file descriptors of the connection with `usage` from now on.
+    ///
+    /// Those that the connection has already count too, even if they go over the limit. The
+    /// connection receives nothing after a message whose file descriptors go over the limit.
+    #[cfg(feature = "server")]
+    pub(crate) fn set_fd_usage(&mut self, usage: FdUsage) {
+        #[cfg(feature = "std")]
+        self.write.set_fd_usage(usage.of_other_half());
+        self.read.set_fd_usage(usage);
+    }
+
+    /// Take the counter of the connection. The connection has no limit then.
+    ///
+    /// The file descriptors of the replies stop counting at once. The others count until the
+    /// counter is dropped.
+    #[cfg(feature = "server")]
+    pub(crate) fn take_fd_usage(&mut self) -> Option<FdUsage> {
+        #[cfg(feature = "std")]
+        let _ = self.write.take_fd_usage();
+        self.read.take_fd_usage()
     }
 
     /// Wait until the peer leaves, while we have nothing to send to it, and return whether it did.

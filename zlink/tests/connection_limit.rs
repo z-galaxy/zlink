@@ -15,11 +15,12 @@ use std::{
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
     pin::pin,
+    time::Duration,
 };
 
 use fd_limit::{lowest_free_fd, set_fd_limit};
 use futures_util::{Stream, StreamExt, stream};
-use server_utils::{LOOK_INTERVAL, QUIET, with_server};
+use server_utils::{QUIET, with_server};
 use tokio::time::{sleep, timeout};
 use zlink::{
     MultiServer, Reply, Server,
@@ -37,10 +38,13 @@ use zlink::zruntime::unix;
 
 #[test_log::test(tokio::test)]
 async fn clients_beyond_the_limit_are_refused_until_others_leave() -> Result<(), Box<dyn Error>> {
-    // The process has both ends of each connection open, which takes three quarters of the limit.
-    // The rest is for the file descriptors that it has open already, and a few more.
-    let limit = 4 * (lowest_free_fd() + 16);
-    let num_served = limit * 3 / 8;
+    // The process has both ends of each connection open. On Linux, it also has a pidfd that comes
+    // with the credentials of the client. All of these take less than 7/8 of the limit. The rest is
+    // for the file descriptors that the process has open already, and a few more.
+    let limit = 8 * (lowest_free_fd() + 8);
+    // The clients are of a single user, so the server keeps a quarter of its room for others.
+    let room = limit * 3 / 4;
+    let num_served = (room - room / 4) / 2;
     set_fd_limit(limit);
     let dir = tempfile::tempdir()?;
 
@@ -128,6 +132,9 @@ async fn watch_and_stop_writing(
 
     Ok(replies)
 }
+
+/// How long a server waits before it looks for the same client again.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(zlink::Service)]
 struct ExampleService(Example);

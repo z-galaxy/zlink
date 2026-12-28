@@ -29,8 +29,6 @@ where
     LocalSet::new().run_until(run).await
 }
 
-/// How long a server waits before it looks for the same client again.
-pub const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a test gives a server to react, or to show that it doesn't.
 pub const QUIET: Duration = Duration::from_millis(50);
 

@@ -10,13 +10,14 @@ use core::{
 };
 
 use super::{
-    NextStep, Replies, SetUp,
-    connection_limit::ConnectionLimit,
-    enqueue_item, listener,
+    NextStep, Replies, SetUp, enqueue_item, listener,
     service::{self, TakeOver, Upgraded},
     yield_now,
 };
-use crate::{Connection, connection::Socket};
+use crate::{
+    Connection,
+    connection::{FdLimit, FdUsage, Socket},
+};
 
 /// A server that serves each connection with a service of its own.
 ///
@@ -133,9 +134,9 @@ where
     /// listener stops accepting connections, the server returns once it's done with all of them.
     /// [`MultiServer::run_until`] stops it gracefully instead.
     ///
-    /// The server limits the number of its connections as [`Server::run`] does, and makes no
-    /// service for a connection beyond the limit. A client that leaves during a method call counts
-    /// until the method returns.
+    /// The server limits the number of file descriptors that its clients take up (see
+    /// [`Server::run`]). It makes no service for a connection that it has no room for. The
+    /// connection of a client that leaves during a method call counts until the method returns.
     ///
     /// If the listener fails to accept a connection, the server stops serving its connections as it
     /// does once the future given to [`MultiServer::run_until`] completes, and then returns the
@@ -184,6 +185,19 @@ where
     where
         Stop: Future<Output = ()>,
     {
+        self.serve(FdLimit::new(), stop).await
+    }
+
+    /// Run the server until `stop` completes (see [`MultiServer::run_until`]). `limit` applies to
+    /// all of its connections.
+    async fn serve<Stop>(
+        self,
+        mut limit: FdLimit,
+        stop: Stop,
+    ) -> crate::Result<MultiStopped<Listener, Make>>
+    where
+        Stop: Future<Output = ()>,
+    {
         let Self {
             mut listener,
             mut make_service,
@@ -197,6 +211,8 @@ where
             .into_iter()
             .map(|(mut conn, service)| {
                 Make::Service::take_in(&mut conn);
+                // The server serves these even if they go over the limit.
+                conn.set_fd_usage(limit.new_usage(conn.peer_user()));
 
                 Slot::Writing {
                     conn,
@@ -206,7 +222,6 @@ where
             })
             .collect();
         let mut stopped = false;
-        let mut limit = ConnectionLimit::new();
         let mut listener_closed = false;
         // The connection that the next round starts with. Some runtimes let a task do only so much
         // I/O before it yields, so a round may not get to all the connections.
@@ -321,12 +336,17 @@ where
             // What the round accepted is taken care of whether `stop` cut it short or not.
             match accepted {
                 Some(Ok(Some(mut conn))) => {
-                    if limit.has_room(slots.len()) {
+                    let mut usage = limit.new_usage(conn.peer_user());
+                    if usage.add(FdUsage::FDS_PER_CONNECTION) {
+                        conn.set_fd_usage(usage);
                         Make::Service::take_in(&mut conn);
                         let service = make_service.make_service(&mut conn);
                         slots.push(Slot::Reading { conn, service });
                     } else {
-                        limit.refuse(conn);
+                        debug!(
+                            "There's no room for client {}. Closing its connection",
+                            conn.id()
+                        );
                     }
                     // The server yields once it has accepted a connection, as it does after a
                     // round in which a connection did something, so that a listener that always
@@ -515,11 +535,13 @@ where
         stream: Replies<Service::ReplyStream>,
     },
     /// Upgraded to another protocol, and served by the future that took the connection over. The
-    /// service is dropped once the future completes, as it is with the connection otherwise.
+    /// service is dropped once the future completes, as it is with the connection otherwise. The
+    /// file descriptors of the connection count until then.
     Upgraded {
         id: usize,
         taking_over: Pin<Box<TakingOver>>,
         _service: Service,
+        _usage: Option<FdUsage>,
     },
     /// Closed, or failed, and so done with.
     Closed,
@@ -582,12 +604,13 @@ where
                     };
                 }
                 Slot::Writing { conn, .. } => {
+                    let writing = conn.flush_to_client();
                     // Once stopped, a client that doesn't read can't hold up the server: what can't
                     // be written without waiting for it stays in the connection.
                     let written = if stopped {
-                        poll_once(conn.flush()).await
+                        poll_once(writing).await
                     } else {
-                        Some(conn.flush().await)
+                        Some(writing.await)
                     };
                     if let Some(Err(e)) = written {
                         warn!("Error writing to client {}: {:?}", conn.id(), e);
@@ -596,7 +619,7 @@ where
                         return self;
                     }
                     let Slot::Writing {
-                        conn,
+                        mut conn,
                         service,
                         next,
                     } = mem::replace(self, Slot::Closed)
@@ -617,11 +640,13 @@ where
                         NextStep::Upgrade(state) if !stopped => {
                             let id = conn.id();
                             trace!("Client {} upgraded, handing over its socket", id);
+                            let usage = conn.take_fd_usage();
                             let taking_over = Box::pin(take_over(state, Upgraded::new(conn)));
                             *self = Slot::Upgraded {
                                 id,
                                 taking_over,
                                 _service: service,
+                                _usage: usage,
                             };
                         }
                         NextStep::Upgrade(_) => debug!(
@@ -696,10 +721,14 @@ where
     }
 
     /// The connection and its service, if the connection waits for the next method call, as it
-    /// does between two calls.
+    /// does between two calls. The limit of the server doesn't apply to it any more.
     fn into_reading(self) -> Option<(Connection<Sock>, Service)> {
         match self {
-            Slot::Reading { conn, service } => Some((conn, service)),
+            Slot::Reading { mut conn, service } => {
+                conn.take_fd_usage();
+
+                Some((conn, service))
+            }
             _ => None,
         }
     }
@@ -770,6 +799,11 @@ mod tests {
         test_utils::mock_socket::MockSocket,
         varlink_service,
     };
+    #[cfg(feature = "std")]
+    use crate::{
+        server::tests::{Users, never_reading, sending_fds},
+        test_utils::fds::file,
+    };
 
     #[test]
     fn slow_call_holds_up_no_other_connection() {
@@ -817,9 +851,11 @@ mod tests {
         );
         let stopped = server.run_until(calls.stop.raised()).await.unwrap();
         assert_eq!(calls.counted.get(), 1);
-        let [(conn, service)] = <[_; 1]>::try_from(stopped.connections).unwrap();
+        let [(mut conn, service)] = <[_; 1]>::try_from(stopped.connections).unwrap();
         // The call under way got its reply before the server stopped.
         assert_eq!(conn.write().write_half().written_data(), b"{}\0");
+        // The limit of the server doesn't apply to the connection any more.
+        assert!(conn.take_fd_usage().is_none());
 
         // Another server serves the connection on with its service, starting with the call that
         // the first one read, and makes no service for it.
@@ -1030,6 +1066,108 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(gate.passed.get(), 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clients_of_one_user_leave_room_for_those_of_others() {
+        let calls = Rc::new(Calls::stopping_after(1));
+        let server = MultiServer::new(
+            Users::new(&[1, 1, 1, 1, 1, 1, 2, 2, 3]),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        );
+        // This has room for six connections.
+        let limit = FdLimit::with_max_fds(16);
+        let mut run = pin!(server.serve(limit, calls.stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let stopped = (0..1000)
+            .find_map(|_| match run.as_mut().poll(&mut cx) {
+                Poll::Ready(stopped) => Some(stopped.unwrap()),
+                Poll::Pending => None,
+            })
+            .expect("the server refused the only client of the last user");
+        let users: Vec<_> = stopped
+            .connections
+            .iter()
+            .filter_map(|(conn, _)| conn.peer_user())
+            .collect();
+        assert_eq!(users, [1, 1, 1, 1, 2, 3]);
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
+        let calls = Rc::new(Calls::stopping_after(0));
+        // All of the calls are there at once.
+        let connections = (0..3).map(|_| (sending_fds(), Stopping(calls.clone())));
+        let server = MultiServer::new(
+            Sockets(Some(VecDeque::new())),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        )
+        .with_connections(connections);
+        // Besides the connections, this has room for the file descriptors of a single call.
+        let limit = FdLimit::with_max_fds(16);
+        server.serve(limit, core::future::pending()).await.unwrap();
+        assert_eq!(calls.counted.get(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[tokio::test]
+    async fn fds_that_clients_dont_read_take_the_room_of_connections() {
+        let calls = Rc::new(Calls::stopping_after(3));
+        let connections = (0..3).map(|_| (never_reading(), Stopping(calls.clone())));
+        // The server accepts one of these before it handles the calls. It accepts the other one
+        // once the replies wait.
+        let further = (0..2).map(|_| MockSocket::with_responses(&[]).staying_open());
+        let server = MultiServer::new(
+            Sockets(Some(further.collect())),
+            |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
+        )
+        .with_connections(connections);
+        // Besides three connections, this has room for the file descriptors of two replies.
+        let limit = FdLimit::with_max_fds(16);
+        let stopped = server.serve(limit, calls.stop.raised()).await.unwrap();
+        assert_eq!(calls.handled.get(), 3);
+        assert_eq!(stopped.connections.len(), 3);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fds_of_replies_count_even_if_the_server_stopped() {
+        // The calls wait for the gate, which opens once the server is stopped. Each of them gets
+        // three files. The clients make no room for the replies.
+        let gate = Rc::new(Gate::default());
+        let connections = (0..3).map(|_| {
+            let call = b"{\"method\":\"org.example.WaitForFiles\"}\0";
+            let conn = Connection::new(socket(&[call]).stalling_after(0));
+
+            (conn, Gated(gate.clone()))
+        });
+        let server = MultiServer::new(Sockets(None), |_: &mut Connection<MockSocket>| {
+            Gated(gate.clone())
+        })
+        .with_connections(connections);
+        // Besides three connections, this has room for the file descriptors of two replies.
+        let limit = FdLimit::with_max_fds(16);
+        let stop = Flag::default();
+        let mut serving = pin!(server.serve(limit, stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        for num_polls in 0..100 {
+            if num_polls == 50 {
+                stop.raise();
+            }
+            assert!(serving.as_mut().poll(&mut cx).is_pending());
+        }
+
+        gate.open.raise();
+        let stopped = (0..100)
+            .find_map(|_| match serving.as_mut().poll(&mut cx) {
+                Poll::Ready(stopped) => Some(stopped),
+                Poll::Pending => None,
+            })
+            .expect("the server waited for a client");
+        assert_eq!(gate.passed.get(), 3);
+        assert_eq!(stopped.unwrap().connections.len(), 2);
     }
 
     #[tokio::test]
@@ -1584,10 +1722,19 @@ mod tests {
     #[derive(Debug, Default)]
     struct Gate {
         open: Flag,
-        // Raised by `Wait` calls as they start to wait.
+        // Raised by the calls that wait for the gate, as they start to wait.
         stop: Flag,
-        // The `Wait` calls that passed the gate.
+        // The calls that passed the gate.
         passed: Cell<usize>,
+    }
+
+    impl Gate {
+        // Raise the stop, and wait for the gate to open.
+        async fn pass(&self) {
+            self.stop.raise();
+            self.open.raised().await;
+            self.passed.set(self.passed.get() + 1);
+        }
     }
 
     #[derive(Debug)]
@@ -1598,6 +1745,10 @@ mod tests {
     enum GateMethod {
         #[serde(rename = "org.example.Wait")]
         Wait,
+        // As `Wait`, but the reply passes three files along.
+        #[cfg(feature = "std")]
+        #[serde(rename = "org.example.WaitForFiles")]
+        WaitForFiles,
         #[serde(rename = "org.example.Open")]
         Open,
         #[serde(rename = "org.example.Upgrade")]
@@ -1628,11 +1779,16 @@ mod tests {
             let gate = &self.0;
             let reply = match method.method() {
                 GateMethod::Wait => {
-                    gate.stop.raise();
-                    gate.open.raised().await;
-                    gate.passed.set(gate.passed.get() + 1);
+                    gate.pass().await;
 
                     MethodReply::Single(None)
+                }
+                #[cfg(feature = "std")]
+                GateMethod::WaitForFiles => {
+                    gate.pass().await;
+                    let files = (0..3).map(|_| file().into()).collect();
+
+                    return (MethodReply::Single(None), files);
                 }
                 GateMethod::Open => {
                     gate.open.raise();

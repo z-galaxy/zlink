@@ -10,6 +10,8 @@ use crate::call::Incoming;
 use crate::connection::PassedCredentials;
 use crate::{Result, varlink_service};
 
+#[cfg(feature = "server")]
+use super::FdUsage;
 use super::{
     BUFFER_SIZE, Call, MAX_BUFFER_SIZE, RecvResult,
     reply::{self, Received, Reply},
@@ -26,6 +28,8 @@ use serde::{
 };
 use serde_json::value::RawValue;
 
+#[cfg(all(feature = "std", feature = "server"))]
+use std::io;
 #[cfg(feature = "std")]
 use std::os::fd::OwnedFd;
 
@@ -68,7 +72,12 @@ pub struct ReadConnection<Read: ReadHalf> {
     // Whether the messages received come with the file descriptors that the peer sent with them.
     #[cfg(feature = "std")]
     receive_fds: bool,
-    // Whether a message that broke the protocol was received, after which none is.
+    // Counts the file descriptors that the connection takes up. Only the connections of a server
+    // have one.
+    #[cfg(feature = "server")]
+    fd_usage: Option<FdUsage>,
+    // Whether the connection received a message that broke the protocol, or one with more file
+    // descriptors than the server has room for. It receives nothing after such a message.
     broken: bool,
     // The number of calls whose last reply was received. The replies come in the order of the
     // calls, so this is also the index of the next one's call among the `WriteConnection::calls`.
@@ -91,6 +100,8 @@ impl<Read: ReadHalf> ReadConnection<Read> {
             received_credentials: None,
             #[cfg(feature = "std")]
             receive_fds: false,
+            #[cfg(feature = "server")]
+            fd_usage: None,
             broken: false,
             num_answered_calls: 0,
         }
@@ -322,6 +333,36 @@ impl<Read: ReadHalf> ReadConnection<Read> {
         .await
     }
 
+    /// Count the file descriptors that the connection takes up now, if a server serves it.
+    ///
+    /// These are its own, and those of the calls that the service has yet to get. The server calls
+    /// this once the service is done with a call. The file descriptors of that call stop counting
+    /// then.
+    #[cfg(feature = "server")]
+    pub(crate) fn count_fds(&mut self) {
+        #[cfg(feature = "std")]
+        if let Some(usage) = &mut self.fd_usage {
+            let pending = self.pending_fds.iter().map(|pending| pending.fds.len());
+            usage.set(FdUsage::FDS_PER_CONNECTION + pending.sum::<usize>());
+        }
+    }
+
+    /// Count the file descriptors of the connection with `usage` from now on.
+    ///
+    /// Those that the connection has already count too, even if they go over the limit. The
+    /// connection receives nothing after a message whose file descriptors go over the limit.
+    #[cfg(feature = "server")]
+    pub(super) fn set_fd_usage(&mut self, usage: FdUsage) {
+        self.fd_usage = Some(usage);
+        self.count_fds();
+    }
+
+    /// Take the counter of the connection. The connection has no limit then.
+    #[cfg(feature = "server")]
+    pub(super) fn take_fd_usage(&mut self) -> Option<FdUsage> {
+        self.fd_usage.take()
+    }
+
     /// Receives the replies to `calls` that weren't received yet, and discards them, along with
     /// their file descriptors.
     ///
@@ -542,6 +583,19 @@ impl<Read: ReadHalf> ReadConnection<Read> {
                     self.broken = true;
 
                     return Err(crate::Error::ProtocolViolation);
+                }
+                #[cfg(feature = "server")]
+                if let Some(usage) = &mut self.fd_usage
+                    && !usage.add(result.fds().len())
+                {
+                    debug!(
+                        "connection {}: there's no room for the {} file descriptors that it received",
+                        self.id,
+                        result.fds().len()
+                    );
+                    self.broken = true;
+
+                    return Err(io::Error::from_raw_os_error(libc::EMFILE).into());
                 }
                 self.pending_fds.push_back(PendingFds {
                     pos,

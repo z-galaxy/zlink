@@ -21,8 +21,13 @@ use std::{
     path::Path,
 };
 
+#[cfg(feature = "server")]
+use crate::connection::{
+    Connection,
+    socket::{FetchPeerCredentials, Socket},
+};
 use crate::connection::{Credentials, PassedCredentials, socket::ReadResult};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "server"))]
 use crate::log::debug2format;
 
 /// Receive a message from a Unix socket, including any file descriptors.
@@ -99,6 +104,34 @@ pub fn set_pass_fds(fd: impl AsFd, pass: bool) -> io::Result<()> {
 #[doc(hidden)]
 pub fn enable_passcred(fd: impl AsFd) -> io::Result<()> {
     zocket::set_pass_credentials(fd, true)
+}
+
+/// Create the connection for a socket that a listener accepted.
+///
+/// This fetches the credentials of the client. The servers use them to limit what each user can
+/// take up (see `Server::run`). If that fails, such as on a platform that doesn't support it, the
+/// connection goes without them.
+///
+/// On Linux, this also tags the socket with its Varlink role (see [`tag_socket`]).
+#[cfg(feature = "server")]
+#[doc(hidden)]
+pub async fn accepted<S>(socket: S) -> Connection<S>
+where
+    S: Socket + AsFd,
+    S::ReadHalf: FetchPeerCredentials,
+{
+    #[cfg(target_os = "linux")]
+    tag_socket(&socket, SocketRole::Server);
+    let mut conn = Connection::new(socket);
+    if let Err(e) = conn.peer_credentials().await {
+        debug!(
+            "connection {}: failed to fetch the credentials of the client: {:?}",
+            conn.id(),
+            debug2format(&e)
+        );
+    }
+
+    conn
 }
 
 /// The role a Unix socket plays in Varlink IPC.
@@ -367,6 +400,32 @@ pub fn socket_xattr_supported() -> bool {
     let _ = SUPPORTED.set(supported);
 
     supported
+}
+
+/// Send a message to a non-blocking Unix socket, as [`sendmsg`] does, unless it has no room.
+///
+/// The output is `None` if it has no room.
+#[doc(hidden)]
+pub fn try_sendmsg(
+    fd: impl AsFd,
+    buf: &[u8],
+    fds: &[impl AsFd],
+    #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
+) -> io::Result<Option<usize>> {
+    // Convert to BorrowedFd for zocket.
+    let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
+    let sent = sendmsg(
+        fd,
+        buf,
+        &fds,
+        #[cfg(target_os = "linux")]
+        creds,
+    );
+
+    match sent {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        sent => sent.map(Some),
+    }
 }
 
 /// Send a message to a Unix socket, including any file descriptors.

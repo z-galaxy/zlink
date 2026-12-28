@@ -96,6 +96,8 @@ impl MockSocket {
                 reads_without_fds: Vec::new(),
                 waits: false,
                 stays_open: false,
+                #[cfg(feature = "std")]
+                peer_uid: None,
             },
             write: MockWriteHalf::new(),
         }
@@ -117,6 +119,15 @@ impl MockSocket {
         self
     }
 
+    /// Have the credentials of the peer name `uid` as its user (std only). By default, they name
+    /// the user of the current process.
+    #[cfg(feature = "std")]
+    pub fn with_peer_uid(mut self, uid: connection::Uid) -> Self {
+        self.read.peer_uid = Some(uid);
+
+        self
+    }
+
     /// Have the write half write in chunks of `chunk` bytes (see
     /// [`MockWriteHalf::writing_in_chunks`]).
     pub fn writing_in_chunks(mut self, chunk: usize) -> Self {
@@ -129,6 +140,15 @@ impl MockSocket {
     /// [`MockWriteHalf::stalling_after`]).
     pub fn stalling_after(mut self, len: usize) -> Self {
         self.write = self.write.stalling_after(len);
+
+        self
+    }
+
+    /// Have each write wait once before it starts, waking its task at once. Some runtimes do that
+    /// to a task that did a lot of I/O, so that other tasks can run. [`WriteHalf::try_write`]
+    /// doesn't wait.
+    pub fn waiting_for_other_tasks(mut self) -> Self {
+        self.write.waits_for_other_tasks = true;
 
         self
     }
@@ -171,6 +191,8 @@ pub struct MockReadHalf {
     waits: bool,
     /// Whether the reads after the last message wait forever.
     stays_open: bool,
+    #[cfg(feature = "std")]
+    peer_uid: Option<connection::Uid>,
 }
 
 impl MockReadHalf {
@@ -249,9 +271,12 @@ impl ReadHalf for MockReadHalf {
 #[cfg(feature = "std")]
 impl connection::socket::FetchPeerCredentials for MockReadHalf {
     async fn fetch_peer_credentials(&self) -> std::io::Result<connection::Credentials> {
-        // For mock sockets, return credentials of the current process.
-        // SAFETY: The call takes nothing, and always succeeds.
-        let uid = connection::Uid::from_raw(unsafe { libc::getuid() });
+        // For mock sockets, return credentials of the current process. The test may set another
+        // user.
+        let uid = self.peer_uid.unwrap_or_else(|| {
+            // SAFETY: The call takes nothing, and always succeeds.
+            connection::Uid::from_raw(unsafe { libc::getuid() })
+        });
         let pid = connection::Pid::from_raw(std::process::id());
         // SAFETY: The call takes nothing, and always succeeds.
         let gid = connection::Gid::from_raw(unsafe { libc::getgid() });
@@ -285,6 +310,8 @@ pub struct MockWriteHalf {
     room: usize,
     /// Whether a write that waits for room waits forever.
     stalls: bool,
+    /// Whether each write waits once before it starts.
+    waits_for_other_tasks: bool,
     /// Whether a flush waits once `flushed` is set.
     waits_to_flush_again: bool,
     flushed: bool,
@@ -308,6 +335,7 @@ impl MockWriteHalf {
             chunk: None,
             room: 0,
             stalls: false,
+            waits_for_other_tasks: false,
             waits_to_flush_again: false,
             flushed: false,
             #[cfg(feature = "std")]
@@ -394,15 +422,40 @@ impl WriteHalf for MockWriteHalf {
             &crate::connection::PassedCredentials,
         >,
     ) -> crate::Result<usize> {
+        if self.waits_for_other_tasks {
+            wait_once().await;
+        }
+        if let Some(chunk) = self.chunk
+            && self.room == 0
+        {
+            if self.stalls {
+                core::future::pending::<()>().await;
+            }
+            wait_once().await;
+            self.room = chunk;
+        }
+        let written = self.try_write(
+            buf,
+            #[cfg(feature = "std")]
+            fds,
+            #[cfg(all(feature = "std", target_os = "linux"))]
+            credentials,
+        )?;
+
+        Ok(written.expect("the socket has room now"))
+    }
+
+    fn try_write(
+        &mut self,
+        buf: &[u8],
+        #[cfg(feature = "std")] fds: &[impl std::os::fd::AsFd],
+        #[cfg(all(feature = "std", target_os = "linux"))] credentials: Option<
+            &crate::connection::PassedCredentials,
+        >,
+    ) -> crate::Result<Option<usize>> {
         let len = match self.chunk {
-            Some(chunk) => {
-                if self.room == 0 {
-                    if self.stalls {
-                        core::future::pending::<()>().await;
-                    }
-                    wait_once().await;
-                    self.room = chunk;
-                }
+            Some(_) if self.room == 0 => return Ok(None),
+            Some(_) => {
                 let len = buf.len().min(self.room);
                 self.room -= len;
 
@@ -442,7 +495,7 @@ impl WriteHalf for MockWriteHalf {
         }
         self.written.extend_from_slice(&buf[..len]);
 
-        Ok(len)
+        Ok(Some(len))
     }
 
     async fn flush(&mut self) -> crate::Result<()> {

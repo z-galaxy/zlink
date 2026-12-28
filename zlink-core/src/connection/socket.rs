@@ -1,9 +1,10 @@
 //! The low-level Socket read and write traits.
 
 use core::future::Future;
-
 #[cfg(feature = "std")]
 use std::os::fd::{AsFd, OwnedFd};
+
+use futures_util::FutureExt;
 
 /// The socket trait.
 ///
@@ -125,6 +126,40 @@ pub trait WriteHalf: core::fmt::Debug {
             &crate::connection::PassedCredentials,
         >,
     ) -> impl Future<Output = crate::Result<usize>>;
+
+    /// Write as much of `buf` to the socket as it has room for right now, without waiting.
+    ///
+    /// The output is `None` if none of `buf` could be written right now. Otherwise, this does the
+    /// same as [`WriteHalf::write`].
+    ///
+    /// The servers use this to find out whether the file descriptors of a reply have to wait until
+    /// the client has room for them. Those that do count towards the limit of the server (see
+    /// `Server::run`).
+    ///
+    /// Notes for implementers:
+    ///
+    /// * The default polls [`WriteHalf::write`] once.
+    /// * If the socket can pass file descriptors, the output must be `None` only if the socket has
+    ///   no room. The default isn't enough if `write` can also wait for something else. For
+    ///   example, Tokio makes a task that did a lot of I/O wait until other tasks have run.
+    fn try_write(
+        &mut self,
+        buf: &[u8],
+        #[cfg(feature = "std")] fds: &[impl AsFd],
+        #[cfg(all(feature = "std", target_os = "linux"))] credentials: Option<
+            &crate::connection::PassedCredentials,
+        >,
+    ) -> crate::Result<Option<usize>> {
+        self.write(
+            buf,
+            #[cfg(feature = "std")]
+            fds,
+            #[cfg(all(feature = "std", target_os = "linux"))]
+            credentials,
+        )
+        .now_or_never()
+        .transpose()
+    }
 
     /// Write all of `buf` to the socket, calling [`WriteHalf::write`] as many times as needed, and
     /// then [`WriteHalf::flush`].

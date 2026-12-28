@@ -12,10 +12,11 @@ use std::{
     path::Path,
     pin::pin,
     rc::Rc,
+    time::Duration,
 };
 
 use futures_util::{Stream, StreamExt, stream};
-use server_utils::{LOOK_INTERVAL, QUIET, with_server};
+use server_utils::{QUIET, with_server};
 use tokio::{
     sync::Notify,
     time::{sleep, timeout},
@@ -129,6 +130,9 @@ async fn client_that_stopped_writing_is_looked_for_again() -> Result<(), Box<dyn
 
     Ok(())
 }
+
+/// How long a server waits before it looks for the same client again.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What a client does with its socket while it waits for the next reply.
 type Act = fn(UnixStream) -> io::Result<()>;
