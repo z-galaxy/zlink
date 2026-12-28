@@ -396,8 +396,8 @@ async fn stopped_server_gives_back_its_connections() {
     let [mut conn] = <[_; 1]>::try_from(stopped.connections).unwrap();
     // The call under way got its reply before the server stopped.
     assert_eq!(conn.write().write_half().written_data(), b"{}\0");
-    // The limit of the server doesn't apply to the connection any more.
-    assert!(conn.take_fd_usage().is_none());
+    // The limits of the server don't apply to the connection any more.
+    assert!(conn.take_usage().is_none());
 
     // Another server serves the connection on, starting with the call that the first one read.
     Server::new(Sockets(Some(VecDeque::new())), stopped.service)
@@ -654,7 +654,7 @@ async fn full_server_with_replies_to_send_closes_further_connections() {
         &mut listener,
         &mut Stopping(calls.clone()),
         vec![Connection::new(streaming)],
-        FdLimit::with_max_fds(0),
+        Limits::with_max_fds(0),
         calls.have_streamed(100),
     )
     .await
@@ -691,7 +691,7 @@ fn clients_of_one_user_leave_room_for_those_of_others() {
         &mut service,
         Vec::new(),
         // This has room for six connections.
-        FdLimit::with_max_fds(16),
+        Limits::with_max_fds(16),
         calls.stop.raised(),
     ));
     let mut cx = Context::from_waker(Waker::noop());
@@ -716,7 +716,7 @@ async fn fds_of_a_call_make_room_for_those_of_the_next_client() {
         // All of the calls are there at once.
         (0..3).map(|_| sending_fds()).collect(),
         // Besides the connections, this has room for the file descriptors of a single call.
-        FdLimit::with_max_fds(16),
+        Limits::with_max_fds(16),
         core::future::pending(),
     )
     .await
@@ -733,7 +733,7 @@ async fn fds_that_clients_dont_read_take_the_room_of_connections() {
         &mut Stopping(calls.clone()),
         (0..3).map(|_| never_reading()).collect(),
         // Besides the connections, this has room for the file descriptors of two replies.
-        FdLimit::with_max_fds(16),
+        Limits::with_max_fds(16),
         calls.stop.raised(),
     )
     .await

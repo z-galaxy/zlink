@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use serde::Serialize;
 
 #[cfg(all(feature = "std", feature = "server"))]
-use super::FdUsage;
+use super::Usage;
 use super::{BUFFER_SIZE, Call, MAX_BUFFER_SIZE, Reply, socket::WriteHalf};
 use crate::{
     call::{NO_METHOD, has_method},
@@ -58,7 +58,7 @@ pub struct WriteConnection<Write: WriteHalf> {
     // `held_sockets`, and the sockets that a flush is about to add to these. Only the connections
     // of a server have one.
     #[cfg(all(feature = "std", feature = "server"))]
-    fd_usage: Option<FdUsage>,
+    usage: Option<Usage>,
     #[cfg(all(feature = "std", target_os = "linux"))]
     credentials: Option<crate::connection::PassedCredentials>,
     // The sockets sent that the peer may not have received yet. The kernel of macOS takes a socket
@@ -85,7 +85,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             #[cfg(feature = "std")]
             pending_fds: VecDeque::new(),
             #[cfg(all(feature = "std", feature = "server"))]
-            fd_usage: None,
+            usage: None,
             #[cfg(all(feature = "std", target_os = "linux"))]
             credentials: None,
             #[cfg(all(feature = "std", target_os = "macos"))]
@@ -318,29 +318,27 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.flush().await
     }
 
-    /// Count the file descriptors of the messages with `usage` from now on (see
+    /// Count what the messages take up with `usage` from now on (see
     /// [`WriteConnection::flush_to_client`]).
     ///
-    /// Those that the connection has already count at once, even if they go over the limit.
+    /// The file descriptors that the connection has already count at once, even if they go over the
+    /// limit.
     #[cfg(all(feature = "std", feature = "server"))]
-    pub(super) fn set_fd_usage(&mut self, mut usage: FdUsage) {
-        usage.set(self.num_fds(|_| true));
-        self.fd_usage = Some(usage);
+    pub(super) fn set_usage(&mut self, mut usage: Usage) {
+        usage.fds.set(self.num_fds(|_| true));
+        self.usage = Some(usage);
     }
 
-    /// Take the counter of the messages. Their file descriptors have no limit then.
+    /// Take the counters of the messages. They have no limits then.
     #[cfg(all(feature = "std", feature = "server"))]
-    pub(super) fn take_fd_usage(&mut self) -> Option<FdUsage> {
-        self.fd_usage.take()
+    pub(super) fn take_usage(&mut self) -> Option<Usage> {
+        self.usage.take()
     }
 
-    /// Take the sockets that the connection keeps open, and their counter.
+    /// Take the sockets that the connection keeps open, and their counters.
     #[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
-    pub(super) fn take_held_sockets(&mut self) -> (HeldSockets, Option<FdUsage>) {
-        (
-            core::mem::take(&mut self.held_sockets),
-            self.fd_usage.take(),
-        )
+    pub(super) fn take_held_sockets(&mut self) -> (HeldSockets, Option<Usage>) {
+        (core::mem::take(&mut self.held_sockets), self.usage.take())
     }
 
     /// A connection that writes `data` first, along with `fds`, the file descriptors of its
@@ -512,7 +510,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     // once they're sent, so they have to count before that. This fails if they go over the limit.
     #[cfg(all(feature = "std", feature = "server", target_os = "macos"))]
     fn count_sockets(&mut self) -> crate::Result<()> {
-        if self.fd_usage.is_none() {
+        if self.usage.is_none() {
             return Ok(());
         }
 
@@ -523,11 +521,12 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     // server. This fails if they go over it.
     #[cfg(all(feature = "std", feature = "server"))]
     fn count_fds(&mut self, num_fds: usize) -> crate::Result<()> {
-        let Some(usage) = &mut self.fd_usage else {
+        let Some(usage) = &mut self.usage else {
             return Ok(());
         };
         // Those that count already keep their room, even if the share of the user has shrunk since.
-        if num_fds > usage.num_fds() && !usage.add(num_fds - usage.num_fds()) {
+        let counted = usage.fds.amount();
+        if num_fds > counted && !usage.fds.add(num_fds - counted) {
             debug!(
                 "connection {}: there's no room for the {} file descriptors of its replies",
                 self.id, num_fds
@@ -544,11 +543,12 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     #[cfg(all(feature = "std", feature = "server"))]
     fn uncount_sent_fds(&mut self) {
         // Most file descriptors go at once and never count.
-        let Some(mut usage) = self.fd_usage.take_if(|usage| usage.num_fds() > 0) else {
+        let Some(mut usage) = self.usage.take_if(|usage| usage.fds.amount() > 0) else {
             return;
         };
-        usage.set(usage.num_fds().min(self.num_fds(|_| true)));
-        self.fd_usage = Some(usage);
+        let num_fds = usage.fds.amount().min(self.num_fds(|_| true));
+        usage.fds.set(num_fds);
+        self.usage = Some(usage);
     }
 
     // The number of file descriptors that the messages take up. Of those that are left to write, it

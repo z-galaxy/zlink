@@ -96,18 +96,18 @@
 pub mod byte_stream;
 #[cfg(feature = "std")]
 mod credentials;
-#[cfg(all(feature = "std", feature = "server"))]
-mod fd_limit;
-#[cfg(all(feature = "std", feature = "server"))]
-pub(crate) use fd_limit::{FdLimit, FdUsage};
 #[cfg(all(feature = "handover", target_os = "linux"))]
 mod handover;
 #[cfg(all(feature = "handover", target_os = "linux"))]
 pub use handover::Handover;
+#[cfg(all(feature = "std", feature = "server"))]
+mod limits;
+#[cfg(all(feature = "std", feature = "server"))]
+pub(crate) use limits::{Limits, Usage};
 #[cfg(all(not(feature = "std"), feature = "server"))]
-mod no_fd_limit;
+mod no_limits;
 #[cfg(all(not(feature = "std"), feature = "server"))]
-pub(crate) use no_fd_limit::{FdLimit, FdUsage};
+pub(crate) use no_limits::{Limits, Usage};
 #[cfg(feature = "server")]
 mod peer_info;
 #[cfg(feature = "server")]
@@ -857,7 +857,7 @@ where
     /// The ID of the user that the client at the other end runs as. It's `None` if the connection
     /// doesn't have the credentials of the client.
     ///
-    /// A server limits what the clients of one user can take up (see [`FdUsage`]).
+    /// A server limits what the clients of one user can take up (see [`Usage`]).
     #[cfg(feature = "server")]
     pub(crate) fn peer_user(&self) -> Option<u32> {
         #[cfg(feature = "std")]
@@ -921,26 +921,26 @@ where
         self.write.flush_to_client().await
     }
 
-    /// Count the file descriptors of the connection with `usage` from now on.
+    /// Count what the connection takes up with `usage` from now on.
     ///
-    /// Those that the connection has already count too, even if they go over the limit. The
-    /// connection receives nothing after a message whose file descriptors go over the limit.
+    /// What it takes up already counts too, even if that goes over the limits. The connection
+    /// receives nothing after a message whose file descriptors go over the limit.
     #[cfg(feature = "server")]
-    pub(crate) fn set_fd_usage(&mut self, usage: FdUsage) {
+    pub(crate) fn set_usage(&mut self, usage: Usage) {
         #[cfg(feature = "std")]
-        self.write.set_fd_usage(usage.of_other_half());
-        self.read.set_fd_usage(usage);
+        self.write.set_usage(usage.of_other_half());
+        self.read.set_usage(usage);
     }
 
-    /// Take the counter of the connection. The connection has no limit then.
+    /// Take the counters of the connection. The connection has no limits then.
     ///
-    /// The file descriptors of the replies stop counting at once. The others count until the
-    /// counter is dropped.
+    /// What the replies take up stops counting at once. The rest counts until the counters are
+    /// dropped.
     #[cfg(feature = "server")]
-    pub(crate) fn take_fd_usage(&mut self) -> Option<FdUsage> {
+    pub(crate) fn take_usage(&mut self) -> Option<Usage> {
         #[cfg(feature = "std")]
-        let _ = self.write.take_fd_usage();
-        self.read.take_fd_usage()
+        let _ = self.write.take_usage();
+        self.read.take_usage()
     }
 
     /// Take what a server has to keep until the connection ends.
@@ -949,7 +949,7 @@ where
     #[cfg(feature = "server")]
     pub(crate) fn take_held(&mut self) -> Held {
         Held {
-            _read_usage: self.read.take_fd_usage(),
+            _read_usage: self.read.take_usage(),
             #[cfg(all(feature = "std", target_os = "macos"))]
             _sent_sockets: self.write.take_held_sockets(),
         }
@@ -1030,11 +1030,11 @@ where
 #[cfg(feature = "server")]
 #[derive(Debug)]
 pub(crate) struct Held {
-    /// The counter for the connection and for the file descriptors that came over it.
-    _read_usage: Option<FdUsage>,
-    /// The sockets that went over the connection, and their counter.
+    /// The counters for the connection and for what came over it.
+    _read_usage: Option<Usage>,
+    /// The sockets that went over the connection, and their counters.
     #[cfg(all(feature = "std", target_os = "macos"))]
-    _sent_sockets: (HeldSockets, Option<FdUsage>),
+    _sent_sockets: (HeldSockets, Option<Usage>),
 }
 
 impl<S> From<S> for Connection<S>

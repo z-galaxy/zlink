@@ -195,7 +195,7 @@ mod tests {
     use super::*;
     use crate::{Reply, test_utils::mock_socket::MockSocket};
     #[cfg(feature = "std")]
-    use crate::{connection::FdLimit, test_utils::fds::fd};
+    use crate::{connection::Limits, test_utils::fds::fd};
 
     #[test]
     fn client_that_stopped_writing_is_looked_for_once_per_interval() {
@@ -251,8 +251,8 @@ mod tests {
         let mut conn = Connection::new(MockSocket::with_reads(&reads, fds).staying_open());
         conn.read_mut().set_receive_fds(true);
         // This has room for 12. The connection takes up 2 of them.
-        let mut limit = FdLimit::with_max_fds(16);
-        conn.set_fd_usage(limit.new_usage(None));
+        let mut limits = Limits::with_max_fds(16);
+        conn.set_usage(limits.new_usage(None));
         conn.receive_call::<IgnoredAny>().await.unwrap();
 
         let replies = [Some(true), None].map(|continues| {
@@ -263,7 +263,7 @@ mod tests {
         let mut replies = Replies::new(stream::iter(replies), true);
         let mut rooms = Vec::new();
         while replies.next_for(&mut conn).await.is_some() {
-            rooms.push(limit.room());
+            rooms.push(limits.room());
         }
         assert_eq!(rooms, [7, 10]);
     }

@@ -34,7 +34,7 @@ use service::{MethodReply, ReplyStreamItem, TakeOver, Upgraded};
 use crate::{
     Connection, Reply,
     call::Incoming,
-    connection::{FdLimit, FdUsage, Socket},
+    connection::{Limits, Socket, Usage},
     varlink_service,
     yield_now::yield_now,
 };
@@ -222,12 +222,12 @@ where
             connections,
         } = self;
         Service::set_up_listener(&listener);
-        let limit = FdLimit::new();
+        let limits = Limits::new();
         let mut connections =
-            Self::serve(&mut listener, &mut service, connections, limit, stop).await?;
+            Self::serve(&mut listener, &mut service, connections, limits, stop).await?;
         for conn in &mut connections {
-            // The limit is only for connections of this server.
-            conn.take_fd_usage();
+            // The limits are only for connections of this server.
+            conn.take_usage();
         }
 
         Ok(Stopped {
@@ -237,8 +237,8 @@ where
         })
     }
 
-    /// Serve `connections`, along with those that `listener` accepts, with `service`. `limit`
-    /// applies to all of them.
+    /// Serve `connections`, along with those that `listener` accepts, with `service`. `limits`
+    /// apply to all of them.
     ///
     /// This ends once `stop` completes, or once the listener and all of the connections are closed.
     /// The output is the connections that are between two method calls by then.
@@ -246,7 +246,7 @@ where
         listener: &mut Listener,
         service: &mut Service,
         connections: Vec<Connection<Listener::Socket>>,
-        mut limit: FdLimit,
+        mut limits: Limits,
         stop: Stop,
     ) -> crate::Result<Vec<Connection<Listener::Socket>>>
     where
@@ -271,18 +271,18 @@ where
         let mut background = Vec::with_capacity(connections.len());
         for mut conn in connections {
             Service::take_in(&mut conn);
-            // The server serves these even if they go over the limit.
-            conn.set_fd_usage(limit.new_usage(conn.peer_user()));
+            // The server serves these even if they go over the limits.
+            conn.set_usage(limits.new_usage(conn.peer_user()));
             // What the connection still has to write goes before its next method call.
             let writing = write_rest(Box::new(conn), NextStep::Receive, &give_back);
             background.push(Box::pin(maybe_done(writing)));
         }
         let mut accepting = pin!(accept(listener));
         let mut listener_closed = false;
-        // The connection that the server accepted last, and the counter for its file descriptors.
-        // It stays here until there's room for it. The server closes it if there's still no room
-        // once the others had `turns_left` more turns.
-        let mut accepted: Option<(Box<Connection<_>>, FdUsage)> = None;
+        // The connection that the server accepted last, and its counters. It stays here until
+        // there's room for it. The server closes it if there's still no room once the others had
+        // `turns_left` more turns.
+        let mut accepted: Option<(Box<Connection<_>>, Usage)> = None;
         let mut turns_left = 0;
         // The futures that wait for the next reply of each stream, and hold its connection
         // meanwhile. They're kept as the reads are.
@@ -318,8 +318,8 @@ where
                 false
             });
             if let Some((mut conn, mut usage)) = accepted.take() {
-                if usage.add(FdUsage::FDS_PER_CONNECTION) {
-                    conn.set_fd_usage(usage);
+                if usage.add_connection() {
+                    conn.set_usage(usage);
                     reads.push(Box::pin(read_call(conn, &give_back)));
                 } else if turns_left == 0 {
                     debug!(
@@ -386,7 +386,7 @@ where
                     match conn? {
                         Some(mut conn) => {
                             Service::take_in(&mut conn);
-                            let usage = limit.new_usage(conn.peer_user());
+                            let usage = limits.new_usage(conn.peer_user());
                             accepted = Some((Box::new(conn), usage));
                             // That's one more than the reads get in a row, so that the reply
                             // streams get one too.

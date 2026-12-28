@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Connection,
-    connection::{FdLimit, FdUsage, Held, Socket},
+    connection::{Held, Limits, Socket},
 };
 
 /// A server that serves each connection with a service of its own.
@@ -186,14 +186,14 @@ where
     where
         Stop: Future<Output = ()>,
     {
-        self.serve(FdLimit::new(), stop).await
+        self.serve(Limits::new(), stop).await
     }
 
-    /// Run the server until `stop` completes (see [`MultiServer::run_until`]). `limit` applies to
+    /// Run the server until `stop` completes (see [`MultiServer::run_until`]). `limits` apply to
     /// all of its connections.
     async fn serve<Stop>(
         self,
-        mut limit: FdLimit,
+        mut limits: Limits,
         stop: Stop,
     ) -> crate::Result<MultiStopped<Listener, Make>>
     where
@@ -212,8 +212,8 @@ where
             .into_iter()
             .map(|(mut conn, service)| {
                 Make::Service::take_in(&mut conn);
-                // The server serves these even if they go over the limit.
-                conn.set_fd_usage(limit.new_usage(conn.peer_user()));
+                // The server serves these even if they go over the limits.
+                conn.set_usage(limits.new_usage(conn.peer_user()));
 
                 Slot::Writing {
                     conn,
@@ -340,9 +340,9 @@ where
             // What the round accepted is taken care of whether `stop` cut it short or not.
             match accepted {
                 Some(Ok(Some(mut conn))) => {
-                    let mut usage = limit.new_usage(conn.peer_user());
-                    if usage.add(FdUsage::FDS_PER_CONNECTION) {
-                        conn.set_fd_usage(usage);
+                    let mut usage = limits.new_usage(conn.peer_user());
+                    if usage.add_connection() {
+                        conn.set_usage(usage);
                         Make::Service::take_in(&mut conn);
                         let service = make_service.make_service(&mut conn);
                         slots.push(Slot::Reading { conn, service });
@@ -723,11 +723,11 @@ where
     }
 
     /// The connection and its service, if the connection waits for the next method call, as it
-    /// does between two calls. The limit of the server doesn't apply to it any more.
+    /// does between two calls. The limits of the server don't apply to it any more.
     fn into_reading(self) -> Option<(Connection<Sock>, Service)> {
         match self {
             Slot::Reading { mut conn, service } => {
-                conn.take_fd_usage();
+                conn.take_usage();
 
                 Some((conn, service))
             }
@@ -856,8 +856,8 @@ mod tests {
         let [(mut conn, service)] = <[_; 1]>::try_from(stopped.connections).unwrap();
         // The call under way got its reply before the server stopped.
         assert_eq!(conn.write().write_half().written_data(), b"{}\0");
-        // The limit of the server doesn't apply to the connection any more.
-        assert!(conn.take_fd_usage().is_none());
+        // The limits of the server don't apply to the connection any more.
+        assert!(conn.take_usage().is_none());
 
         // Another server serves the connection on with its service, starting with the call that
         // the first one read, and makes no service for it.
@@ -1098,8 +1098,8 @@ mod tests {
             |_: &mut Connection<MockSocket>| Stopping(calls.clone()),
         );
         // This has room for six connections.
-        let limit = FdLimit::with_max_fds(16);
-        let mut run = pin!(server.serve(limit, calls.stop.raised()));
+        let limits = Limits::with_max_fds(16);
+        let mut run = pin!(server.serve(limits, calls.stop.raised()));
         let mut cx = Context::from_waker(Waker::noop());
         let stopped = (0..1000)
             .find_map(|_| match run.as_mut().poll(&mut cx) {
@@ -1139,8 +1139,8 @@ mod tests {
         )
         .with_connections(connections);
         // Besides the connections, this has room for the file descriptors of a single call.
-        let limit = FdLimit::with_max_fds(16);
-        server.serve(limit, core::future::pending()).await.unwrap();
+        let limits = Limits::with_max_fds(16);
+        server.serve(limits, core::future::pending()).await.unwrap();
         assert_eq!(calls.counted.get(), 3);
     }
 
@@ -1158,8 +1158,8 @@ mod tests {
         )
         .with_connections(connections);
         // Besides three connections, this has room for the file descriptors of two replies.
-        let limit = FdLimit::with_max_fds(16);
-        let stopped = server.serve(limit, calls.stop.raised()).await.unwrap();
+        let limits = Limits::with_max_fds(16);
+        let stopped = server.serve(limits, calls.stop.raised()).await.unwrap();
         assert_eq!(calls.handled.get(), 3);
         assert_eq!(stopped.connections.len(), 3);
     }
@@ -1181,9 +1181,9 @@ mod tests {
         })
         .with_connections(connections);
         // Besides three connections, this has room for the file descriptors of two replies.
-        let limit = FdLimit::with_max_fds(16);
+        let limits = Limits::with_max_fds(16);
         let stop = Flag::default();
-        let mut serving = pin!(server.serve(limit, stop.raised()));
+        let mut serving = pin!(server.serve(limits, stop.raised()));
         let mut cx = Context::from_waker(Waker::noop());
         for num_polls in 0..100 {
             if num_polls == 50 {

@@ -7,7 +7,7 @@
 #![cfg(test)]
 
 #[cfg(feature = "server")]
-use crate::connection::FdLimit;
+use crate::connection::Limits;
 use crate::{
     Call,
     connection::{
@@ -551,8 +551,8 @@ async fn upgrade_keeps_the_fds_of_what_follows_its_reply() {
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn fds_of_a_call_count_until_the_service_is_done_with_it() {
-    let mut limit = FdLimit::with_max_fds(16);
-    assert_eq!(limit.room(), 12);
+    let mut limits = Limits::with_max_fds(16);
+    assert_eq!(limits.room(), 12);
     let reads = [
         (call(1)[..10].to_vec(), vec![fd(), fd(), fd()]),
         (call(1)[10..].to_vec(), vec![]),
@@ -561,28 +561,28 @@ async fn fds_of_a_call_count_until_the_service_is_done_with_it() {
     ];
     let mut conn = receiving(ScriptedReadHalf(reads.into()));
     // The connection itself takes up two.
-    conn.set_fd_usage(limit.new_usage(None));
-    assert_eq!(limit.room(), 10);
+    conn.set_usage(limits.new_usage(None));
+    assert_eq!(limits.room(), 10);
 
     conn.fill().await.unwrap();
-    assert_eq!(limit.room(), 7);
+    assert_eq!(limits.room(), 7);
     conn.receive_call::<TestMethod>().await.unwrap();
     // The server can read ahead while the service still has them. It does so while a stream of
     // replies lasts.
     conn.fill().await.unwrap();
-    assert_eq!(limit.room(), 6);
+    assert_eq!(limits.room(), 6);
     // The service is done with the first call now.
     conn.count_fds();
-    assert_eq!(limit.room(), 9);
+    assert_eq!(limits.room(), 9);
     conn.receive_call::<TestMethod>().await.unwrap();
     conn.count_fds();
-    assert_eq!(limit.room(), 10);
+    assert_eq!(limits.room(), 10);
 
     // The client leaves in the middle of the third call.
     conn.fill().await.unwrap_err();
-    assert_eq!(limit.room(), 8);
-    let _ = conn.take_fd_usage();
-    assert_eq!(limit.room(), 12);
+    assert_eq!(limits.room(), 8);
+    let _ = conn.take_usage();
+    assert_eq!(limits.room(), 12);
 }
 
 /// A connection receives nothing after a call with more file descriptors than its server has room
@@ -590,13 +590,13 @@ async fn fds_of_a_call_count_until_the_service_is_done_with_it() {
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn call_whose_fds_go_over_the_limit_fails() {
-    let mut limit = FdLimit::with_max_fds(16);
+    let mut limits = Limits::with_max_fds(16);
     let (sent, kept) = UnixStream::pair().unwrap();
     let mut fds: Vec<_> = (0..10).map(|_| fd()).collect();
     fds.push(sent.into());
     let reads = [(call(1), fds), (call(2), vec![])];
     let mut conn = receiving(ScriptedReadHalf(reads.into()));
-    conn.set_fd_usage(limit.new_usage(None));
+    conn.set_usage(limits.new_usage(None));
 
     let error = conn.receive_call::<TestMethod>().await.unwrap_err();
     let crate::Error::Io(error) = error else {
@@ -613,17 +613,17 @@ async fn call_whose_fds_go_over_the_limit_fails() {
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn fds_that_a_connection_has_already_count() {
-    let mut limit = FdLimit::with_max_fds(16);
+    let mut limits = Limits::with_max_fds(16);
     let reads = [(call(1), (0..20).map(|_| fd()).collect())];
     let mut conn = receiving(ScriptedReadHalf(reads.into()));
     conn.fill().await.unwrap();
 
-    conn.set_fd_usage(limit.new_usage(None));
-    assert_eq!(limit.room(), 0);
+    conn.set_usage(limits.new_usage(None));
+    assert_eq!(limits.room(), 0);
     let (_, fds) = conn.receive_call::<TestMethod>().await.unwrap();
     assert_eq!(fds.len(), 20);
     conn.count_fds();
-    assert_eq!(limit.room(), 10);
+    assert_eq!(limits.room(), 10);
 }
 
 /// A read without file descriptors returns the data alone, and closes the file descriptors that
