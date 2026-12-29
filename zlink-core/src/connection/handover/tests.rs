@@ -58,6 +58,7 @@ fn record_round_trip() {
             len: 3,
         }]
         .into(),
+        num_unread_fds: 2,
         unanswered_calls: vec![true, false],
         service: None,
     };
@@ -65,6 +66,7 @@ fn record_round_trip() {
     let mut restored = round_trip(&handover).unwrap();
     assert_eq!(restored.unreceived, handover.unreceived);
     assert_eq!(restored.unwritten, handover.unwritten);
+    assert_eq!(restored.num_unread_fds, 2);
     assert_eq!(restored.unanswered_calls, handover.unanswered_calls);
     let creds = restored.received_credentials.as_deref().unwrap();
     assert_eq!(creds.unix_user_id().as_raw(), 1000);
@@ -119,6 +121,7 @@ fn record_is_json() {
             len: 18,
         }]
         .into(),
+        num_unread_fds: 2,
         unanswered_calls: vec![true, false],
         service: None,
     };
@@ -133,6 +136,7 @@ fn record_is_json() {
             "receivedCredentials": { "pid": 4242, "uid": 1000, "gid": 100 },
             "unwritten": "eyJwYXJhbWV0ZXJzIjp7fX0A",
             "unwrittenFds": [{ "offset": 0, "len": 18, "count": 1 }],
+            "numUnreadFds": 2,
             "unansweredCalls": [true, false]
         })
     );
@@ -149,6 +153,7 @@ fn record_of_nothing_left() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        num_unread_fds: 0,
         unanswered_calls: Vec::new(),
         service: None,
     };
@@ -162,6 +167,7 @@ fn record_of_nothing_left() {
             "receivedCredentials": null,
             "unwritten": "",
             "unwrittenFds": [],
+            "numUnreadFds": 0,
             "unansweredCalls": []
         })
     );
@@ -188,6 +194,7 @@ fn record_of_credentials_without_a_process() {
         ))),
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        num_unread_fds: 0,
         unanswered_calls: Vec::new(),
         service: None,
     };
@@ -217,6 +224,7 @@ fn record_of_the_state_of_a_service() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        num_unread_fds: 0,
         unanswered_calls: Vec::new(),
         service: Some(serde_json::value::to_raw_value(&state).unwrap()),
     };
@@ -262,6 +270,7 @@ fn refused_records() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        num_unread_fds: 0,
         unanswered_calls: vec![false],
         service: None,
     };
@@ -348,12 +357,16 @@ fn refused_records() {
     let longer = edited(&record, |json| json["later"] = true.into());
     let restored = Handover::restore(&longer, fds()).unwrap();
     assert_eq!(restored.unreceived, b"{}\0");
-    // Versions up to 0.10.2 didn't keep track of the calls with replies to come.
+    // Versions up to 0.10.2 didn't keep track of the calls with replies to come, and those up to
+    // 0.11.1 didn't count the file descriptors that weren't read yet.
     let shorter = edited(&record, |json| {
-        json.as_object_mut().unwrap().remove("unansweredCalls");
+        let json = json.as_object_mut().unwrap();
+        json.remove("unansweredCalls");
+        json.remove("numUnreadFds");
     });
     let restored = Handover::restore(&shorter, fds()).unwrap();
     assert!(restored.unanswered_calls.is_empty());
+    assert_eq!(restored.num_unread_fds, 0);
     // Credentials of a process, a user and a group come back.
     let restored = Handover::restore(&credentials(1, 0, 0), fds()).unwrap();
     let creds = restored.received_credentials.unwrap();
@@ -371,6 +384,7 @@ fn record_saved_into_memory_of_its_length() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        num_unread_fds: 0,
         unanswered_calls: Vec::new(),
         service: None,
     };
@@ -500,6 +514,7 @@ async fn unwritten_messages_with_no_fds_go() {
             },
         ]
         .into(),
+        num_unread_fds: 0,
         unanswered_calls: Vec::new(),
         service: None,
     };
@@ -528,6 +543,7 @@ fn taken_over_connections_have_the_credentials_of_their_peers() {
         received_credentials: None,
         unwritten: Vec::new(),
         unwritten_fds: VecDeque::new(),
+        num_unread_fds: 0,
         unanswered_calls: Vec::new(),
         service: None,
     };
@@ -535,6 +551,39 @@ fn taken_over_connections_have_the_credentials_of_their_peers() {
     // The peer is this process, which made the pair.
     let pid = conn.credentials.unwrap().process_id().unwrap();
     assert_eq!(pid.as_raw(), std::process::id());
+}
+
+/// The file descriptors that the client has yet to read go on counting with the next server, until
+/// it finds out that the client read them.
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn unread_fds_count_after_a_hand_over() {
+    use crate::connection::Limits;
+
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let handover = Handover {
+        socket,
+        unreceived: Vec::new(),
+        unreceived_fds: VecDeque::new(),
+        received_credentials: None,
+        unwritten: b"{}\0".to_vec(),
+        unwritten_fds: [MessageFds {
+            fds: vec![pipe().1.into()],
+            offset: 0,
+            len: 3,
+        }]
+        .into(),
+        num_unread_fds: 4,
+        unanswered_calls: Vec::new(),
+        service: None,
+    };
+    let mut conn = Connection::<MockSocket>::take_over(handover).unwrap();
+    // This has room for 12.
+    let mut limits = Limits::with_max_fds(16);
+    conn.set_usage(limits.new_usage(None));
+    assert_eq!(limits.room_for_unread_fds(), 7);
+    conn.flush_to_client().await.unwrap();
+    assert_eq!(limits.room_for_unread_fds(), 12);
 }
 
 #[cfg(feature = "server")]

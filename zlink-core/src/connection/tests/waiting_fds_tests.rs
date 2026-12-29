@@ -5,8 +5,8 @@
 
 #![cfg(test)]
 
+use super::{enqueue_replies, enqueue_reply};
 use crate::{
-    Fd, Reply,
     connection::{Connection, Limits},
     test_utils::{
         fds::{fd, file},
@@ -81,11 +81,14 @@ fn fds_that_go_at_once_dont_count() {
     let mut limits = Limits::with_max_fds(16);
     let mut conn = Connection::new(MockSocket::with_responses(&[]).waiting_for_other_tasks());
     conn.set_usage(limits.new_usage(None));
-    enqueue_replies(&mut conn, &[0, 20, 20]);
+    // This leaves room for one.
+    let mut others = limits.new_usage(None);
+    assert!(others.fds.add(9));
+    enqueue_replies(&mut conn, &[0, 3, 3]);
 
     conn.flush_to_client().now_or_never().unwrap().unwrap();
     assert_eq!(conn.write().write_half().fds_written().len(), 2);
-    assert_eq!(limits.room(), 10);
+    assert_eq!(limits.room(), 1);
 
     enqueue_replies(&mut conn, &[0]);
     assert!(conn.flush_to_client().now_or_never().is_none());
@@ -164,16 +167,4 @@ fn shared_fd_counts_once() {
     let mut next_limits = Limits::with_max_fds(16);
     conn.set_usage(next_limits.new_usage(None));
     assert_eq!(next_limits.room(), 9);
-}
-
-/// Enqueue a reply for each number in `num_fds`, along with that many files.
-fn enqueue_replies(conn: &mut Connection<MockSocket>, num_fds: &[usize]) {
-    for num_fds in num_fds {
-        enqueue_reply(conn, (0..*num_fds).map(|_| file().into()).collect());
-    }
-}
-
-/// Enqueue a reply along with `fds`.
-fn enqueue_reply(conn: &mut Connection<MockSocket>, fds: Vec<Fd<'static>>) {
-    conn.enqueue(&Reply::<()>::new(None), fds).unwrap();
 }

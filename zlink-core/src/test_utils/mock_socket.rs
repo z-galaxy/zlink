@@ -151,6 +151,24 @@ impl MockSocket {
         self.write.num_written.clone()
     }
 
+    /// Have the peer take its time to read what is written (std only). Each wait for it to do so
+    /// waits once, waking its task at once (see [`WriteHalf::wait_until_read`]).
+    #[cfg(feature = "std")]
+    pub fn read_late(mut self) -> Self {
+        self.write.peer = Peer::ReadsLate;
+
+        self
+    }
+
+    /// Have the peer never read what is written (std only). Each wait for it to do so waits
+    /// forever, without ever waking its task (see [`WriteHalf::wait_until_read`]).
+    #[cfg(feature = "std")]
+    pub fn never_read(mut self) -> Self {
+        self.write.peer = Peer::NeverReads;
+
+        self
+    }
+
     /// Have each write wait once before it starts, waking its task at once. Some runtimes do that
     /// to a task that did a lot of I/O, so that other tasks can run. [`WriteHalf::try_write`]
     /// doesn't wait.
@@ -324,6 +342,8 @@ pub struct MockWriteHalf {
     waits_to_flush_again: bool,
     flushed: bool,
     #[cfg(feature = "std")]
+    peer: Peer,
+    #[cfg(feature = "std")]
     fds_written: RefCell<Vec<Vec<OwnedFd>>>,
     /// The numbers of the file descriptors of each list of `fds_written`, as they were written.
     #[cfg(feature = "std")]
@@ -347,6 +367,8 @@ impl MockWriteHalf {
             waits_for_other_tasks: false,
             waits_to_flush_again: false,
             flushed: false,
+            #[cfg(feature = "std")]
+            peer: Peer::ReadsAtOnce,
             #[cfg(feature = "std")]
             fds_written: RefCell::new(Vec::new()),
             #[cfg(feature = "std")]
@@ -516,6 +538,26 @@ impl WriteHalf for MockWriteHalf {
 
         Ok(())
     }
+
+    #[cfg(feature = "std")]
+    async fn wait_until_read(&mut self) -> crate::Result<()> {
+        match self.peer {
+            Peer::ReadsAtOnce => (),
+            Peer::ReadsLate => wait_once().await,
+            Peer::NeverReads => core::future::pending().await,
+        }
+
+        Ok(())
+    }
+}
+
+/// When the peer of a mock socket reads what is written.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+enum Peer {
+    ReadsAtOnce,
+    ReadsLate,
+    NeverReads,
 }
 
 /// Wait once, waking the task at once, as a write does for room in a socket that its peer makes

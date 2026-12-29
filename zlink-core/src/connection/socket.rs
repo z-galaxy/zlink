@@ -161,6 +161,26 @@ pub trait WriteHalf: core::fmt::Debug {
         .transpose()
     }
 
+    /// Wait until the peer has read all that was written, or has closed the connection.
+    ///
+    /// The servers wait with this after each reply that passes file descriptors. These count
+    /// towards a limit of the server until the client has read them (see `Server::run`).
+    ///
+    /// Notes for implementers:
+    ///
+    /// * The returned future must be cancel safe. If it's dropped, the next write must still go at
+    ///   once if the socket has room. The future must also give the same guarantees as `Unpin` (see
+    ///   [`ReadHalf::read`]).
+    /// * The default doesn't wait. It's for sockets that can't pass file descriptors, or that can't
+    ///   tell what the peer has read.
+    /// * Implementations for Unix domain sockets can use the hidden
+    ///   `zlink_core::unix_utils::has_unread` helper on Linux. It tells whether the peer still has
+    ///   something to read.
+    #[cfg(feature = "std")]
+    fn wait_until_read(&mut self) -> impl Future<Output = crate::Result<()>> {
+        async { Ok(()) }
+    }
+
     /// Write all of `buf` to the socket, calling [`WriteHalf::write`] as many times as needed, and
     /// then [`WriteHalf::flush`].
     ///

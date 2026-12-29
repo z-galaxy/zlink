@@ -1,6 +1,8 @@
 //! Contains connection related API.
 
 use core::fmt::Debug;
+#[cfg(all(feature = "std", feature = "server"))]
+use core::future::poll_fn;
 #[cfg(all(feature = "std", target_os = "macos"))]
 use std::os::fd::RawFd;
 #[cfg(all(feature = "std", any(feature = "server", target_os = "macos")))]
@@ -59,6 +61,10 @@ pub struct WriteConnection<Write: WriteHalf> {
     // one.
     #[cfg(all(feature = "std", feature = "server"))]
     usage: Option<Usage>,
+    /// How many file descriptors were sent that the peer may not have read yet. Only a server
+    /// finds out when the peer has read them (see [`WriteConnection::flush_to_client`]).
+    #[cfg(all(feature = "std", feature = "server"))]
+    pub(super) num_unread_fds: usize,
     #[cfg(all(feature = "std", target_os = "linux"))]
     credentials: Option<crate::connection::PassedCredentials>,
     // The sockets sent that the peer may not have received yet. The kernel of macOS takes a socket
@@ -86,6 +92,8 @@ impl<Write: WriteHalf> WriteConnection<Write> {
             pending_fds: VecDeque::new(),
             #[cfg(all(feature = "std", feature = "server"))]
             usage: None,
+            #[cfg(all(feature = "std", feature = "server"))]
+            num_unread_fds: 0,
             #[cfg(all(feature = "std", target_os = "linux"))]
             credentials: None,
             #[cfg(all(feature = "std", target_os = "macos"))]
@@ -299,24 +307,31 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         self.credentials = credentials;
     }
 
-    /// Flush the connection for the server that serves it.
+    /// Flush the connection for the server that serves it, and wait until the client has read the
+    /// file descriptors of the messages.
     ///
     /// The messages count towards the limits of the server until they're written: their memory, and
-    /// the file descriptors that the client has no room for. The flush fails if they go over a
-    /// limit. If the returned future is dropped, they count until a later flush writes them.
+    /// the file descriptors of those that wait to be sent. All of their file descriptors count
+    /// towards a limit of their own until the client has read them. The flush first waits for the
+    /// other clients of the user to make room for these. It fails if the messages go over a limit.
+    /// If the returned future is dropped, they count until a later flush is done.
     #[cfg(feature = "server")]
     pub(super) async fn flush_to_client(&mut self) -> crate::Result<()> {
         #[cfg(feature = "std")]
         {
             self.count_buffer()?;
+            self.count_unread_fds().await?;
             // We keep the sockets open once they're sent, so they have to count before that.
             #[cfg(target_os = "macos")]
             self.count_fds(self.num_fds(Fd::is_socket))?;
-            // The file descriptors that go at once don't count.
-            while !self.pending_fds.is_empty() && self.write_next(false).await? {}
-            self.count_fds(self.num_fds(|_| true))?;
-        }
+            let written = self.write_to_client().await;
+            // Even if the write failed, those that were sent have to count until the client has
+            // read them.
+            self.wait_until_fds_are_read().await?;
 
+            written
+        }
+        #[cfg(not(feature = "std"))]
         self.flush().await
     }
 
@@ -327,6 +342,7 @@ impl<Write: WriteHalf> WriteConnection<Write> {
     #[cfg(all(feature = "std", feature = "server"))]
     pub(super) fn set_usage(&mut self, mut usage: Usage) {
         usage.fds.set(self.num_fds(|_| true));
+        usage.unread_fds.set(self.num_fds_to_be_read());
         usage.set_buffer(self.buffer.capacity());
         self.usage = Some(usage);
     }
@@ -490,6 +506,10 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         // a hand-over can bring (see `WriteConnection::with_unwritten`).
         #[cfg(feature = "std")]
         if of_msg {
+            #[cfg(feature = "server")]
+            {
+                self.num_unread_fds += self.pending_fds.front().map_or(0, |msg| msg.fds.len());
+            }
             #[cfg(target_os = "macos")]
             self.held_sockets.extend(
                 self.pending_fds
@@ -508,6 +528,33 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         Ok(true)
     }
 
+    // Writes the messages. The file descriptors that the client has no room for count towards the
+    // limit of the server until they're written. This fails if they go over it.
+    #[cfg(all(feature = "std", feature = "server"))]
+    async fn write_to_client(&mut self) -> crate::Result<()> {
+        // Those that go at once don't count.
+        while !self.pending_fds.is_empty() && self.write_next(false).await? {}
+        self.count_fds(self.num_fds(|_| true))?;
+
+        self.flush().await
+    }
+
+    // Waits until the client has read the file descriptors that were sent. They don't count towards
+    // the limit on unread ones any more then.
+    #[cfg(all(feature = "std", feature = "server"))]
+    async fn wait_until_fds_are_read(&mut self) -> crate::Result<()> {
+        if self.num_unread_fds > 0 {
+            self.socket.wait_until_read().await?;
+            self.num_unread_fds = 0;
+        }
+        let num_fds = self.num_fds_to_be_read();
+        if let Some(usage) = &mut self.usage {
+            usage.unread_fds.set(num_fds);
+        }
+
+        Ok(())
+    }
+
     // Makes sure that this many file descriptors of the messages count towards the limit of the
     // server. This fails if they go over it.
     #[cfg(all(feature = "std", feature = "server"))]
@@ -524,6 +571,43 @@ impl<Write: WriteHalf> WriteConnection<Write> {
         }
 
         Ok(())
+    }
+
+    // Makes sure that the file descriptors of the messages count towards the limit on unread ones
+    // of the server. If there's no room for them, this waits for the other clients of the user to
+    // read theirs. It fails if there's still no room once they have read all.
+    #[cfg(all(feature = "std", feature = "server"))]
+    async fn count_unread_fds(&mut self) -> crate::Result<()> {
+        let num_fds = self.num_fds_to_be_read();
+        if let Some(usage) = &self.usage
+            && !usage.unread_fds.has_room(num_fds)
+        {
+            // They stay open while we wait.
+            self.count_fds(self.num_fds(|_| true))?;
+        }
+        let Some(usage) = &mut self.usage else {
+            return Ok(());
+        };
+        poll_fn(|cx| usage.unread_fds.poll_room(num_fds, cx)).await;
+        if !usage.unread_fds.raise_to(num_fds) {
+            debug!(
+                "connection {}: there's no room for the client to leave {} file descriptors unread",
+                self.id, num_fds
+            );
+
+            return Err(std::io::Error::from_raw_os_error(libc::EMFILE).into());
+        }
+
+        Ok(())
+    }
+
+    // How many file descriptors the client has yet to read. This includes those of the messages
+    // that are left to write. One that several messages share counts for each of them.
+    #[cfg(all(feature = "std", feature = "server"))]
+    fn num_fds_to_be_read(&self) -> usize {
+        let pending = self.pending_fds.iter().map(|msg| msg.fds.len());
+
+        self.num_unread_fds + pending.sum::<usize>()
     }
 
     // Makes sure that the messages count towards the limit on memory of the server. This fails if

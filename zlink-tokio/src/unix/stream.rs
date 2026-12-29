@@ -11,8 +11,14 @@ use std::os::{
 use tokio::{
     io::Interest,
     net::{UnixStream, unix},
+    task::coop::consume_budget,
 };
 use zlink_core::connection::socket::ReadResult;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use {
+    std::{pin::pin, time::Duration},
+    tokio::time::{Instant, sleep},
+};
 
 /// The connection type that uses Unix Domain Sockets for transport.
 pub type Connection = crate::Connection<Stream>;
@@ -148,10 +154,25 @@ impl socket::WriteHalf for WriteHalf {
         fds: &[impl AsFd],
         #[cfg(target_os = "linux")] creds: Option<&crate::connection::PassedCredentials>,
     ) -> Result<usize> {
+        // We first try to write without Tokio. After a `wait_until_read` that was dropped, Tokio
+        // takes the socket for full until the peer reads, even if the socket has room.
+        //
+        // This has to use up the budget of the task all the same. Otherwise, a task that writes a
+        // lot could keep the others from running.
+        consume_budget().await;
+        let written = self.try_write(
+            buf,
+            fds,
+            #[cfg(target_os = "linux")]
+            creds,
+        )?;
+        if let Some(num_bytes) = written {
+            return Ok(num_bytes);
+        }
+
         // Convert to BorrowedFd for zocket.
         let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
         let stream: &UnixStream = self.0.as_ref();
-
         stream
             .async_io(Interest::WRITABLE, || {
                 crate::unix_utils::sendmsg(
@@ -182,6 +203,46 @@ impl socket::WriteHalf for WriteHalf {
             creds,
         )
         .map_err(Into::into)
+    }
+
+    /// Wait until the peer has read all that was written, or has closed the connection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the timers of the Tokio runtime aren't enabled.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn wait_until_read(&mut self) -> Result<()> {
+        let stream: &UnixStream = self.0.as_ref();
+        let mut delay = Duration::from_millis(1);
+        // We only need this timer if the peer shuts the connection down. But we always make it, so
+        // that the first wait already panics if the runtime has no timers.
+        let mut timer = pin!(sleep(delay));
+        loop {
+            let ready = stream.ready(Interest::WRITABLE).await?;
+            let read = stream.try_io(Interest::WRITABLE, || {
+                if crate::unix_utils::has_unread(stream) {
+                    // This has Tokio wait for the next event of its edge-triggered epoll. The peer
+                    // causes it once it reads what's left, or closes the connection. Tokio asks to
+                    // return this error only if the socket is full, because it takes the socket for
+                    // full until that event. That's why `write` first tries without Tokio.
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+
+                Ok(())
+            });
+            if read.is_ok() {
+                return Ok(());
+            }
+            // Once the peer has shut the connection down both ways, `ready` always returns at once.
+            // But the peer can still read what's left. So we look again after ever longer delays.
+            // We can drop this once we require a version of Tokio that has
+            // https://github.com/tokio-rs/tokio/pull/8782.
+            if ready.is_write_closed() {
+                timer.as_mut().reset(Instant::now() + delay);
+                timer.as_mut().await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
     }
 }
 
@@ -332,7 +393,6 @@ mod tests {
     async fn try_write_doesnt_wait_for_other_tasks() {
         let (ours, mut theirs) = StdUnixStream::pair().unwrap();
         let (_read, mut half) = Stream::try_from(ours).unwrap().split();
-        // Tokio finds out that the socket has room.
         assert_eq!(write_fd(&mut half).await.unwrap(), 1);
 
         let mut cx = Context::from_waker(Waker::noop());
@@ -359,6 +419,37 @@ mod tests {
         assert!(write.as_mut().poll(&mut cx).is_pending());
         theirs.read_exact(&mut vec![0; len]).unwrap();
         assert_eq!(write.await.unwrap(), 1);
+    }
+
+    /// `wait_until_read` waits until the peer has read everything, or has closed the socket.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_the_peer_has_read() {
+        use crate::test_utils::unread::check_wait_until_read;
+
+        let make_half = || {
+            let (ours, theirs) = StdUnixStream::pair().unwrap();
+            let (_read, write) = Stream::try_from(ours).unwrap().split();
+
+            (write, theirs)
+        };
+        check_wait_until_read(make_half, || tokio::time::sleep(Duration::from_millis(20))).await;
+    }
+
+    /// `wait_until_read` panics if the runtime has no timers, even if there's nothing to wait for.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    #[should_panic(expected = "timers are disabled")]
+    fn wait_without_timers() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (ours, _theirs) = StdUnixStream::pair().unwrap();
+            let (_read, mut write) = Stream::try_from(ours).unwrap().split();
+            let _ = socket::WriteHalf::wait_until_read(&mut write).await;
+        });
     }
 
     /// The peer of a read half that refuses file descriptors fails to send them, where the kernel

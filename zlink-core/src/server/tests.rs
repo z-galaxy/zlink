@@ -12,6 +12,8 @@ use std::{io::ErrorKind, os::unix::net::UnixStream};
 use serde::Deserialize;
 
 use super::*;
+#[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+use crate::test_utils::polling::poll_while_woken;
 use crate::{
     Call, ReadyListener, Service,
     connection::{PeerInfo, socket::ReadHalf},
@@ -766,18 +768,92 @@ async fn replies_without_room_are_not_sent_even_in_part() {
 #[tokio::test]
 async fn fds_that_clients_dont_read_take_the_room_of_connections() {
     let calls = Rc::new(Calls::stopping_after(3));
+    let idle = (0..6).map(|_| Connection::new(MockSocket::with_responses(&[]).staying_open()));
     let served = Server::serve(
         &mut Sockets(None),
         &mut Stopping(calls.clone()),
-        (0..3).map(|_| never_reading()).collect(),
+        (0..3).map(|_| never_reading()).chain(idle).collect(),
         // Besides the connections, this has room for the file descriptors of two replies.
-        Limits::with_max_fds(16),
+        Limits::with_max_fds(32),
         calls.stop.raised(),
     )
     .await
     .unwrap();
     assert_eq!(calls.handled.get(), 3);
-    assert_eq!(served.len(), 2);
+    assert_eq!(served.len(), 8);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn clients_that_leave_fds_unread_hold_up_no_other() {
+    // One client never reads the file descriptors that it gets, and the other one takes its time.
+    // The third call that the service handles stops the server.
+    for (method, num_streamed) in [("Files", 0), ("StreamFiles", 1)] {
+        let connections = [
+            getting_fds(method).never_read(),
+            getting_fds("Files").read_late(),
+        ]
+        .map(Connection::new);
+        let calls = Rc::new(Calls::stopping_after(3));
+        let server =
+            Server::new(Sockets(None), Stopping(calls.clone())).with_connections(connections);
+
+        let mut run = pin!(server.run_until(calls.stop.raised()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let stopped = (0..100)
+            .find_map(|_| match run.as_mut().poll(&mut cx) {
+                Poll::Ready(stopped) => Some(stopped.unwrap()),
+                Poll::Pending => None,
+            })
+            .expect("the server waits for the client that doesn't read");
+        // The third call is the second one of the client that reads. The other client gets no
+        // further reply.
+        let written: Vec<_> = stopped
+            .connections
+            .iter()
+            .map(|conn| conn.write().write_half().written_data())
+            .collect();
+        assert!(written.contains(&&b"{}\0{}\0"[..]), "{written:?}");
+        assert_eq!(written.len(), 2 - num_streamed);
+        assert_eq!(calls.counted.get(), 1);
+        assert_eq!(calls.streamed.get(), num_streamed);
+    }
+}
+
+// Only Linux limits the file descriptors that are sent but not read yet.
+#[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+#[test]
+fn calls_wait_until_clients_leave_room_for_the_fds_of_the_reply() {
+    // Five clients make two calls each. They read their replies late, or never. In the latter case,
+    // two replies take up more than a third of the limit.
+    for (reads, num_handled) in [(true, 10), (false, 2)] {
+        let calls = Rc::new(Calls::stopping_after(0));
+        let connections = (0..5).map(|_| {
+            let socket = getting_fds("Files");
+
+            Connection::new(if reads {
+                socket.read_late()
+            } else {
+                socket.never_read()
+            })
+        });
+        let mut listener = Sockets(None);
+        let mut service = Stopping(calls.clone());
+        let mut serving = pin!(Server::serve(
+            &mut listener,
+            &mut service,
+            connections.collect(),
+            Limits::with_max_fds(16),
+            calls.stop.raised(),
+        ));
+        assert!(poll_while_woken(serving.as_mut()).is_none());
+        assert_eq!(calls.handled.get(), num_handled);
+
+        // The server closed none of the connections.
+        calls.stop.raise();
+        let served = serving.now_or_never().expect("the server doesn't stop");
+        assert_eq!(served.unwrap().len(), 5);
+    }
 }
 
 #[tokio::test]
@@ -1056,7 +1132,7 @@ impl TakeOver<MockSocket> for Transferred {
 pub(super) struct Calls {
     pub(super) handled: Cell<usize>,
     pub(super) counted: Cell<usize>,
-    streamed: Cell<usize>,
+    pub(super) streamed: Cell<usize>,
     pub(super) taken_over: Cell<usize>,
     stop_after: usize,
     pub(super) stop: Flag,
@@ -1138,6 +1214,17 @@ pub(super) fn getting_a_large_reply(method: &str) -> (Connection<MockSocket>, Ar
     (Connection::new(socket), num_written)
 }
 
+// The socket of a client that calls `method`, whose replies come with file descriptors, and then
+// `Count`.
+#[cfg(feature = "std")]
+pub(super) fn getting_fds(method: &str) -> MockSocket {
+    let calls = [method, "Count"]
+        .map(|method| format!("{{\"method\":\"org.example.{method}\",\"more\":true}}\0"));
+    let reads = calls.each_ref().map(|call| call.as_bytes());
+
+    MockSocket::with_reads(&reads, Vec::new()).staying_open()
+}
+
 // The connection of a client that makes a `Files` call and never reads the reply.
 #[cfg(feature = "std")]
 pub(super) fn never_reading() -> Connection<MockSocket> {
@@ -1173,6 +1260,9 @@ pub(super) enum StoppingMethod {
     StreamAndStop,
     #[serde(rename = "org.example.StreamEndlessly")]
     StreamEndlessly,
+    #[cfg(feature = "std")]
+    #[serde(rename = "org.example.StreamFiles")]
+    StreamFiles,
     #[cfg(feature = "std")]
     #[serde(rename = "org.example.StreamLarge")]
     StreamLarge,
@@ -1230,6 +1320,8 @@ impl Service<MockSocket> for Stopping {
             StoppingMethod::StreamAndStop => MethodReply::Multi(Replies::Stop(calls.clone())),
             StoppingMethod::StreamEndlessly => MethodReply::Multi(Replies::Endless(calls.clone())),
             #[cfg(feature = "std")]
+            StoppingMethod::StreamFiles => MethodReply::Multi(Replies::Files(calls.clone())),
+            #[cfg(feature = "std")]
             StoppingMethod::StreamLarge => MethodReply::Multi(Replies::Large),
             StoppingMethod::Upgrade => MethodReply::Upgrade(None, Parked(calls.clone())),
             #[cfg(feature = "std")]
@@ -1256,6 +1348,9 @@ pub(super) enum Replies {
     Stop(Rc<Calls>),
     // One whenever the stream is polled, which the calls count.
     Endless(Rc<Calls>),
+    // The same, and each of them comes with a file.
+    #[cfg(feature = "std")]
+    Files(Rc<Calls>),
     // A single one with a large text, and then none, ever.
     #[cfg(feature = "std")]
     Large,
@@ -1265,6 +1360,8 @@ impl futures_util::Stream for Replies {
     type Item = ReplyStreamItem<String, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        #[cfg(feature = "std")]
+        let mut fds = Vec::new();
         let text = match &*self {
             Self::None => return Poll::Pending,
             Self::Stop(calls) => {
@@ -1279,6 +1376,13 @@ impl futures_util::Stream for Replies {
                 None
             }
             #[cfg(feature = "std")]
+            Self::Files(calls) => {
+                calls.streamed.set(calls.streamed.get() + 1);
+                fds.push(file().into());
+
+                None
+            }
+            #[cfg(feature = "std")]
             Self::Large => {
                 *self = Self::None;
 
@@ -1288,7 +1392,7 @@ impl futures_util::Stream for Replies {
         let reply = Ok(Reply::new(text).set_continues(Some(true)));
 
         #[cfg(feature = "std")]
-        return Poll::Ready(Some((reply, Vec::new())));
+        return Poll::Ready(Some((reply, fds)));
         #[cfg(not(feature = "std"))]
         return Poll::Ready(Some(reply));
     }

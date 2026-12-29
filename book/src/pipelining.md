@@ -175,11 +175,13 @@ replies to some of the calls before you send more.
 
 A chain of N small calls often takes a single `write()` system call instead of N, though one with
 file descriptors takes a `write()` of its own, and the client typically gets scheduled once when the
-replies come in instead of N times. On the read side, zlink drains *all* complete replies available
-on the socket in one `read()`, so a batch of small replies often costs just one more syscall. The
-wire bytes are identical to sequential calls — this is purely about syscalls and context switches,
-which dominate the cost of small-message IPC. zlink's benchmark suite (`zlink-core/benches`)
-includes a sequential-vs-pipelined comparison if you want numbers for your own machine.
+replies come in instead of N times. That's different for replies with file descriptors: on Linux, a
+server sends each of them only once the client has read the one before. On the read side, zlink
+drains *all* complete replies available on the socket in one `read()`, so a batch of small replies
+often costs just one more syscall. The wire bytes are identical to sequential calls — this is purely
+about syscalls and context switches, which dominate the cost of small-message IPC. zlink's benchmark
+suite (`zlink-core/benches`) includes a sequential-vs-pipelined comparison if you want numbers for
+your own machine.
 
 The [next chapter](design.html) puts this in the broader context of zlink's design.
 

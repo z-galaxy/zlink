@@ -74,6 +74,9 @@
 //! * A server closes the connection of a client that sends more file descriptors than the server
 //!   has room for. The file descriptors of replies count too while they wait to be sent. Clients
 //!   could use up all those of the process otherwise (see `Server::run`).
+//! * On Linux, a server waits until a client has read the file descriptors of a reply before it
+//!   sends that client another one. The server also handles no further call of that client until
+//!   then. Linux limits how many file descriptors can be unread (see `Server::run`).
 //! * A method that takes file descriptors has to cope with a call that comes with the wrong number
 //!   of them, and should answer it with the `org.varlink.service.InvalidParameter` error (see
 //!   [`interface`]).
@@ -928,8 +931,14 @@ where
     #[cfg(feature = "server")]
     pub(crate) fn set_usage(&mut self, usage: Usage) {
         #[cfg(feature = "std")]
-        self.write.set_usage(usage.of_other_half());
+        self.write.set_usage(usage.another());
         self.read.set_usage(usage);
+    }
+
+    /// Further counters for the connection, if it has limits. They start at zero.
+    #[cfg(feature = "server")]
+    pub(crate) fn another_usage(&self) -> Option<Usage> {
+        self.read.another_usage()
     }
 
     /// Take the counters of the connection. The connection has no limits then.

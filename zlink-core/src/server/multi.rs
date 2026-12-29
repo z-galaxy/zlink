@@ -583,7 +583,7 @@ where
                     // `Handling` slot is busy, so if it waited for the client, a server that stops
                     // would wait for the next call, and handle it, rather than give the connection
                     // back between two calls.
-                    if let Err(e) = conn.read_mut().fill().await {
+                    if let Err(e) = conn.read_mut().wait_for_call().await {
                         debug!("Error reading from client {}: {:?}", conn.id(), e);
                         *self = Slot::Closed;
 
@@ -787,9 +787,13 @@ mod tests {
         task::{Context, Poll, Waker},
     };
 
+    #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+    use futures_util::FutureExt;
     use serde::Deserialize;
 
     use super::*;
+    #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+    use crate::test_utils::polling::poll_while_woken;
     use crate::{
         Call,
         connection::PeerInfo,
@@ -805,8 +809,8 @@ mod tests {
     use crate::{
         connection::SMALL_BUFFER_SIZE,
         server::tests::{
-            FailingAtFirst, Users, getting_a_large_reply, making_large_calls, never_reading,
-            sending_fds,
+            FailingAtFirst, Users, getting_a_large_reply, getting_fds, making_large_calls,
+            never_reading, sending_fds,
         },
         test_utils::fds::file,
     };
@@ -1240,6 +1244,79 @@ mod tests {
             .expect("the server waited for a client");
         assert_eq!(gate.passed.get(), 3);
         assert_eq!(stopped.unwrap().connections.len(), 2);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clients_that_leave_fds_unread_hold_up_no_other() {
+        // One client never reads the file descriptors that it gets, and the other one takes its
+        // time. The third call that the services handle stops the server.
+        for (method, num_streamed) in [("Files", 0), ("StreamFiles", 1)] {
+            let calls = Rc::new(Calls::stopping_after(3));
+            let connections = [
+                getting_fds(method).never_read(),
+                getting_fds("Files").read_late(),
+            ]
+            .map(|socket| (Connection::new(socket), Stopping(calls.clone())));
+            let server = MultiServer::new(Sockets(None), |_: &mut Connection<MockSocket>| {
+                Stopping(calls.clone())
+            })
+            .with_connections(connections);
+
+            let mut run = pin!(server.run_until(calls.stop.raised()));
+            let mut cx = Context::from_waker(Waker::noop());
+            let stopped = (0..100)
+                .find_map(|_| match run.as_mut().poll(&mut cx) {
+                    Poll::Ready(stopped) => Some(stopped.unwrap()),
+                    Poll::Pending => None,
+                })
+                .expect("the server waits for the client that doesn't read");
+            // The third call is the second one of the client that reads. The other client gets no
+            // further reply.
+            let written: Vec<_> = stopped
+                .connections
+                .iter()
+                .map(|(conn, _)| conn.write().write_half().written_data())
+                .collect();
+            assert!(written.contains(&&b"{}\0{}\0"[..]), "{written:?}");
+            assert_eq!(written.len(), 2 - num_streamed);
+            assert_eq!(calls.counted.get(), 1);
+            assert_eq!(calls.streamed.get(), num_streamed);
+        }
+    }
+
+    // Only Linux limits the file descriptors that are sent but not read yet.
+    #[cfg(all(feature = "std", any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn calls_wait_until_clients_leave_room_for_the_fds_of_the_reply() {
+        // Five clients make two calls each. They read their replies late, or never. In the latter
+        // case, two replies take up more than a third of the limit.
+        for (reads, num_handled) in [(true, 10), (false, 2)] {
+            let calls = Rc::new(Calls::stopping_after(0));
+            let connections = (0..5).map(|_| {
+                let socket = getting_fds("Files");
+                let conn = Connection::new(if reads {
+                    socket.read_late()
+                } else {
+                    socket.never_read()
+                });
+
+                (conn, Stopping(calls.clone()))
+            });
+            let server = MultiServer::new(Sockets(None), |_: &mut Connection<MockSocket>| {
+                Stopping(calls.clone())
+            })
+            .with_connections(connections);
+            let limits = Limits::with_max_fds(16);
+            let mut serving = pin!(server.serve(limits, calls.stop.raised()));
+            assert!(poll_while_woken(serving.as_mut()).is_none());
+            assert_eq!(calls.handled.get(), num_handled);
+
+            // The server closed none of the connections.
+            calls.stop.raise();
+            let stopped = serving.now_or_never().expect("the server doesn't stop");
+            assert_eq!(stopped.unwrap().connections.len(), 5);
+        }
     }
 
     #[tokio::test]
